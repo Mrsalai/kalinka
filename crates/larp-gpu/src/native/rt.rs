@@ -2,6 +2,16 @@
 //! the engine says of a structure's triangles and instances, as the PC takes
 //! it, with no build description of the console's between the two.
 //!
+//! The rows are there when a record is made, the builds come later and name the
+//! record. So what the rows say is kept by the record's address ([`made`]),
+//! follows it where the engine copies or changes it, and is what
+//! [`build`] gives to `crate::rt`, whose batches, scratch, compaction and pools
+//! are as they were. A record whose rows were not seen is built from the
+//! description in it, and counted.
+//!
+//! `LARP_NATIVE_RT=check` builds as before and compares each description the
+//! console's builder is given, field by field, with what is kept.
+//!
 //! # The engine's path
 //!
 //! Offsets are of Series X 1.0.2.1; each names the instruction that shows it.
@@ -55,8 +65,8 @@
 //!
 //! A record is not final when it is made. `04EE_1870(from, to)` copies one and
 //! moves its pointers; `0503_CAA0` and `0503_CBF0` put another vertex or index
-//! buffer into a geometry (skinned and card-filled ones). What is kept of the
-//! rows has to follow all three.
+//! buffer into a geometry (skinned and card-filled ones). All three are
+//! followed ([`moved`], [`vertices_set`], [`indices_set`]).
 //!
 //! **Batch**: `0249_0110(holder, records, places, updates, number, scratch,
 //! scratch bytes, bottom levels)`. Arrays of pointers, card addresses and
@@ -70,8 +80,7 @@
 //!
 //! `0249_0A20(holder, sources, places, records, number)` unpacks prebuilt
 //! structures, 16 a call, those whose console header says they are packed
-//! (`0249_0AED`). `0249_08F0(holder, sources, places, sizes, number)` compacts, and does
-//! not look at the sizes.
+//! (`0249_0AED`). `0249_08F0(holder, sources, places, number)` compacts.
 //!
 //! **What the engine reads back**: the sizes of a record, before it allocates
 //! (`04EE_2A00` asks for them with no record), and the compacted size two
@@ -98,8 +107,79 @@
 //! - An update keeps the count, the formats, the flags (but for
 //!   `PERFORM_UPDATE`) and which transforms are null; its result takes the
 //!   source's bytes. `crate::rt` builds anew where that does not hold.
+//!
+//! # Opacity micromaps: where the texture and its coordinates are
+//!
+//! The geometry's row has neither. Both are there one level above, at every
+//! function that writes rows: next to its call of `04EE_0430` each also calls
+//! `04EE_0570(geometry and material, material row, ..)`, with the same geometry
+//! (`006A_8870`, `0326_6D10`, `0326_8D30`, `0326_9CD0`, `04ED_F6C0`, `0515_F6E0`,
+//! `0536_D5F0`, `0557_58B0`; `0029_1A00` for prebuilt structures). In
+//! `04ED_F6C0` the geometry is `[[drawable + 8] + 8 i]` (`04ED_FB93`) and the
+//! material `[[..+0x10] + 8 x]` with x from the drawable's list at +0x20
+//! (`04ED_FAFE`, `04ED_FB1C`).
+//!
+//! **Which are cut out.** A geometry whose row lacks the opaque bit: `04ED_FD2E`
+//! passes what `04EE_01D0` found in the material's word at +0x3C.
+//!
+//! **Triangles, coordinates and texture**, in the 116-byte material row, as
+//! `04EE_0570` writes it and the traced alpha test of program
+//! `0fa0a1fcb90a8d21` reads it:
+//!
+//! | At | What | Written | CPU side |
+//! |---|---|---|---|
+//! | +4, bit 6 | corners 0 and 2 change places | `04EE_0615` | bit 2 of the geometry's row; `0029_2816` sets it |
+//! | +0xC | slot of the index buffer's view | `04EE_06B4` | geometry +0x40 |
+//! | +0x10 | slot of the vertex buffer's view | `04EE_06C7` | geometry +8, its view at +0x28 |
+//! | +0x34 | slot of the texture | `04EE_07D6` | `04EE_12A0([material + 0x10], n)`, n from the program's parameter that the table at `0842_0A48` names (48 bytes a program, +8) |
+//! | +0x44 | scale and offset of the coordinates, four floats | `04EE_082C`, `04EE_0E4A` | 1, 1, 0, 0 or the material's parameter |
+//!
+//! The coordinates are in the vertex buffer itself, whose word at +12 says how:
+//! bits 0-3 the form (2: two floats, else two signed 16-bit fractions times
+//! the float at +124), `word >> 3 & 60` the stride, `word >> 7 & 0x1FF_FFFC`
+//! where they begin. The program lets a candidate count where the texture's
+//! alpha is 0.1 or more.
+//!
+//! **What joins them.** The owner's word at +2 is its first material row
+//! (`04ED_FF6B`), which the instance's row carries (+0x48); geometry `i` of the
+//! structure has the row `i` behind it. So at a build the rows of a record and
+//! the material rows have the same order, and the CPU has both.
+//!
+//! **Open.** The alpha is read with the query's own level of detail and 0.1; a
+//! second group of programs (`17829ac71aab4e8d`) tests another texture by
+//! position, with a threshold at +0x54, and wants its own look. A material may
+//! change its texture or the scale without a new structure, which would need
+//! `ALLOW_OMM_LINKAGE_UPDATE` or a rebuild; who does so was not looked for. How
+//! many geometries are cut out was not counted.
+//!
+//! **The programs.** A ray query has to say that it takes micromaps; one that
+//! does not and meets one is undefined. That is a flag of the query from
+//! Shader Model 6.9 on, or, since v1.47 of the specification (2026-08-26), a
+//! flag of the pipeline for programs of 6.5 to 6.8
+//! (`RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`). So every program
+//! that traces has to opt in with the first micromap, but none has to be
+//! compiled for 6.9. Whether the Agility SDK in use has that flag was not
+//! looked up.
 
-use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_INSTANCE_DESC;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Off,
+    On,
+    Check,
+}
+
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_NATIVE_RT").as_deref().map(str::trim) {
+        Ok("1") => Mode::On,
+        Ok("check") => Mode::Check,
+        _ => Mode::Off,
+    })
+}
 
 /// What an index buffer holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +201,17 @@ impl Index {
             42 => Index::Long,
             53 => Index::Packed,
             other => Index::Other(other),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn format(self) -> u32 {
+        match self {
+            Index::None => 0,
+            Index::Short => 57,
+            Index::Long => 42,
+            Index::Packed => 53,
+            Index::Other(format) => format,
         }
     }
 }
@@ -157,6 +248,67 @@ pub enum Geometry {
     Triangles(Triangles),
     /// Boxes, which `crate::rt` does not build.
     Boxes,
+}
+
+/// `D3D12_RAYTRACING_INSTANCE_DESC`, as the card reads it: three rows of four
+/// floats; number and mask; first material row and flags; the structure.
+pub type Instance = [u32; 16];
+
+/// What a structure is built from.
+#[derive(Clone, Debug)]
+pub struct Structure {
+    /// D3D12's build flags, without the one for an update.
+    pub flags: u32,
+    parts: Parts,
+}
+
+#[derive(Clone, Debug)]
+enum Parts {
+    Geometries(Vec<Geometry>),
+    Instances(Vec<Instance>),
+}
+
+impl Structure {
+    pub fn of_geometries(flags: u32, geometries: Vec<Geometry>) -> Structure {
+        Structure { flags, parts: Parts::Geometries(geometries) }
+    }
+
+    pub fn of_instances(flags: u32, instances: Vec<Instance>) -> Structure {
+        Structure { flags, parts: Parts::Instances(instances) }
+    }
+
+    pub fn top(&self) -> bool {
+        matches!(self.parts, Parts::Instances(_))
+    }
+
+    pub fn count(&self) -> u32 {
+        match &self.parts {
+            Parts::Geometries(g) => g.len() as u32,
+            Parts::Instances(i) => i.len() as u32,
+        }
+    }
+
+    /// Geometry `i`, if it is one of triangles.
+    pub(crate) fn geometry(&self, i: usize) -> Option<Triangles> {
+        match &self.parts {
+            Parts::Geometries(g) => g.get(i).and_then(|g| if let Geometry::Triangles(t) = g { Some(*t) } else { None }),
+            Parts::Instances(_) => None,
+        }
+    }
+
+    fn geometry_mut(&mut self, i: usize) -> Option<&mut Triangles> {
+        match &mut self.parts {
+            Parts::Geometries(g) => g.get_mut(i).and_then(|g| if let Geometry::Triangles(t) = g { Some(t) } else { None }),
+            Parts::Instances(_) => None,
+        }
+    }
+
+    pub(crate) fn instance_words(&self) -> &[Instance] {
+        match &self.parts {
+            Parts::Geometries(_) => &[],
+            Parts::Instances(i) => i,
+        }
+    }
 }
 
 /// A row of a geometry, and one of an instance.
@@ -204,18 +356,18 @@ fn instance_flags(engine: u32) -> u32 {
 
 /// The instance `row` describes, if it is in one of the scenes `wanted`. Its
 /// structure is the engine's name for it, as in `crate::rt`'s records.
-pub fn instance(row: &InstanceRow, wanted: u64) -> Option<D3D12_RAYTRACING_INSTANCE_DESC> {
+pub fn instance(row: &InstanceRow, wanted: u64) -> Option<Instance> {
     let word = row[9];
     if word >> 24 & wanted & 0x7_FFFF_FFFF == 0 {
         return None;
     }
     let columns: &[u64; 8] = row[..8].try_into().expect("eight of twelve");
-    Some(D3D12_RAYTRACING_INSTANCE_DESC {
-        Transform: rows_of(columns).map(f32::from_bits),
-        _bitfield1: halves(row[8]).0,
-        _bitfield2: word as u32 & 0xFF_FFFF | instance_flags((word >> 59) as u32) << 24,
-        AccelerationStructure: row[10],
-    })
+    let mut out = [0; 16];
+    out[..12].copy_from_slice(&rows_of(columns));
+    out[12] = halves(row[8]).0;
+    out[13] = word as u32 & 0xFF_FFFF | instance_flags((word >> 59) as u32) << 24;
+    (out[14], out[15]) = halves(row[10]);
+    Some(out)
 }
 
 /// D3D12's build flags for a request's word at +0x10.
@@ -228,6 +380,358 @@ pub fn build_flags(request: u32) -> u32 {
     };
     // (Of a top level the engine states the preference alone.)
     if request & TOP != 0 { prefer } else { prefer | request >> 29 & 3 }
+}
+
+/// What the rows said, by the record made from them.
+struct Kept {
+    by_record: Option<HashMap<usize, Arc<Structure>>>,
+    /// Records of memory given back are looked for above this many.
+    sweep_at: usize,
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept { by_record: None, sweep_at: SWEEP });
+const SWEEP: usize = 8192;
+
+fn kept() -> MutexGuard<'static, Kept> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the record at `record` still is one of `structure`'s kind and
+/// number: +0x18 the number, +0x28 the kind (0: top level), +0x38 a bottom
+/// level's pointer to what follows the record's head.
+fn stands(record: usize, structure: &Structure) -> bool {
+    let Some(words) = crate::rt::read::<[u64; 8]>(record as u64) else { return false };
+    let (number, kind) = (words[3] as u32 & 0x7FFF_FFFF, words[5] as u32);
+    number == structure.count()
+        && (kind == 0) == structure.top()
+        && (structure.top() || words[7] == record as u64 + 0x40)
+}
+
+impl Kept {
+    fn put(&mut self, record: usize, structure: Arc<Structure>, stands: impl Fn(usize, &Structure) -> bool) {
+        let all = self.by_record.get_or_insert_default();
+        all.insert(record, structure);
+        if all.len() > self.sweep_at {
+            all.retain(|&at, s| stands(at, s));
+            self.sweep_at = SWEEP.max(all.len() * 2);
+        }
+    }
+
+    fn change(&mut self, record: usize, i: u32, f: impl FnOnce(&mut Triangles)) {
+        if let Some(s) = self.by_record.as_mut().and_then(|all| all.get_mut(&record)) {
+            // (A build that took it has its own.)
+            if let Some(t) = Arc::make_mut(s).geometry_mut(i as usize) {
+                f(t);
+            }
+        }
+    }
+}
+
+/// The engine made the record at `record` from rows that say `structure`.
+pub fn made(record: usize, structure: Structure) {
+    kept().put(record, Arc::new(structure), stands);
+}
+
+/// The engine copied the record at `from` to `to`.
+pub fn moved(from: usize, to: usize) {
+    let mut kept = kept();
+    match kept.by_record.as_ref().and_then(|all| all.get(&from)).cloned() {
+        Some(s) => kept.put(to, s, stands),
+        // What was kept of another record there is not this one's.
+        None => drop(kept.by_record.as_mut().and_then(|all| all.remove(&to))),
+    }
+}
+
+/// The engine gave geometry `i` of a record other vertices, positions of three
+/// floats each.
+pub fn vertices_set(record: usize, i: u32, buffer: u64, stride: u32, vertices: u32) {
+    const THREE_FLOATS: u32 = 6;
+    kept().change(record, i, |t| {
+        (t.vertex_buffer, t.stride, t.vertices, t.vertex_format) = (buffer, stride & 0x7FFF, vertices, THREE_FLOATS);
+    });
+}
+
+/// The engine gave geometry `i` of a record other indices of `size` bytes.
+pub fn indices_set(record: usize, i: u32, buffer: u64, size: u32, indices: u32) {
+    let index = if size == 2 { Index::Short } else { Index::Long };
+    kept().change(record, i, |t| (t.index_buffer, t.index, t.indices) = (buffer, index, indices));
+}
+
+fn known(record: usize) -> Option<Arc<Structure>> {
+    let s = kept().by_record.as_ref()?.get(&record)?.clone();
+    stands(record, &s).then_some(s)
+}
+
+/// The build flags of a record whose rows are kept.
+pub fn flags_of(record: usize) -> Option<u32> {
+    known(record).map(|s| s.flags)
+}
+
+/// Whether the host builds structures, and so takes them from here.
+pub fn takes() -> bool {
+    crate::rt::builds()
+}
+
+/// A build the engine asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Build {
+    pub record: usize,
+    pub place: u64,
+    pub update: bool,
+    pub scratch: u64,
+    /// Where the compacted size goes; 0: not asked for.
+    pub size_to: u64,
+}
+
+const BUILT: usize = 0;
+const UNPACKED: usize = 1;
+const COPIED: usize = 2;
+const UNKNOWN: usize = 3;
+/// By the console's builder, from a function of the engine's that is not ours.
+const OTHERS: usize = 4;
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn count(what: usize, n: usize) {
+    COUNTS[what].fetch_add(n as u64, Relaxed);
+}
+
+/// Where a record keeps the console's description.
+const DESCRIPTION: usize = 0x28;
+
+fn inputs(record: usize) -> crate::rt::Inputs {
+    match known(record) {
+        Some(s) => crate::rt::Inputs::Typed(s),
+        None => {
+            count(UNKNOWN, 1);
+            crate::rt::Inputs::Console((record + DESCRIPTION) as u64)
+        }
+    }
+}
+
+/// Records `builds` on the title's list `list`.
+pub fn build(list: usize, builds: &[Build]) {
+    count(BUILT, builds.len());
+    let order = |b: &Build| crate::rt::Order {
+        dest: b.place,
+        scratch: b.scratch,
+        posts: if b.size_to == 0 { Vec::new() } else { vec![b.size_to] },
+        inputs: inputs(b.record),
+        update: b.update,
+    };
+    crate::rt::build(list, builds.iter().map(order).collect());
+}
+
+/// Builds the structures the engine would unpack, each a record and its place.
+pub fn unpack(list: usize, structures: &[(usize, u64)]) {
+    count(UNPACKED, structures.len());
+    crate::rt::rehydrate_typed(list, structures.iter().map(|&(record, place)| (place, inputs(record))).collect());
+}
+
+/// Compacts the structure at `source` to `place`.
+pub fn compact(list: usize, source: u64, place: u64) {
+    count(COPIED, 1);
+    crate::rt::copied(list, place, source, COMPACT);
+}
+/// D3D12's copy mode.
+const COMPACT: u32 = 1;
+
+/// What the engine's own function is about to give the console's builder.
+struct Expected {
+    build: Build,
+    structure: Option<Arc<Structure>>,
+}
+
+thread_local! {
+    static EXPECTED: std::cell::RefCell<VecDeque<Expected>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+static COMPARED: AtomicU64 = AtomicU64::new(0);
+/// Descriptions by what is wrong with them.
+static WRONG: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+fn wrong(what: &'static str, say: impl FnOnce() -> String) {
+    let mut wrong = WRONG.lock().unwrap_or_else(|e| e.into_inner());
+    let n = wrong.entry(what).or_default();
+    *n += 1;
+    if *n <= 4 {
+        tracing::warn!("native ray tracing: {what}: {} (the first 4 are said)", say());
+    }
+}
+
+/// With the check: `f` runs the engine's function, which is expected to hand
+/// over `builds`.
+pub fn expecting<R>(builds: &[Build], f: impl FnOnce() -> R) -> R {
+    EXPECTED.with_borrow_mut(|e| e.extend(builds.iter().map(|&build| Expected { build, structure: known(build.record) })));
+    let result = f();
+    let left = EXPECTED.with_borrow_mut(std::mem::take);
+    for e in left {
+        wrong("expected, but not handed over", || format!("{:x?}", e.build));
+    }
+    result
+}
+
+/// The expected build at `place`, next or behind others the engine left out.
+fn next_at(expected: &mut VecDeque<Expected>, place: u64) -> Option<(usize, Expected)> {
+    let at = expected.iter().position(|e| e.build.place == place)?;
+    let found = expected.remove(at);
+    expected.drain(..at);
+    found.map(|e| (at, e))
+}
+
+/// Whether the console's builder's work is compared. With ours in place, what
+/// still reaches it is counted.
+fn checked(number: u32) -> bool {
+    if mode() == Mode::On {
+        count(OTHERS, number as usize);
+    }
+    mode() == Mode::Check
+}
+
+/// With the check: the console's builder was given `number` descriptions of
+/// `size` bytes at `descriptions` (80: builds, 48: structures to unpack).
+pub(crate) fn compare(descriptions: u64, number: u32, size: u64) {
+    if !checked(number) {
+        return;
+    }
+    for i in 0..u64::from(number) {
+        let d = descriptions + i * size;
+        let Some([place, a, b, _, source, scratch]) = crate::rt::read::<[u64; 6]>(d) else { continue };
+        if place == 0 {
+            continue;
+        }
+        COMPARED.fetch_add(1, Relaxed);
+        let Some((left_out, e)) = EXPECTED.with_borrow_mut(|e| next_at(e, place)) else {
+            wrong("handed over, but not expected", || format!("{place:#x}"));
+            continue;
+        };
+        if left_out != 0 {
+            wrong("left out by the engine", || format!("{left_out} before {place:#x}"));
+        }
+        let update = halves(a).1 & 0x20 != 0;
+        if update != e.build.update {
+            wrong("an update or not", || format!("{update}, expected {:x?}", e.build));
+        }
+        if size == 80 {
+            if scratch != e.build.scratch {
+                wrong("scratch", || format!("{scratch:#x}, expected {:x?}", e.build));
+            }
+            if source != if update { place } else { 0 } {
+                wrong("source of an update", || format!("{source:#x}, expected {:x?}", e.build));
+            }
+            let asked = crate::rt::read::<[u64; 2]>(d + 0x30).filter(|p| p[0] as u32 != 0);
+            let to = asked.and_then(|p| crate::rt::read::<u64>(p[1])).unwrap_or(0);
+            if to != e.build.size_to {
+                wrong("where the size goes", || format!("{to:#x}, expected {:x?}", e.build));
+            }
+        }
+        let Some(ours) = e.structure else {
+            wrong("a record whose rows were not seen", || format!("{:#x}, {} of them", e.build.record, b as u32));
+            continue;
+        };
+        let Some(theirs) = crate::rt::console_structure(d + 8) else {
+            wrong("not readable", || format!("{d:#x}"));
+            continue;
+        };
+        for (what, ours, theirs) in differences(&ours, &theirs) {
+            wrong(what, || format!("ours {ours}, the console's {theirs}, record {:#x}", e.build.record));
+        }
+    }
+}
+
+/// With the check: the console's builder was told to compact.
+pub(crate) fn compare_copy(place: u64, source: u64, mode_given: u32) {
+    if !checked(1) {
+        return;
+    }
+    COMPARED.fetch_add(1, Relaxed);
+    // (An expected copy has its source for its record.)
+    match EXPECTED.with_borrow_mut(|e| next_at(e, place)) {
+        Some((0, e)) if e.build.record as u64 == source && mode_given == COMPACT => {}
+        _ => wrong("a copy", || format!("{source:#x} to {place:#x}, mode {mode_given}")),
+    }
+}
+
+/// The fields two descriptions differ in, each once, with the first values.
+fn differences(ours: &Structure, theirs: &Structure) -> Vec<(&'static str, String, String)> {
+    let mut out: Vec<(&'static str, String, String)> = Vec::new();
+    let mut see = |what: &'static str, a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| {
+        let (a, b) = (format!("{a:x?}"), format!("{b:x?}"));
+        if a != b && out.iter().all(|o| o.0 != what) {
+            out.push((what, a, b));
+        }
+    };
+    see("level", &ours.top(), &theirs.top());
+    // (The update is compared with the build.)
+    see("build flags", &(ours.flags & !0x20), &(theirs.flags & !0x20));
+    see("number", &ours.count(), &theirs.count());
+    match (&ours.parts, &theirs.parts) {
+        (Parts::Geometries(ours), Parts::Geometries(theirs)) => {
+            for (a, b) in ours.iter().zip(theirs) {
+                if a == b {
+                    continue;
+                }
+                let (Geometry::Triangles(a), Geometry::Triangles(b)) = (a, b) else {
+                    see("kind of geometry", a, b);
+                    continue;
+                };
+                see("geometry flags", &a.flags, &b.flags);
+                see("transform", &a.transform, &b.transform);
+                see("index format", &a.index, &b.index);
+                see("vertex format", &a.vertex_format, &b.vertex_format);
+                see("indices", &a.indices, &b.indices);
+                see("vertices", &a.vertices, &b.vertices);
+                see("index buffer", &a.index_buffer, &b.index_buffer);
+                see("vertex buffer", &a.vertex_buffer, &b.vertex_buffer);
+                see("stride", &a.stride, &b.stride);
+                see("order of corners", &a.swapped, &b.swapped);
+            }
+        }
+        (Parts::Instances(ours), Parts::Instances(theirs)) => {
+            for (a, b) in ours.iter().zip(theirs) {
+                // (Two bits of the console's are no flags of D3D12's.)
+                let of_row = |i: &Instance| i[13] & 0x0FFF_FFFF;
+                if a[..13] == b[..13] && of_row(a) == of_row(b) && a[14..] == b[14..] {
+                    continue;
+                }
+                see("instance's transform", &&a[..12], &&b[..12]);
+                see("instance's number and mask", &a[12], &b[12]);
+                see("instance's material row and flags", &of_row(a), &of_row(b));
+                see("instance's structure", &&a[14..], &&b[14..]);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Every thirty seconds, called with the frame line.
+pub(crate) fn report() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if mode() == Mode::Off {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l.elapsed().as_secs() < 30) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let records = kept().by_record.as_ref().map_or(0, HashMap::len);
+    if mode() == Mode::Check {
+        let wrong = WRONG.lock().unwrap_or_else(|e| e.into_inner());
+        let fields: String = wrong.iter().map(|(what, n)| format!(" [{what}: {n}]")).collect();
+        tracing::info!(
+            "native ray tracing, compared since the start: {} descriptions; differ:{}; records kept {records}",
+            COMPARED.load(Relaxed),
+            if fields.is_empty() { " none" } else { &fields },
+        );
+        return;
+    }
+    let [built, unpacked, copied, unknown, others] = COUNTS.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(
+        "native ray tracing since the start: {built} built, {unpacked} prebuilt ones built, {copied} compacted; \
+         {unknown} from the console's description, their rows not seen; {others} by way of the console's builder; \
+         records kept {records}"
+    );
 }
 
 #[cfg(test)]
@@ -275,8 +779,8 @@ mod tests {
         (row[8], row[9], row[10]) = (0xAB00_0123, 0b00101 << 59 | 0b10 << 24 | 0x456, 0x7000);
         assert!(instance(&row, 0b01).is_none());
         let i = instance(&row, 0b11).unwrap();
-        assert_eq!(i.Transform.map(f32::to_bits), [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14]);
-        assert_eq!((i._bitfield1, i._bitfield2, i.AccelerationStructure), (0xAB00_0123, 0x0500_0456, 0x7000));
+        assert_eq!(i[..12], [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14]);
+        assert_eq!(i[12..], [0xAB00_0123, 0x0500_0456, 0x7000, 0]);
         // The flags above the scenes are none of them.
         row[9] = 0b11111 << 59;
         assert!(instance(&row, u64::MAX).is_none());
@@ -298,5 +802,119 @@ mod tests {
         assert_eq!(of(2, 1 << 29), 5, "updates to come");
         assert_eq!(of(0, 3 << 29), 11, "and compaction");
         assert_eq!(of(2, 7 << 28), 4, "a top level");
+    }
+
+    fn triangles(vertices: u32) -> Triangles {
+        Triangles {
+            flags: 1,
+            transform: Transform::None,
+            index: Index::Short,
+            vertex_format: 6,
+            indices: 9,
+            vertices,
+            index_buffer: 0x2000,
+            vertex_buffer: 0x1000,
+            stride: 12,
+            swapped: false,
+        }
+    }
+
+    fn of(all: &[Triangles]) -> Structure {
+        Structure::of_geometries(4, all.iter().copied().map(Geometry::Triangles).collect())
+    }
+
+    #[test]
+    fn a_record_keeps_its_rows_through_copies_and_changes() {
+        let mut kept = Kept { by_record: None, sweep_at: 2 };
+        let first = Arc::new(of(&[triangles(1), triangles(2)]));
+        kept.put(0x100, first.clone(), |_, _| true);
+        kept.put(0x200, first.clone(), |_, _| true);
+        kept.change(0x200, 1, |t| t.vertices = 77);
+        kept.change(0x200, 2, |_| panic!("no such geometry"));
+        kept.change(0x300, 0, |_| panic!("no such record"));
+        let vertices = |kept: &Kept, at: usize| kept.by_record.as_ref().unwrap()[&at].geometry(1).unwrap().vertices;
+        assert_eq!((vertices(&kept, 0x100), vertices(&kept, 0x200)), (2, 77), "the copy alone is changed");
+        assert_eq!(first.geometry(1).unwrap().vertices, 2, "nor what a build took");
+        // One too many: those that no longer stand go.
+        kept.put(0x300, first, |at, _| at != 0x100);
+        let mut left: Vec<_> = kept.by_record.as_ref().unwrap().keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!((left, kept.sweep_at), (vec![0x200, 0x300], SWEEP));
+    }
+
+    /// A record as the engine lays it out, in memory of ours.
+    #[test]
+    fn a_record_of_another_kind_or_number_is_not_taken() {
+        let mut record = [0u64; 8];
+        let at = record.as_ptr() as usize;
+        (record[3], record[5], record[7]) = (0x8000_0002, 1, at as u64 + 0x40);
+        let (two, one) = (of(&[triangles(1), triangles(2)]), of(&[triangles(1)]));
+        std::hint::black_box(&mut record);
+        assert!(stands(at, &two) && !stands(at, &one) && !stands(0, &two));
+        assert!(!stands(at, &Structure::of_instances(4, vec![[0; 16]; 2])));
+        record[7] = 0;
+        std::hint::black_box(&mut record);
+        assert!(!stands(at, &two), "its memory holds something else");
+    }
+
+    #[test]
+    fn a_difference_is_named_by_its_field() {
+        let names = |a: &Structure, b: &Structure| differences(a, b).into_iter().map(|d| d.0).collect::<Vec<_>>();
+        let ours = of(&[triangles(1), triangles(2)]);
+        assert_eq!(names(&ours, &ours.clone()), [""; 0]);
+        let mut other = triangles(3);
+        (other.stride, other.swapped, other.transform) = (16, true, Transform::Rows([1; 12]));
+        assert_eq!(names(&ours, &of(&[triangles(1), other])), ["transform", "vertices", "stride", "order of corners"]);
+        assert_eq!(names(&ours, &of(&[triangles(1)])), ["number"]);
+        let mut theirs = ours.clone();
+        theirs.flags |= 0x20;
+        assert_eq!(names(&ours, &theirs), [""; 0], "an update is the build's");
+        let instances = |f: fn(&mut Instance)| {
+            let mut i = [7; 16];
+            f(&mut i);
+            Structure::of_instances(4, vec![i])
+        };
+        let plain = instances(|_| {});
+        assert_eq!(names(&plain, &instances(|i| i[13] |= 0xC000_0000)), [""; 0], "the console's two bits");
+        assert_eq!(names(&plain, &instances(|i| (i[3], i[15]) = (0, 0))), ["instance's transform", "instance's structure"]);
+        assert_eq!(names(&plain, &ours), ["level", "number"]);
+    }
+
+    /// What `0007_5480` writes for a row, read as the console's description,
+    /// says the same as the row.
+    #[test]
+    fn the_row_says_what_the_consoles_description_says() {
+        let matrix = counted();
+        let rows: [Row; 2] = [
+            [0b111, 0x1_0000, 0x2_0000, 7 << 32 | 0x000C_3506, 32 << 32 | 9, matrix.as_ptr() as u64],
+            [0b001, 0x3_0000, 0, 3 << 32 | 0x0008_0010, 0, 0],
+        ];
+        let turned: [u32; 12] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14];
+        let described: [[u32; 14]; 2] = {
+            let t = turned.as_ptr() as u64;
+            [
+                [0, 1, t as u32, (t >> 32) as u32, 53, 6, 9, 7, 0x2_0000, 0, 0x1_0020, 0, 0x800C, 0],
+                [0, 0, 0, 0, 0, 16, 0, 3, 0, 0, 0x3_0000, 0, 8, 0],
+            ]
+        };
+        let at = described.as_ptr() as u64;
+        let inputs: [u32; 6] = [1, 5 | 0x20, 2, 0, at as u32, (at >> 32) as u32];
+        let theirs = crate::rt::console_structure(inputs.as_ptr() as u64).unwrap();
+        // SAFETY: the matrix above.
+        let read = |at: u64| unsafe { *(at as *const [u64; 8]) };
+        let ours = rows.iter().map(|row| geometry(row, |b, o| b + u64::from(o), read)).collect();
+        let ours = Structure::of_geometries(build_flags(2 << 26 | 1 << 29 | 2), ours);
+        assert_eq!(differences(&ours, &theirs), []);
+        assert_eq!((ours.count(), ours.geometry(1).unwrap().vertex_format), (2, 16));
+        std::hint::black_box((&matrix, &turned, &described));
+    }
+
+    #[test]
+    fn what_the_engine_leaves_out_is_passed_over() {
+        let build = |place| Expected { build: Build { record: 1, place, update: false, scratch: 0, size_to: 0 }, structure: None };
+        let mut expected: VecDeque<_> = [10, 20, 30].map(build).into();
+        assert!(next_at(&mut expected, 40).is_none());
+        assert_eq!(next_at(&mut expected, 20).map(|(n, e)| (n, e.build.place)), Some((1, 20)));
+        assert_eq!(expected.len(), 1);
     }
 }
