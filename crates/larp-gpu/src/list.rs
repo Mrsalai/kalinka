@@ -2891,6 +2891,27 @@ fn execute_indirect_back(
     }
 }
 
+/// A dispatch by the three counts at `offset` of the title's buffer at `base`,
+/// `width` bytes long (`thin::packet`): the run of [`execute_indirect_back`]
+/// with no signature and no resource to read it from.
+fn dispatch_record_back(back: &mut Recorded, base: u64, width: u64, offset: u64) {
+    const DISPATCH: u32 = 2;
+    let spec = (DISPATCH, crate::indirect::PART_BYTES as u32, 1);
+    let source = crate::indirect::Buffer { base, width, offset };
+    let ran = crate::indirect::records(spec, source, None).is_some_and(|r| {
+        let mut ran = false;
+        with_back_state(back, |list, s| ran = s.execute_indirect(list, spec, r));
+        ran
+    });
+    if !ran {
+        INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(base = format_args!("{base:#x}"), width, offset, "compute packet: an indirect dispatch dropped (said once)")
+        });
+    }
+}
+
 /// Counts an indirect execution that was not recorded, and says so once per
 /// signature.
 #[cold]
@@ -3387,7 +3408,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
-mod thin;
+pub mod thin;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
 pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
 

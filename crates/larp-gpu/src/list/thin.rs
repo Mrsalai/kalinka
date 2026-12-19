@@ -94,6 +94,7 @@ pub(crate) fn on() -> bool {
 
 mod adapt;
 mod carry;
+pub mod packet;
 mod trace;
 use trace::RecordingTrace;
 
@@ -472,8 +473,13 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.most != 0 && carry::stays(op) {
-            self.carry.note(&self.words[at..]);
+        if self.most != 0 {
+            if op == COMPUTE {
+                // (Its calls, in the same words.)
+                self.carry.note(&self.words[at + 1 + packet::HEAD..]);
+            } else if carry::stays(op) {
+                self.carry.note(&self.words[at..]);
+            }
         }
         if self.words.len() >= chunk() {
             self.hand_over();
@@ -1423,6 +1429,7 @@ const fn runs(op: u64) -> bool {
         || op == Plain::DISPATCH_MESH as u64
         || op == Plain::DISPATCH_MESH_X as u64
         || op == Plain::EXECUTE_INDIRECT as u64
+        || op == COMPUTE
 }
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
@@ -2750,6 +2757,8 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 /// The render phase recorded from here on (only with `crate::listcost`).
 const PHASE: u64 = after(22);
+/// A dispatch with all that was set for it ([`packet`]).
+const COMPUTE: u64 = after(23);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2777,6 +2786,9 @@ fn name_of(op: u64) -> &'static str {
         "compute_constants", "graphics_constants", "index_buffer", "vertex_buffers", "targets", "clear_rtv",
         "clear_dsv", "copy_texture", "table", "root_view",
     ];
+    if op == COMPUTE {
+        return "compute packet";
+    }
     let op = op as usize;
     PLAIN_NAMES.get(op).or_else(|| OTHER.get(op.wrapping_sub(Plain::END as usize))).copied().unwrap_or("?")
 }
@@ -3036,13 +3048,12 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     crate::listcalls::made(|| crate::listcalls::Call::Table(slot, handle));
+    let [a, b, c] = table_words(compute, slot, handle);
+    front(this).put([TABLE, a, b, c]);
+}
+fn table_words(compute: bool, slot: u32, handle: u64) -> [u64; 3] {
     let noted = crate::tablefill::noted(handle);
-    front(this).put([
-        TABLE,
-        u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32,
-        handle,
-        noted.unwrap_or(0),
-    ]);
+    [u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)]
 }
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
     bind_table(this, true, slot, handle);
@@ -3055,13 +3066,11 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     crate::listcalls::made(|| crate::listcalls::Call::View(slot, address));
-    let size = state::root_size(compute, uav, slot, address);
-    front(this).put([
-        ROOT_VIEW,
-        u64::from(compute) | u64::from(slot) << 32,
-        address,
-        size,
-    ]);
+    let [a, b, c] = view_words(compute, uav, slot, address);
+    front(this).put([ROOT_VIEW, a, b, c]);
+}
+fn view_words(compute: bool, uav: bool, slot: u32, address: u64) -> [u64; 3] {
+    [u64::from(compute) | u64::from(slot) << 32, address, state::root_size(compute, uav, slot, address)]
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
@@ -3420,6 +3429,10 @@ fn translate_run<'a>(
                 } else {
                     super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
                 }
+            }
+            COMPUTE => {
+                let _zone = larp_tracy::zone_fine!("list: compute packet");
+                packet::play(back, w, counts);
             }
             plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;

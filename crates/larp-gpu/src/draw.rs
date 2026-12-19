@@ -6451,6 +6451,12 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
+    /// The compute root arguments set, to compare two states by.
+    #[cfg(test)]
+    pub(crate) fn compute_roots_text(&self) -> String {
+        format!("{:?}", self.compute)
+    }
+
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
     }

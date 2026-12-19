@@ -19,6 +19,11 @@
 
 pub(crate) mod address;
 
+/// What the engine's dispatches become.
+pub mod compute {
+    pub use crate::list::thin::packet::{Packet, Run};
+}
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};

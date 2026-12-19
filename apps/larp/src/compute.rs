@@ -13,6 +13,10 @@
 //! `LARP_NATIVE_COMPUTE=check` runs the engine's functions instead and
 //! compares each call they make with the plan made just before.
 //!
+//! `LARP_NATIVE_COMPUTE=packet` gives each dispatch to the list as one thing
+//! ([`Packet`]): what changed and what runs, with none of the console's list
+//! methods, command signatures or argument resources in between.
+//!
 //! The context, in bytes: +0x10 the program; +0x12520 bits for graphics,
 //! +0x12528 for compute; +0x12780 the list's holder, the list at its +0x48;
 //! +0x32148 the pipeline and +0x32150 the root signature bound last;
@@ -47,7 +51,7 @@ const FRAME_START: usize = 0x75D_F140;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-/// 1: ours; 2: the engine's, compared.
+/// 1: ours; 2: the engine's, compared; 3: ours, as packets.
 static WAY: AtomicU8 = AtomicU8::new(0);
 
 /// # Safety
@@ -190,6 +194,21 @@ pub(crate) unsafe fn binds(side: &Side, context: usize, program: usize, bits: u6
     out
 }
 
+/// Memory for table `i` of `program`, filled by the engine from the context's
+/// slots; its handle.
+unsafe fn fill_table(side: &Side, context: usize, program: usize, i: usize) -> u64 {
+    // SAFETY: the engine's own functions with their arguments.
+    unsafe {
+        let layout = get::<usize>(program + side.layouts + 8 * i);
+        let memory: extern "system" fn(usize, *mut [u64; 4], u32) -> u64 = std::mem::transmute(engine(TABLE_MEMORY));
+        let fill: extern "system" fn(usize, usize, u64) -> u64 = std::mem::transmute(engine(TABLE_FILL));
+        let mut at = [0u64; 4];
+        memory(context + 0x1_2780, &mut at, u32::from(get::<u16>(layout + 8)));
+        fill(context, layout, at[0]);
+        at[0].wrapping_add(get::<u64>(engine(TABLE_WINDOW)))
+    }
+}
+
 /// States `binds` on `list`.
 pub(crate) unsafe fn state(side: &Side, context: usize, program: usize, list: usize, binds: &Binds) {
     // SAFETY: as the engine's function: the context is this thread's, the
@@ -200,15 +219,7 @@ pub(crate) unsafe fn state(side: &Side, context: usize, program: usize, list: us
             let Some((slot, t)) = *t else { continue };
             let handle = match t {
                 Table::At { handle, .. } => handle,
-                Table::Filled => {
-                    let layout = get::<usize>(program + side.layouts + 8 * i);
-                    let memory: extern "system" fn(usize, *mut [u64; 4], u32) -> u64 = std::mem::transmute(engine(TABLE_MEMORY));
-                    let fill: extern "system" fn(usize, usize, u64) -> u64 = std::mem::transmute(engine(TABLE_FILL));
-                    let mut at = [0u64; 4];
-                    memory(context + 0x1_2780, &mut at, u32::from(get::<u16>(layout + 8)));
-                    fill(context, layout, at[0]);
-                    at[0].wrapping_add(get::<u64>(engine(TABLE_WINDOW)))
-                }
+                Table::Filled => fill_table(side, context, program, i),
             };
             put(context + side.bound + 8 * i, handle);
             method!(list, side.methods[0], u32, u64)(list, u32::from(slot), handle);
@@ -260,6 +271,55 @@ fn table(bits: u64, given: u64, bound: u64, again: bool) -> Option<Table> {
     Some(if given == 0 { Table::Filled } else { Table::At { handle: given, kept: false } })
 }
 
+use larp_hle::native::compute::{Packet, Run};
+
+/// What [`flush_native`] states, into a packet. `list` gets only the barriers
+/// collected so far.
+unsafe fn flush_packet(context: usize, list: usize, packet: &mut Packet) {
+    // SAFETY: as in `flush_native` and `state`.
+    unsafe {
+        let program = get::<usize>(context + 0x10);
+        let plan = plan(context);
+        if let Some(pipeline) = plan.pipeline {
+            put(context + 0x3_2148, pipeline);
+            put(list + 0x544, get::<[u8; 32]>(pipeline + 0x10));
+            packet.pipeline(pipeline);
+            put(context + 0x1_23B0, 0u64);
+            put(context + 0x1_2520, 0x3FF_FFFD_FFFFu64);
+        }
+        if let Some(signature) = plan.root_signature {
+            put(context + 0x3_2150, signature);
+        }
+        let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
+        barriers(context + 0x1_2780);
+        let side = &COMPUTE;
+        for (i, t) in plan.binds.tables.iter().enumerate() {
+            let Some((slot, t)) = *t else { continue };
+            let handle = match t {
+                Table::At { handle, .. } => handle,
+                Table::Filled => fill_table(side, context, program, i),
+            };
+            put(context + side.bound + 8 * i, handle);
+            packet.table(u32::from(slot), handle);
+        }
+        for (bit, unordered, from, views) in [(SRVS, false, side.srv_slots, side.srvs), (UAVS, true, side.uav_slots, side.uavs)] {
+            if plan.binds.bits & bit == 0 {
+                continue;
+            }
+            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
+            for k in 0..usize::from(count) {
+                packet.view(unordered, u32::from(first) + k as u32, get(context + views + 8 * k));
+            }
+        }
+        let (slot, count) = (get::<u8>(program + side.constant_slot), get::<u8>(program + side.constant_slot + 1));
+        if plan.binds.bits & CONSTANTS != 0 && count != 0 {
+            let values = std::slice::from_raw_parts((context + side.constants) as *const u32, usize::from(count));
+            packet.constants(u32::from(slot), values);
+        }
+        put(context + 0x1_2528, 0u64);
+    }
+}
+
 unsafe fn flush_native(context: usize) {
     // SAFETY: as the engine's function: the context is this thread's, the
     // program's numbers stay inside its arrays, and the methods are the
@@ -290,7 +350,7 @@ unsafe fn flush_native(context: usize) {
 extern "system" fn flush(context: usize) -> u64 {
     // SAFETY: called as the engine calls its function.
     unsafe {
-        if WAY.load(Relaxed) == 1 {
+        if WAY.load(Relaxed) != 2 {
             flush_native(context);
             return 0;
         }
@@ -376,27 +436,36 @@ pub(crate) unsafe fn collect(context: usize, kind: usize) -> u64 {
 }
 
 /// Before a dispatch of `context`: what [`collect`] does, then the flush.
-/// The open list.
-unsafe fn prepare(context: usize) -> usize {
+/// The open list, and what is to be given to it with the run, if it takes
+/// packets.
+unsafe fn prepare(context: usize) -> (usize, Option<Packet>) {
     // SAFETY: the context of this thread and its fields.
     unsafe {
         let list = list_of(context);
+        let mut packet = (WAY.load(Relaxed) == 3 && Packet::taken_by(list)).then(Packet::default);
         let bits = collect(context, 1);
         if get::<u64>(context + 0x1_2528) != 0 {
-            flush_native(context);
+            match &mut packet {
+                Some(packet) => flush_packet(context, list, packet),
+                None => flush_native(context),
+            }
         }
         const BOTH: u64 = 0x70_0000_F0FF;
         if bits & BOTH != 0 {
             put(context + 0x1_2520, get::<u64>(context + 0x1_2520) | BOTH);
         }
-        list
+        (list, packet)
     }
 }
 
 extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
     // SAFETY: called as the engine calls its function.
     unsafe {
-        let list = prepare(context);
+        let (list, packet) = prepare(context);
+        if let Some(packet) = packet {
+            packet.record(list, Run::Groups([x, y, z]));
+            return 0;
+        }
         method!(list, 0x70, u32, u32, u32)(list, x, y, z)
     }
 }
@@ -406,6 +475,21 @@ extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
 pub(crate) unsafe fn execute(list: usize, signature: usize, arguments: usize, offset: u64) -> u64 {
     // SAFETY: the list's `ExecuteIndirect` with one of the engine's signatures.
     unsafe { method!(list, 0x1E8, usize, u32, usize, u64, usize, u64)(list, get(engine(signature)), 1, arguments, offset, 0, 0) }
+}
+
+/// The dispatch by the record `place` names, a resource and an offset, asked
+/// after the engine's own hook has run.
+unsafe fn dispatch_record(context: usize, place: impl FnOnce() -> (usize, u64)) -> u64 {
+    // SAFETY: the context of this thread; a resource of the engine's.
+    unsafe {
+        let (list, packet) = prepare(context);
+        let (resource, offset) = place();
+        if let Some(packet) = packet {
+            packet.record(list, Run::Record { resource, offset });
+            return 0;
+        }
+        execute(list, SIGNATURE, resource, offset)
+    }
 }
 
 /// The resource of a buffer object and `offset` in it: +0x10 flags, +0x14
@@ -426,20 +510,12 @@ pub(crate) unsafe fn arguments_at(address: u64) -> (usize, u64) {
 
 extern "system" fn indirect(context: usize, buffer: usize, offset: u32) -> u64 {
     // SAFETY: called as the engine calls its function.
-    unsafe {
-        let list = prepare(context);
-        let (resource, at) = arguments_of(buffer, offset);
-        execute(list, SIGNATURE, resource, at)
-    }
+    unsafe { dispatch_record(context, || arguments_of(buffer, offset)) }
 }
 
 extern "system" fn indirect_at(context: usize, address: u64, offset: u32) -> u64 {
     // SAFETY: as above.
-    unsafe {
-        let list = prepare(context);
-        let (resource, at) = arguments_at(address.wrapping_add(u64::from(offset)));
-        execute(list, SIGNATURE, resource, at)
-    }
+    unsafe { dispatch_record(context, || arguments_at(address.wrapping_add(u64::from(offset)))) }
 }
 
 /// Replaces all in the image at `base` if the run asked for it. Call before
@@ -448,6 +524,7 @@ pub fn install(hash: &str, base: usize) {
     let way = match std::env::var("LARP_NATIVE_COMPUTE").as_deref().map(str::trim) {
         Ok("1") => 1,
         Ok("check") => 2,
+        Ok("packet") => 3,
         _ => return,
     };
     if !hash.eq_ignore_ascii_case(crate::flush::BUILD) || larp_hle::flushlog::on() {
@@ -463,11 +540,11 @@ pub fn install(hash: &str, base: usize) {
         (INDIRECT_AT, indirect_at as *const () as usize),
     ];
     // (Compared, the engine's dispatches call the flush themselves.)
-    for (i, (at, hook)) in hooks.into_iter().enumerate().take(if way == 1 { 4 } else { 1 }) {
+    for (i, (at, hook)) in hooks.into_iter().enumerate().take(if way == 2 { 1 } else { 4 }) {
         // SAFETY: offsets of this exact image, whose bytes are compared
         // first; no title code runs yet.
         match unsafe { larp_loader::detour(base + at, &ENTRY, &[], hook, &ORIGINAL[i]) } {
-            Ok(()) => tracing::info!("native compute: title+{at:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
+            Ok(()) => tracing::info!("native compute: title+{at:#x} is {}", ["replaced", "compared", "replaced, with packets"][usize::from(way) - 1]),
             Err(e) => tracing::error!("native compute: title+{at:#x} not replaced: {e}"),
         }
     }
