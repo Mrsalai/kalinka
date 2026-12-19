@@ -75,7 +75,7 @@ pub fn panel_position() -> PanelPosition {
 }
 
 pub fn ask_menu_scale(percent: u32) {
-    MENU_PERCENT.store(percent.clamp(75, 115), Ordering::Relaxed);
+    MENU_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
 }
 
 pub fn menu_scale() -> u32 {
@@ -88,4 +88,26 @@ pub fn ask_overlay_opacity(percent: u32) {
 
 pub fn overlay_opacity() -> u32 {
     OPACITY.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+pub enum HudOption {
+    PanelOpacity,
+    MenuOpacity,
+    Accent,
+    Temperature,
+    Power,
+}
+
+static HUD: [AtomicU32; 5] = [
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(1), AtomicU32::new(1),
+];
+
+pub fn ask_hud_option(option: HudOption, value: u32) {
+    HUD[option as usize].store(value, Ordering::Relaxed);
+}
+
+fn hud(option: HudOption) -> u32 {
+    HUD[option as usize].load(Ordering::Relaxed)
 }

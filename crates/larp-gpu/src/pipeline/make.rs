@@ -2571,7 +2571,26 @@ fn progress(baseline: ProgressCounts) {
 }
 
 fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {
+    let english = larp_core::i18n::language() == "en";
+    let translate = |label: &str| -> String {
+        if english { return label.into(); }
+        larp_core::i18n::text(match label {
+            "Checking the shader cache" => "hud.check",
+            "Finishing up" => "hud.finish",
+            "Compiling missing shaders" => "hud.missing",
+            "Loading shaders from the cache" => "hud.load",
+            "Compiling shaders" => "hud.compile",
+            "Preparing shaders" => "hud.prep",
+            _ => return label.into(),
+        }).to_owned()
+    };
     let warning = pressure.map(|Pressure { resource, slots }| {
+        if !english {
+            return larp_core::i18n::format(match resource {
+                super::MemoryLimit::Commit => "live.commit",
+                super::MemoryLimit::Ram => "live.ram",
+            }, &[&slots]);
+        }
         let resource = match resource {
             super::MemoryLimit::Commit => "virtual memory",
             super::MemoryLimit::Ram => "free RAM",
@@ -2580,8 +2599,8 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
         format!("Low on {resource}, up to {slots} {workers}")
     });
     larp_overlay::Notice::Progress {
-        headline: text.headline.into(),
-        detail: text.detail.map(str::to_owned),
+        headline: translate(text.headline),
+        detail: text.detail.map(translate),
         done: (text.meter && of != 0).then_some((made, of)),
         warning,
     }

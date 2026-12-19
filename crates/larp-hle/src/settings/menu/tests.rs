@@ -722,6 +722,7 @@ fn settings_mouse_clicks_the_displayed_switch_and_scrolls_both_ways() {
     assert!(mouse::handle(&mut s, click, at, now));
     change::flush(&mut s);
     assert!(std::fs::read_to_string(&s.path).unwrap().contains("first_person = on"));
+    select(&mut s, Tab::Graphics, Item::Option("upscaler"));
     let mut view = view::build(&mut s);
     view.scroll = 0.0;
     let step = view.scroll_most().min(100.0);
@@ -835,13 +836,13 @@ fn panel_edits_preview_before_save_round_trip_and_reset() {
     for (key, action, saved, expected) in [
         ("panel_position", Action::Step(1), "top-right", (TopRight, 100, 80)),
         ("panel_position", Action::Fraction(1.0), "bottom-right", (BottomRight, 100, 80)),
-        ("menu_scale", Action::Fraction(0.125), "80%", (TopLeft, 80, 80)),
-        ("menu_scale", Action::Fraction(1.0), "115%", (TopLeft, 115, 80)),
+        ("menu_scale", Action::Fraction(1.0/12.0), "80%", (TopLeft, 80, 80)),
+        ("menu_scale", Action::Fraction(1.0), "200%", (TopLeft, 200, 80)),
         ("overlay_opacity", Action::Fraction(0.0), "40%", (TopLeft, 100, 40)),
         ("overlay_opacity", Action::Step(1), "85%", (TopLeft, 100, 85)),
     ] {
         assert!(file::default_text().contains(&format!("{key} = default\n")));
-        select(&mut s, Tab::Display, Item::Option(key));
+        select(&mut s, Tab::Interface, Item::Option(key));
         assert!(act(&mut s, action, now));
         assert_eq!(state(), expected);
         assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
@@ -874,10 +875,10 @@ fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
     let text = "[picture]\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
     s.file = file::File::parse(text);
     s.opts = crate::settings::options(&s.path, &s.file);
-    for (key, label) in [("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
+    for (key, label) in [("panel_position", "bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
         let opt = option(&s, key).unwrap();
         crate::settings::ours(opt.def, opt.written());
-        select(&mut s, Tab::Display, Item::Option(key));
+        select(&mut s, Tab::Interface, Item::Option(key));
         let v = s.menu.shown.as_ref().unwrap();
         let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
         assert_eq!(row.control, Control::Fixed(label.into()));
@@ -898,14 +899,14 @@ fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
     let text = "[picture]\nmenu_scale = default\n";
     std::fs::write(&s.path, text).unwrap();
     let item = Item::Option("menu_scale");
-    select(&mut s, Tab::Display, item);
+    select(&mut s, Tab::Interface, item);
     let v = s.menu.shown.as_ref().unwrap();
     let at = (0..640).map(|y| Point::new(560.0, y as f32))
         .find(|&p| matches!(v.target(p), Some(Target::Slider(i, _)) if i == v.selected)).unwrap();
     let now = Instant::now();
     let down = Pointer { down: true, moved: true, ..Pointer::default() };
     assert!(mouse::handle(&mut s, Pointer { pressed: true, ..down }, at, now));
-    for (x, size) in [(0.0, 75), (2000.0, 115), (0.0, 75)] {
+    for (x, size) in [(0.0, 75), (2000.0, 200), (0.0, 75)] {
         s.menu.shown = Some(view::build(&mut s));
         mouse::handle(&mut s, down, Point::new(x, -20.0), now);
         assert_eq!(s.menu.selected(), Some(item));
@@ -1036,5 +1037,27 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
         assert_eq!(row.control, Control::Fixed(label.into()));
         assert_eq!(row.tag.as_ref().unwrap().text, "Not installed");
         assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
+    }
+}
+
+#[test]
+fn dynamic_feedback_preserves_values_across_language_switches() {
+    if !isolated(&[("LARP_LANGUAGE", "")]) { return; }
+    use larp_core::i18n::{format as message, language, languages, set_language};
+    for (tag, _) in languages() {
+        set_language(Some(tag));
+        assert_eq!(language(), tag);
+        let counts = message("dyn.pipes", &[&"123", &"456"]);
+        let cap = message("dyn.gpu", &[&"DLSS INT8", &3]);
+        let notice = message("dyn.active", &[&3, &cap]);
+        let status = feedback::display("DLSS 3x configured, recent average 2.5x.".to_owned());
+        assert!(counts.contains("123") && counts.contains("456"), "{tag}: {counts}");
+        assert!(notice.contains("DLSS INT8") && notice.matches("3x").count() == 2, "{tag}: {notice}");
+        assert!(status.contains("3x") && status.contains("2.5x"), "{tag}: {status}");
+        if tag != "en" {
+            assert!(!counts.contains("pipelines ready"), "{tag}: {counts}");
+            assert!(!notice.contains("supports up to"), "{tag}: {notice}");
+            assert!(!status.contains("recent average"), "{tag}: {status}");
+        }
     }
 }

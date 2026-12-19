@@ -74,8 +74,16 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 
 fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
+        "language" => Some("auto"),
+        "panel_opacity" => Some("auto"),
+        "menu_opacity" => Some("auto"),
+        "hud_colour" => Some("orange"),
+        "gpu_temp" => Some("on"),
+        "gpu_watts" => Some("on"),
+        "perf_overlay" => Some("off"),
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),
+        "menu_scale" | "panel_scale" => Some("100%"),
         _ => def.target.layer_default(),
     }
 }
@@ -194,6 +202,12 @@ pub fn rain_fix() -> Option<bool> {
 /// Called once during startup, after the weather update hook is ready.
 pub fn set_rain_hook_available() {
     RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn sync_perf_overlay() {
+    if let Some(s) = state().as_mut() {
+        menu::sync_perf_overlay(s);
+    }
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -333,8 +347,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => match s.key {
+            "language" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+            "perf_overlay" => match text.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "off" => Some(0.0),
+                "mini" | "small" | "simple" => Some(1.0),
+                _ => Some(2.0),
+            },
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-            "menu_scale" => parse_panel_scale_env(&text, 75, 115),
+            "menu_scale" => parse_panel_scale_env(&text, 75, 200),
             "overlay_opacity" => parse_panel_scale_env(&text, 40, 100),
             _ => parse_panel_scale_env(&text, 75, 200),
         },
@@ -431,7 +451,7 @@ fn ours_status(def: &Setting) -> String {
         if def.key == "hdr_peak_brightness"
             && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
         {
-            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+            return larp_core::i18n::format("dyn.hdr", &[&format_args!("{peak:.0}")]);
         }
     }
     match def.target {
@@ -1861,8 +1881,8 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP); // Wrap to performance alerts at the bottom of Display.
+        press(PREV_PAGE);
+        press(UP); // Performance alerts at the bottom of Interface.
         for (action, label, mode) in [
             (LEFT, "auto", Mode::Auto),
             (LEFT, "off", Mode::Off),
@@ -1921,7 +1941,7 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
+        press(PREV_PAGE);
         press(UP);
         press(UP); // Overlay opacity
         press(UP); // Settings menu size

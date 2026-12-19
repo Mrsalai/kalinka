@@ -201,7 +201,7 @@ fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warn
         let x = PAD + WIDTH - text::measure(&percent, TITLE);
         title_width = x - PAD - 10.0;
         layout.line(x, 25.0, percent, TITLE, Tone::Normal);
-        let counts = format!("{} of {} pipelines ready", count(ready), count(total));
+        let counts = larp_core::i18n::format("dyn.pipes", &[&count(ready), &count(total)]);
         paragraph(&mut layout, &counts, Tone::Muted, &mut y);
         layout.meter = Some((Rect::new(PAD, y + 10.0, WIDTH, 6.0), ready as f32 / total as f32));
         y += 16.0;

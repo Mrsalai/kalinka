@@ -78,6 +78,20 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn with_accent(mut self, colour: u32) -> Self {
+        let accent = match colour {
+            1 => 0x64cdf8,
+            2 => 0x72e27b,
+            3 => 0xcc9dff,
+            4 => 0xff726b,
+            5 => 0xf9faff,
+            _ => 0xff9b46,
+        };
+        self.accent = Rgb::hex(accent).readable_on(self.bg);
+        self.on_accent = self.on_accent.readable_on(self.accent);
+        self
+    }
+
     /// As more of the scene shows through, move secondary ink towards
     /// the theme's foreground (darker on Paper). Keep captions distinct.
     pub fn for_opacity(self, percent: u32) -> Self {

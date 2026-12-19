@@ -78,6 +78,12 @@ impl<'a> Layout<'a> {
             let height = 9.0 + ROW * (heading.len() + tip.len()) as f32 + 10.0;
             layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
+        if let Some(value) = view.temperature {
+            layout.line(6.0, larp_core::i18n::text("vsetting.gpu_temp.label"), format!("{value} °C"), false);
+        }
+        if let Some(value) = view.watts {
+            layout.line(6.0, larp_core::i18n::text("vsetting.gpu_watts.label"), format!("{value} W"), false);
+        }
         if let Some(full) = full {
             layout.resources(full);
             if let Some(warp) = &full.frame_warp {
@@ -120,32 +126,32 @@ impl<'a> Layout<'a> {
         if let Some(Cpu { own, pc, busiest_thread }) = full.cpu {
             self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
             if pc >= 90.0 || pc - own >= 20.0 {
-                self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
+                self.meter(larp_core::i18n::text("ui.pc"), percent(pc), Some(pc / 100.0), pc >= 90.0);
             }
             if let Some(thread) = busiest_thread {
-                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0);
+                self.meter(larp_core::i18n::text("ui.thread"), percent(thread), Some(thread / 100.0), thread >= 90.0);
             }
         }
         let ram = (full.ram_total > 0).then(|| full.ram as f32 / full.ram_total as f32);
         self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0));
         if let Some(mb) = full.copied_mb {
-            self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
+            self.line(3.0, larp_core::i18n::text("ui.copy"), format!("{mb:.1} MB"), false);
         }
         if let Some(vram) = &full.vram {
             let rows = pool_rows(&vram.pools, self.size.width - 2.0 * PAD).count() as f32;
             let legend = if rows > 0.0 { 8.0 + rows * (ROW + 1.0) - 1.0 } else { 0.0 };
             self.push(12.0, ROW + 6.0 + 8.0 + legend, Block::Memory(vram));
             if vram.budget > 0 && vram.target.is_some_and(|target| target > 0 && target != vram.budget) {
-                self.line(4.0, "Windows budget", format!("{:.1} GB", gb(vram.budget)), vram.used > vram.budget);
+                self.line(4.0, larp_core::i18n::text("ui.budget"), format!("{:.1} GB", gb(vram.budget)), vram.used > vram.budget);
             }
         }
         if let Some((used, budget)) = full.shared.filter(|&(used, _)| used > 0) {
             let value = if budget > 0 {
-                format!("{:.1} of {:.1} GB", gb(used), gb(budget))
+                format!("{:.1} / {:.1} GB", gb(used), gb(budget))
             } else {
                 format!("{:.1} GB", gb(used))
             };
-            self.line(4.0, "Shared memory", value, budget > 0 && used >= budget);
+            self.line(4.0, larp_core::i18n::text("ui.shared"), value, budget > 0 && used >= budget);
         }
     }
 
@@ -164,17 +170,17 @@ impl<'a> Layout<'a> {
             }
             FrameWarp::Active { input_age_ms, gpu_ms, degrees } => {
                 self.line(9.0, "Reflex Frame Warp", format!("{degrees:.1}°"), false);
-                self.line(1.0, "Input age", format!("{input_age_ms:.1} ms"), false);
-                self.line(1.0, "Warp GPU time", format!("{gpu_ms:.2} ms"), false);
+                self.line(1.0, larp_core::i18n::text("ui.age"), format!("{input_age_ms:.1} ms"), false);
+                self.line(1.0, larp_core::i18n::text("ui.warp"), format!("{gpu_ms:.2} ms"), false);
             }
         }
     }
 
     fn pipelines(&mut self, p: Pipelines) {
         self.push(9.0, 1.0, Block::Divider);
-        self.line(9.0, "Pipelines", format!("{} ready", count(p.ready)), false);
+        self.line(9.0, larp_core::i18n::text("ui.pipes"), format!("{} {}", count(p.ready), larp_core::i18n::text("ui.ready")), false);
         if p.making > 0 || p.queued > 0 {
-            self.line(1.0, "In progress", format!("{} building, {} queued", count(p.making), count(p.queued)), false);
+            self.line(1.0, larp_core::i18n::text("ui.progress"), format!("{} {} / {} {}", count(p.making), larp_core::i18n::text("ui.building"), count(p.queued), larp_core::i18n::text("ui.queued")), false);
         }
     }
 }
@@ -226,7 +232,7 @@ mod tests {
         for row in rows {
             let column = if row.len() == 1 { width } else { (width - COLUMN_GAP) / 2.0 };
             for pool in row {
-                let used = POOL_LABEL_X + text::measure(&pool.name, LABEL) + POOL_GAP + text::measure("100.0", VALUE);
+                let used = POOL_LABEL_X + text::measure(crate::perf::pool_name(&pool.name), LABEL) + POOL_GAP + text::measure("100.0", VALUE);
                 assert!(used <= column);
             }
         }

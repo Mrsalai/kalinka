@@ -53,11 +53,25 @@ pub(super) fn panel_open() -> bool {
 
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
+    update_size(None);
+}
+
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+pub fn set_size(target: Size) {
+    update_size(Some(target));
+}
+
+fn update_size(target: Option<Size>) {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let step = target.map_or(1, |target| (target as u32 + 3 - size() as u32) % 3);
+    if step == 0 { return; }
+    let next = TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step);
     match Size::of(next) {
         Size::Off => {
             *held = None;
@@ -548,13 +562,23 @@ mod sampler {
     }
 
     fn sample_panels() {
+        let mut probe = crate::nvml::PanelProbe::default();
         loop {
             let figures = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut work = WAKE.wait_while(work, |w| w.pending.is_none()).unwrap_or_else(|e| e.into_inner());
                 work.pending.take().expect("waited for a snapshot")
             };
-            let result = std::panic::catch_unwind(|| figures.view());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut view = figures.view();
+                let temp = overlay::hud(overlay::HudOption::Temperature) != 0;
+                let power = overlay::hud(overlay::HudOption::Power) != 0;
+                if (temp || power) && let Some(sensor) = crate::host::host().and_then(|host| probe.get(figures.toggles, host)) {
+                    if temp { view.temperature = sensor.celsius(); }
+                    if power { view.watts = sensor.watts().map(|w| w.round() as u32); }
+                }
+                view
+            }));
             // Serialize publication with clear() so a slow query cannot
             // reopen the panel after F9 hid it or switched sessions.
             let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -694,6 +718,8 @@ mod sampler {
             let full = Size::of(self.toggles) == Size::Full;
             let rate = self.rate();
             PerfView {
+                temperature: None,
+                watts: None,
                 version: overlay::version().into(),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),

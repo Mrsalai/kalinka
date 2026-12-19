@@ -49,7 +49,7 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     let style = TextStyle::new(Face::SemiBold, 15.0);
     let y = CLOSE.center().y;
     let x = CLOSE.x + 10.0;
-    let width = text(c, x, y, "Close", style, if hover { t.fg } else { t.muted });
+    let width = text(c, x, y, &fit(larp_core::i18n::text("ui.close"), style, CLOSE.width - 64.0), style, if hover { t.fg } else { t.muted });
     widgets::key_cap(c, t, Point::new(x + width + 8.0, y), "Esc");
 }
 
@@ -187,10 +187,10 @@ fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
     card(c, t, VRAM);
     let y = VRAM.y + 24.0;
     let bold = TextStyle::new(Face::Bold, BODY.size);
-    text(c, BAR.x, y, "VRAM in use", bold, t.fg);
+    text(c, BAR.x, y, larp_core::i18n::text("ui.vram"), bold, t.fg);
     let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
     let limit = memory.target.unwrap_or(memory.budget);
-    let suffix = if limit == 0 { " GB".into() } else { format!(" of {:.1} GB", gb(limit)) };
+    let suffix = if limit == 0 { " GB".into() } else { format!(" / {:.1} GB", gb(limit)) };
     let x = BAR.right() - measure(&suffix, BODY);
     let used = format!("{:.1}", gb(memory.used));
     text(c, x - measure(&used, bold), y, &used, bold, t.fg);
@@ -227,7 +227,7 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         y += FACT_HEIGHT;
     }
     if let Some(rect) = layout.reset {
-        widgets::button(c, t, rect, RESET, ButtonLook::Plain, view.hover == Some(Target::Reset), false);
+        widgets::button(c, t, rect, reset_label(), ButtonLook::Plain, view.hover == Some(Target::Reset), false);
     }
 }
 

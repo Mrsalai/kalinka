@@ -78,6 +78,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         hover: s.menu.hover,
         rows,
     };
+    localize(&mut view, &s.menu.items);
     view.scroll = view.scroll.min(view.scroll_most());
     if std::mem::take(&mut s.menu.reveal) && item.is_some() {
         view.scroll = view.scroll_to(selected);
@@ -103,6 +104,24 @@ fn hints(listening: bool) -> Vec<KeyHint> {
 fn value(opt: &Opt, number: Option<f64>) -> String {
     let Some(v) = number else { return "Game".into() };
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+        use larp_core::i18n::{language_name, lookup, system_language_name, text};
+        if opt.def.key == "language" {
+            return language_name(c.text).map(str::to_owned)
+                .unwrap_or_else(|| format!("{} ({})", text("menu.choice.auto"), system_language_name()));
+        }
+        let word = c.text.replace('-', "_");
+        if opt.def.key == "perf_overlay" {
+            if let Some(t) = lookup(&format!("vmenu.perf.{word}")) {
+                return t.to_owned();
+            }
+        }
+        for prefix in ["vmenu.hud", "menu.choice"] {
+            if let Some(t) = lookup(&format!("{prefix}.{word}")) {
+                if matches!(opt.def.key, "panel_position" | "hud_colour" | "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts") {
+                    return t.to_owned();
+                }
+            }
+        }
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
     if opt.def.target == OptionTarget::PanelScale {
@@ -181,7 +200,7 @@ fn setting(s: &State, item: Item) -> Setting {
 fn fixed_info(title: &str, about: &str, var: &str) -> Info {
     Info {
         title: title.into(),
-        about: format!("{about} The environment variable {var} fixes this value."),
+        about: larp_core::i18n::format("dyn.env", &[&about, &var]),
         ..Info::default()
     }
 }
@@ -252,11 +271,61 @@ fn status(s: &State, item: Item) -> Option<Status> {
             }
             if matches!(opt.when(s.live), When::Start(_)) && opt.running != opt.wanted {
                 let running = opt.running.map(|i| opt.def.choices[i].value).or_else(|| default_value(s, opt));
-                format!("This run: {}", value(opt, running))
+                larp_core::i18n::format("dyn.run", &[&larp_core::i18n::ui(&value(opt, running))])
             } else {
-                crate::settings::ours_status(opt.def)
+                super::feedback::display(crate::settings::ours_status(opt.def))
             }
         }
     };
     (!text.is_empty()).then_some(Status { text, problem: false })
+}
+
+fn localize(view: &mut SettingsView, items: &[Option<Item>]) {
+    if larp_core::i18n::language() == "en" { return; }
+    use larp_core::i18n::{lookup, overlay_text};
+    let translate = |s: &mut String| *s = overlay_text(s);
+    let setting_text = |item: Option<Item>, field: &str, text: &mut String| {
+        if let Some(Item::Option(key)) = item {
+            let key = if key == "panel_position" { "panel_corner" } else { key };
+            if let Some(t) = lookup(&format!("vsetting.{key}.{field}")) {
+                *text = t.to_owned();
+                return;
+            }
+        }
+        translate(text);
+    };
+    for tab in &mut view.tabs {
+        if tab == "Interface" {
+            *tab = larp_core::i18n::text("vmenu.page.interface").to_owned();
+        } else {
+            translate(tab);
+        }
+    }
+    for (row, &item) in view.rows.iter_mut().zip(items) {
+        match row {
+            Row::Heading { title, note, .. } => {
+                translate(title);
+                if let Some(n) = note { translate(n); }
+            }
+            Row::Setting(r) => {
+                setting_text(item, "label", &mut r.label);
+                if let Some(t) = &mut r.tag { translate(&mut t.text); }
+                match &mut r.control {
+                    Control::Stepper {value, ..} | Control::Slider {value, ..} | Control::Button(value) | Control::Fixed(value) => translate(value),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let item = items.get(view.selected).copied().flatten();
+    setting_text(item, "label", &mut view.info.title);
+    if view.info.about.contains("environment variable") || view.info.about.contains("LARP_") {
+        translate(&mut view.info.about);
+    } else {
+        setting_text(item, "about", &mut view.info.about);
+    }
+    if let Some(n) = &mut view.info.notice { translate(n); }
+    for (key, val) in &mut view.info.facts { translate(key); translate(val); }
+    if let Some(s) = &mut view.status { translate(&mut s.text); }
+    for hint in &mut view.hints { translate(&mut hint.action); }
 }

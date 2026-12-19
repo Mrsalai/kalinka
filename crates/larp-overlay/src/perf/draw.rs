@@ -73,7 +73,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
     let real = real.map(digits);
     let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure("real FPS", label)
+        measure(value, number) + 5.0 + measure(larp_core::i18n::text("ui.real"), label)
     });
     let available = r.width - 8.0 - side.max(measure("FPS", units));
     let displayed = digits(displayed);
@@ -85,7 +85,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
         // Both runs share the baseline of the lower line in the mock.
         let base = r.bottom() - 6.0;
         let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
+        c.text(Point::new(x + advance + 5.0, base), larp_core::i18n::text("ui.real"), label, t.muted);
     } else {
         left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
     }
@@ -100,7 +100,7 @@ pub(super) fn low(ms: f32) -> String {
 }
 
 fn badge(fg: &FrameGeneration) -> String {
-    let backend = if fg.backend.is_empty() { "Frame gen" } else { &fg.backend };
+    let backend = if fg.backend.is_empty() { larp_core::i18n::text("ui.framegen") } else { &fg.backend };
     let ratio = fg.ratio;
     let nearest = ratio.round();
     if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
@@ -120,12 +120,12 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
     if let Some(([w, h], [ow, oh])) = render {
         let from = fit(&format!("{w}×{h}"), VALUE, (end - r.x) * 0.5);
         let x = left(c, r.x, y, &from, VALUE, t.fg);
-        left(c, x, y, &fit(&format!(" to {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
+        left(c, x, y, &fit(&format!(" → {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
     }
 }
 
 fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
-    let labels = ["1% low", "0.1% low", "Longest, last minute"];
+    let labels = [larp_core::i18n::text("ui.low1"), larp_core::i18n::text("ui.low01"), larp_core::i18n::text("ui.longest")];
     let figures = [low(lows.one_percent_ms), low(lows.tenth_percent_ms), format!("{:.1} ms", lows.longest_ms)];
     let widths = labels.map(|s| measure(s, LABEL));
     let gap = (r.width - widths.iter().sum::<f32>()) / 2.0;
@@ -143,7 +143,7 @@ fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
     let y = r.y + ROW / 2.0;
     left(c, r.x, y, "VRAM", LABEL, t.muted);
     let target = vram.target.filter(|&n| n > 0).unwrap_or(vram.budget);
-    let of = if target > 0 { format!(" of {:.1} GB", gb(target)) } else { " GB".into() };
+    let of = if target > 0 { format!(" / {:.1} GB", gb(target)) } else { " GB".into() };
     let end = right(c, r.right(), y, &of, LABEL, t.muted);
     let colour = if target > 0 && vram.used > target { t.warn } else { t.fg };
     right(c, end, y, &format!("{:.1}", gb(vram.used)), VALUE, colour);
@@ -160,7 +160,7 @@ fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
             c.rounded(Rect::new(x, y - 4.0, 8.0, 8.0), 2.0, colour);
             let amount = fit(&format!("{:.1}", gb(pool.bytes)), VALUE, column * 0.5);
             let end = right(c, x + column, y, &amount, VALUE, t.fg);
-            let label = fit(&pool.name, LABEL, end - x - POOL_LABEL_X - POOL_GAP);
+            let label = fit(super::pool_name(&pool.name), LABEL, end - x - POOL_LABEL_X - POOL_GAP);
             left(c, x + POOL_LABEL_X, y, &label, LABEL, t.muted);
             index += 1;
             x += column + COLUMN_GAP;
@@ -197,6 +197,6 @@ mod tests {
         assert_eq!(badge_for("FSR", 3.0), "FSR 3x");
         assert_eq!(badge_for("DLSS", 3.99), "DLSS 4x");
         assert_eq!(badge_for("XeSS", 1.6), "XeSS 1.6x");
-        assert_eq!(badge_for("", 2.0), "Frame gen 2x");
+        assert_eq!(badge_for("", 2.0), format!("{} 2x", larp_core::i18n::text("ui.framegen")));
     }
 }

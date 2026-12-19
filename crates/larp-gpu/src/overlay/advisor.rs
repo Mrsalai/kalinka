@@ -166,7 +166,11 @@ pub struct Usage {
 
 impl Usage {
     fn figure(self) -> String {
-        format!("{:.1} of {:.1} GB", gb(self.used), gb(self.budget))
+        if larp_core::i18n::language() == "en" {
+            format!("{:.1} of {:.1} GB", gb(self.used), gb(self.budget))
+        } else {
+            format!("{:.1} / {:.1} GB", gb(self.used), gb(self.budget))
+        }
     }
 
     fn from_group([budget, used]: [u64; 2]) -> Option<Self> {
@@ -277,7 +281,23 @@ pub enum VramFix {
     TextureDetail,
 }
 
+fn enable_scaler() -> String {
+    use larp_core::i18n::text;
+    format!("{} {}", text("live.enable"), text("live.scaler"))
+}
+
 impl VramFix {
+    fn localized(self) -> String {
+        use larp_core::i18n::text;
+        let textures = text("tip.textures");
+        match self {
+            Self::NeuralRendering => format!("{} / {textures}", text("tip.nr")),
+            Self::RayReconstruction => format!("{} RR / {textures}", text("live.disable")),
+            Self::EnableUpscaling => format!("{} / {textures}", enable_scaler()),
+            Self::TextureDetail => textures.into(),
+        }
+    }
+
     fn advice(self) -> &'static str {
         match self {
             Self::NeuralRendering => "Turn off Neural Rendering or lower the texture quality",
@@ -573,6 +593,36 @@ fn ready_to_stamp(world: Option<Duration>) -> bool {
 impl Diagnosis {
     /// The same advice in F9, F10 and the limiter bar.
     pub fn limiter(&self) -> Option<Limiter> {
+        use larp_core::i18n::text;
+        if larp_core::i18n::language() != "en" {
+            let (headline, figure, tip): (&str, Option<String>, String) = match *self {
+                Self::Measuring => return None,
+                Self::VramFull { usage, fix } => (text("notice.vram"), usage.map(Usage::figure), fix.localized()),
+                Self::LowMemory { left, shared } => (
+                    text(if shared { "notice.shared" } else { "notice.low" }),
+                    Some(format!("{:.1} GB", gb(left))), text("tip.close").into(),
+                ),
+                Self::CompilingShaders { left } => (
+                    text("notice.left"), Some(larp_overlay::count(left).to_string()), text("tip.wait").into(),
+                ),
+                Self::FrameCap { cap } => (
+                    "FPS", Some(cap.to_string()), text(if cap >= HIGHEST_CAP { "tip.max" } else { "tip.raise" }).into(),
+                ),
+                Self::GpuBound { busy, fix } => ("GPU", Some(format!("{busy:.0}%")), match fix {
+                    GpuFix::NeuralRendering => text("tip.nr").into(),
+                    GpuFix::FrameGeneration => text("tip.fg").into(),
+                    GpuFix::EnableUpscaling => enable_scaler(),
+                    GpuFix::UpscalingMode => text("tip.res").into(),
+                }),
+                Self::CpuBound { busy, frame_generation, upscaling } => (
+                    "CPU", Some(format!("GPU {busy:.0}%")),
+                    if frame_generation { text("tip.close").into() }
+                    else if !upscaling { format!("{} → {}", enable_scaler(), text("tip.fg")) }
+                    else { text("tip.fg").into() },
+                ),
+            };
+            return Some(Limiter { headline: headline.into(), figure, tip: Some(tip), urgent: self.is_memory() });
+        }
         let (headline, figure, tip) = match *self {
             Self::Measuring => return None,
             Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
@@ -810,6 +860,24 @@ impl Alerts {
 
 impl Cause {
     fn warning(self) -> Notice {
+        use larp_core::i18n::text;
+        if larp_core::i18n::language() != "en" {
+            let (headline, detail) = match self {
+                Self::Vram { usage, fix } => {
+                    let mut label = text("notice.vram").to_owned();
+                    if let Some(u) = usage { label.push_str(&format!(": {}", u.figure())); }
+                    (label, fix.localized())
+                }
+                Self::LowCommit { left } => (format!("{}: {:.1} GB", text("notice.low"), gb(left)), text("notice.close").into()),
+                Self::SharedFull { usage } => (format!("{}: {}", text("notice.shared"), usage.figure()), text("notice.close").into()),
+                Self::Shaders { left } => (format!("{}: {}", text("notice.left"), larp_overlay::count(left)), text("notice.wait").into()),
+            };
+            let keys = vec![
+                KeyHint { keys: vec!["F10".into()], action: text("menu.title").into() },
+                KeyHint { keys: vec![DISMISS_KEY.into()], action: text("notice.hide").into() },
+            ];
+            return Notice::Warning { headline, detail, keys };
+        }
         let (headline, detail) = match self {
             Self::Vram { usage, fix } => {
                 let headline = match usage {
@@ -868,6 +936,8 @@ pub fn generation() -> u64 {
 pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
+        Mode::Auto if state.alerts.dismissed && larp_core::i18n::language() != "en" => larp_core::i18n::text("live.alerts").into(),
+        Mode::Always if state.alerts.bar_hidden && larp_core::i18n::language() != "en" => larp_core::i18n::format("live.bar", &[&DISMISS_KEY]),
         Mode::Auto if state.alerts.dismissed => "Performance alerts dismissed until you restart the game.".into(),
         Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again."),
         _ => String::new(),

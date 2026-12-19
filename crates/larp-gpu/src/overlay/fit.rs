@@ -34,7 +34,7 @@ pub(super) fn settings((width, height): (u32, u32), percent: u32) -> Option<Fit>
     // transform drives glyph rasterization and inverse pointer mapping.
     let base = (width as f32 / 1600.0).min(height as f32 / 900.0);
     let margin = (12.0 * base).round() as u32;
-    let scale = (base * (percent.clamp(75, 115) as f32 / 100.0))
+    let scale = (base * (percent.clamp(75, 200) as f32 / 100.0))
         .min((width - 2 * margin) as f32 / SIZE.width)
         .min((height - 2 * margin) as f32 / SIZE.height);
     let x = (width - (SIZE.width * scale).round().max(1.0) as u32) / 2;

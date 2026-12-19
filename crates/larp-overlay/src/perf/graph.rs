@@ -88,7 +88,7 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
 
 fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let y = r.y + CAPTION - ROW / 2.0;
-    let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
+    let label = if view.frame_generation.is_some() { larp_core::i18n::text("ui.real_time") } else { larp_core::i18n::text("ui.frame_time") };
     let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
     let mut end = r.right() - PAD;
     if view.full.is_none() {

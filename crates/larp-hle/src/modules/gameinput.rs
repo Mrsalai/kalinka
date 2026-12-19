@@ -392,6 +392,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let held = keys.iter().any(|k| k.virtual_key == F9);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
+        crate::settings::sync_perf_overlay();
     }
     keys.retain(|k| k.virtual_key != F9);
     keys
@@ -460,6 +461,7 @@ fn alert_key_waits_for_the_settings_menu() {
             .env(CHILD, "1")
             .env("LARP_MNK", "1")
             .env("LARP_MNK_BINDINGS", &path)
+            .env("LARP_LANGUAGE", "en")
             .output();
         std::fs::remove_file(path).unwrap();
         let output = output.unwrap();

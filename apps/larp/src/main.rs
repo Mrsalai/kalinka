@@ -291,6 +291,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
+    larp_core::i18n::initialize(std::env::var(larp_core::i18n::LANGUAGE).ok().as_deref());
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

@@ -311,6 +311,8 @@ The script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and bundles it with
 
 ## License and credits
 
+- **[ikurta92-png](https://github.com/ikurta92-png)** extended the 11-language translations to F9, startup progress and runtime feedback and integrated the F10 Interface tab and GPU telemetry. This work builds on [CUWF](https://github.com/skuza-oss/vodka/pull/4336), [Htaie](https://github.com/skuza-oss/vodka/pull/4023), [silverspell03](https://github.com/skuza-oss/vodka/pull/3980), VGLALALA and the LarpCity contributors. See [overlay credits and catalog sources](docs/overlay-languages.md).
+
 VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
