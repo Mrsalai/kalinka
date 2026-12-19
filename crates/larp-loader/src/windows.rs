@@ -86,6 +86,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    if let Some(map) = &prepared.rebuilt {
+        crate::rebuilt::mapped(loaded.base(), map)?;
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -482,6 +485,8 @@ impl LoadedImage {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
         }
+        // SAFETY: nothing of the title has run yet.
+        unsafe { crate::rebuilt::carry_over() }.context("carrying hooks over to the rebuilt code")?;
         let stack = usize::try_from(self.info.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(1 << 20);

@@ -609,7 +609,7 @@ pub(super) fn install_hook() {
         return;
     }
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
-    let original = base + APPLY_RVA;
+    let original = larp_loader::rebuilt::to_new(base + APPLY_RVA);
     // SAFETY: the slot is in the mapped image's read-only data.
     if unsafe { std::ptr::read_volatile(slot) } != original {
         tracing::debug!("adaptive triggers: the pad apply slot is not this build's");

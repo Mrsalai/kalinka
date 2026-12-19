@@ -4820,7 +4820,7 @@ mod loaded_tests {
         extern "system" fn reference(_: Ptr) -> u32 { 1 }
         macro_rules! unused {
             ($result:ty, $($arg:ty),*) => {{
-                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
+                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { crate::host::give_up("mips: a method of a texture that no one calls was called") }
                 unused
             }};
         }

@@ -113,6 +113,27 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.find(dll, symbol);
+        match (&found, symbol.to_string()) {
+            // (`IID_`: data, not code.)
+            (&Resolution::Found { address, provenance }, name) if mapped(dll, &name) && !name.starts_with("IID_") => {
+                Resolution::Found { address: callmap::import(&name, address), provenance }
+            }
+            _ => found,
+        }
+    }
+}
+
+/// Whether the call map counts the calls of this import: the graphics
+/// libraries', and those that give and take pages of memory.
+fn mapped(dll: &str, name: &str) -> bool {
+    let dll = dll.to_ascii_lowercase();
+    matches!(dll.as_str(), "d3d12_xs.dll" | "xg_xs.dll" | "xmem.dll")
+        || dll.starts_with("api-ms-win-core-memory-") && name.starts_with("Virtual")
+}
+
+impl HleResolver {
+    fn find(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
             return Resolution::Found {

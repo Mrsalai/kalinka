@@ -392,6 +392,9 @@ unsafe fn compared(context: usize, bits: u64, original: extern "system" fn(usize
     static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     // SAFETY: as in `flush`; what is written is put back.
     unsafe {
+        // (The engine's opens the list first too, if there is none: that resets
+        // what the context says is bound.)
+        list_of(context);
         let before = fields(context);
         let mut out = Out::noting();
         let handed = state(context, bits, &mut out);
@@ -462,11 +465,16 @@ mod tests {
                     put(c + crate::copies::DEPTH, v);
                 }
                 put(c + 0x1_2688, dice.roll(2) as u8);
-                // A pipeline given and bound already.
-                put(c + 0x1_2330, 0x1000usize);
-                put(c + 0x1_23B0, 0x1000usize);
+                // A pipeline given and bound already; a list opened forgets that.
+                let (given, host) = (w.make(0x40), w.make(0x40));
+                put(given + 0x1D, 0x80u8);
+                put(given + 0x38, host);
+                put(c + 0x1_2330, given);
+                put(c + 0x1_23B0, given);
                 let program = w.make(0x100);
                 put(c + 0x1_2328, program);
+                // (No tables: the bindings have a test of their own.)
+                put(program + 0x50, u32::MAX);
                 let format = w.make(0x80);
                 put(format + 0x44, dice.roll(2));
                 put(c + 0x1_236E, 3u16);
@@ -483,13 +491,19 @@ mod tests {
                 for bit in [20, 21, 22, 25, 26, 27, 28, 30] {
                     bits |= u64::from(dice.roll(2)) << bit;
                 }
+                // Now and then a context whose list is not open yet.
+                if dice.roll(4) == 0 {
+                    put(c + 0x1_27C8, 0usize);
+                }
                 let mut planned = Out::noting();
                 let before = w.save();
+                list_of(c);
+                crate::enginetest::said();
                 state(c, bits, &mut planned);
                 w.restore(&before);
                 let theirs: extern "system" fn(usize, u64) = std::mem::transmute(BASE + STATE);
                 let calls = same(&mut w, &(case, format_args!("{bits:#x}")), || theirs(c, bits), || replaced(c, bits));
-                let made: Vec<_> = calls.iter().filter(|c| c.0 != 0x490).map(|c| c.1.clone()).collect();
+                let made: Vec<_> = calls.iter().filter(|c| !matches!(c.0, 0x490 | 0x100 | 0x110 | 0x258 | 0x3F0 | 3)).map(|c| c.1.clone()).collect();
                 let noted: Vec<_> = planned.noted.unwrap().into_iter().map(|c| if let Call::Other(_, w) = c { w } else { vec![] }).collect();
                 assert_eq!(made, noted, "what the check expects");
                 for (i, at) in [0x190, 0x230, 0xB0, 0x490].into_iter().enumerate() {

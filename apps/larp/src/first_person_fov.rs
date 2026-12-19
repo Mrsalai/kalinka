@@ -165,7 +165,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     let regs = unsafe { &*regs };
     let caller_sp = std::ptr::addr_of!(regs.ret) as usize + size_of::<u64>();
     if base == 0
-        || regs.ret as usize != base + PUBLISH_CALL + 5
+        || larp_loader::rebuilt::to_old(regs.ret as usize) != base + PUBLISH_CALL + 5
         || regs.rcx as usize != caller_sp + STACK_FRAME
     {
         return;

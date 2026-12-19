@@ -597,6 +597,10 @@ mod tests {
             // SAFETY: the engine's functions and ours with objects made as they need them.
             unsafe {
                 let c = scene(&mut w, &mut dice);
+                // (A packet is only made for a list that is open.)
+                if case % 5 != 1 && dice.roll(4) == 0 {
+                    put(c + 0x1_27C8, 0usize);
+                }
                 let calls = match case % 5 {
                     0 => {
                         let f: extern "system" fn(usize) = std::mem::transmute(BASE + FLUSH);

@@ -26,13 +26,17 @@ static PACKETS: AtomicBool = AtomicBool::new(false);
 const DRAWS: [usize; 3] = [0x75E_75D8, 0x75E_75E0, 0x75E_75F8];
 
 /// Before a draw of `context`. Its open list, with what is to be given to it
-/// with the draw if it takes packets; none without a pipeline.
-unsafe fn prepare(context: usize) -> Option<(usize, Option<Packet>)> {
+/// with the draw if it takes packets; none without a pipeline. `late`: as the
+/// engine's mesh dispatch, which asks for the list last of all. Where none was
+/// open its draw state opens one, which marks all as changed again, behind the
+/// bits this has taken. (With packets the list comes first in any case.)
+unsafe fn prepare(context: usize, late: bool) -> Option<(usize, Option<Packet>)> {
     // SAFETY: the context of this thread; the engine's functions with their
     // arguments.
     unsafe {
-        let list = list_of(context);
-        let mut packet = (PACKETS.load(Relaxed) && Packet::taken_by(list)).then(Packet::draw);
+        let packets = PACKETS.load(Relaxed);
+        let mut list = if late && !packets { 0 } else { list_of(context) };
+        let mut packet = (packets && Packet::taken_by(list)).then(Packet::draw);
         let bits = collect(context, 0);
         let now = get::<u64>(context + 0x1_2520);
         const BOTH: u64 = 0x70_0000_F0FF;
@@ -56,6 +60,9 @@ unsafe fn prepare(context: usize) -> Option<(usize, Option<Packet>)> {
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
         barriers(context + 0x1_2780);
         if get::<u64>(context + 0x3_2148) != 0 {
+            if list == 0 {
+                list = list_of(context);
+            }
             return Some((list, packet));
         }
         // (The context counts it as stated.)
@@ -81,7 +88,7 @@ extern "system" fn indexed(context: usize, indices: u32, first: u32, base: i32) 
 extern "system" fn instanced(context: usize, indices: u32, instances: u32, first: u32, base: i32) {
     // SAFETY: called as the engine calls its function.
     unsafe {
-        if let Some((list, packet)) = prepare(context) {
+        if let Some((list, packet)) = prepare(context, false) {
             run(list, packet, Draw::Indexed { indices, instances, first, base }, || {
                 method!(list, 0x68, u32, u32, u32, i32, u32)(list, indices, instances, first, base, 0);
             });
@@ -101,7 +108,7 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
             6 => (FAN, count.wrapping_mul(3).wrapping_sub(6)),
             0x13 => (QUADS, count.wrapping_mul(6) / 4),
             _ => {
-                if let Some((list, packet)) = prepare(context) {
+                if let Some((list, packet)) = prepare(context, false) {
                     run(list, packet, Draw::Vertices { count, instances, first }, || {
                         method!(list, 0x60, u32, u32, u32, u32)(list, count, instances, first, 0);
                     });
@@ -119,7 +126,7 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
         if before != buffer {
             bind(buffer);
         }
-        if let Some((list, packet)) = prepare(context) {
+        if let Some((list, packet)) = prepare(context, false) {
             run(list, packet, Draw::Indexed { indices, instances, first: 0, base: first as i32 }, || {
                 method!(list, 0x68, u32, u32, u32, u32, u32)(list, indices, instances, 0, first, 0);
             });
@@ -133,7 +140,7 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
 extern "system" fn mesh(context: usize, groups: u32) {
     // SAFETY: as above.
     unsafe {
-        if let Some((list, packet)) = prepare(context) {
+        if let Some((list, packet)) = prepare(context, true) {
             run(list, packet, Draw::Mesh(groups), || {
                 method!(list, 0x408, u32, u32, u32)(list, groups, 1, 1);
             });
@@ -145,7 +152,7 @@ extern "system" fn mesh(context: usize, groups: u32) {
 extern "system" fn indirect<const KIND: usize>(context: usize, buffer: usize, offset: u32) {
     // SAFETY: as above, and the buffer object passed.
     unsafe {
-        if let Some((list, packet)) = prepare(context) {
+        if let Some((list, packet)) = prepare(context, false) {
             let (resource, offset) = arguments_of(buffer, offset);
             let signature = get::<usize>(engine(DRAWS[KIND]));
             run(list, packet, Draw::Record { signature, resource, offset }, || {
@@ -159,7 +166,7 @@ extern "system" fn indirect<const KIND: usize>(context: usize, buffer: usize, of
 extern "system" fn indirect_at<const KIND: usize>(context: usize, address: u64) {
     // SAFETY: as above.
     unsafe {
-        if let Some((list, packet)) = prepare(context) {
+        if let Some((list, packet)) = prepare(context, false) {
             let (resource, offset) = arguments_at(address);
             let signature = get::<usize>(engine(DRAWS[KIND]));
             run(list, packet, Draw::Record { signature, resource, offset }, || {
@@ -258,6 +265,9 @@ mod tests {
                 put(c + 0x1_2528, some_bits(&mut dice, &[0, 17, 36]));
                 put(c + 0x20, if dice.roll(2) == 0 { 0 } else { some_bits(&mut dice, &[0, 5, 25, 36, 38]) });
                 hook(&mut w, &mut dice);
+                if dice.roll(4) == 0 {
+                    put(c + 0x1_27C8, 0usize);
+                }
                 let buffer = w.make(0x40);
                 put(buffer + 0x10, [0x40u16, 0x2000, 1][dice.roll(3) as usize]);
                 put(buffer + 0x14, 0x300u32);

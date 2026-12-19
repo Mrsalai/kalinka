@@ -65,6 +65,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // The title's code at other addresses: the same code.
+    "LARP_REBUILT_IMAGE",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
     // Profile storage is independent of pipeline descriptions. The actual
@@ -163,6 +165,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NATIVE_TEXTURES",
     "LARP_NATIVE_TIME",
     "LARP_NATIVE_SUBMIT",
+    "LARP_ASYNC_LOG",
+    "LARP_SUBRENDER_ASYNC",
     "LARP_NATIVE_FRAME_VIEWS",
     "LARP_NATIVE_VIEWS",
     "LARP_PRODUCER_EVERY",

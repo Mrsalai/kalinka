@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
-use super::args::{At, Place};
+use super::args::{At, Known, Place};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -261,17 +261,18 @@ pub(crate) fn place_of(slot: u64, record: [u64; 4]) -> Option<Place> {
 }
 
 /// Where a table's entry lies, at its fill: as its maker left it beside
-/// `slot` (0: none of the context's), else by its record.
-pub(crate) fn at_fill(slot: u64, record: [u64; 4]) -> Option<Place> {
+/// `slot` (0: none of the context's), else by its record, taken apart in
+/// `known`.
+pub(crate) fn at_fill(slot: u64, record: [u64; 4], known: &Known) -> Option<Place> {
     if mode() == Mode::Off || slot == 0 {
-        return At::of(record);
+        return At::of_known(known);
     }
     let Some(kept) = place_of(slot, record) else {
         count(FILL, OLD);
-        return At::of(record);
+        return At::of_known(known);
     };
     if mode() == Mode::Check {
-        let there = At::of(record);
+        let there = At::of_known(known);
         if there != Some(kept) {
             count(FILL, DIFFER);
             if SAID.fetch_add(1, Relaxed) < 24 {

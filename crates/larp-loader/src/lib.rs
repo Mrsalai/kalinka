@@ -31,6 +31,7 @@ pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
 mod after;
+pub mod rebuilt;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -42,7 +43,7 @@ mod tls;
 mod tls_watch;
 mod windows;
 
-pub use crash::{
+pub use crash::{stop, 
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };

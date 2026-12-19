@@ -44,6 +44,14 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    // The same title with its code at other addresses, made of this very file.
+    if let Some(path) = std::env::var_os("LARP_REBUILT_IMAGE").filter(|p| !p.is_empty()) {
+        let path = Path::new(&path);
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        prepared = larp_loader::rebuilt::prepare_rebuilt(&bytes, prepared.original_hash)
+            .with_context(|| format!("LARP_REBUILT_IMAGE={}", path.display()))?;
+        println!("rebuilt image  {}", path.display());
+    }
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -292,7 +300,7 @@ pub fn run(
     diagnostics();
     larp_hle::producers::start(image.base(), image.info().size_of_image as usize);
     larp_hle::ledger::start(image.base(), image.info().size_of_image as usize);
-    larp_hle::callmap::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::callmap::start(image.base(), image.info().size_of_image as usize, &larp_hle::modules::xg::map_tables());
     larp_hle::listcost::start(image.base(), image.info().size_of_image as usize);
     larp_hle::flushlog::start(image.base(), image.info().size_of_image as usize);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -324,6 +332,7 @@ pub fn run(
     crate::textures::install(&hash, image.base());
     crate::graphics::install(&hash, image.base());
     crate::submit::install(&hash, image.base());
+    crate::asyncuse::install(&hash, image.base());
     crate::frameviews::install(&hash, image.base());
     crate::scene::install(&hash, image.base());
     crate::flush::install_ledger(&hash, image.base());
@@ -416,6 +425,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     }
     let mut console_prebuild = 0;
     for (symbol, entry) in imports {
+        let entry = larp_hle::callmap::import(symbol, entry);
         let original = image.hook_import(DLL, symbol, entry)?;
         if symbol == PREBUILD {
             console_prebuild = original.unwrap_or(0);

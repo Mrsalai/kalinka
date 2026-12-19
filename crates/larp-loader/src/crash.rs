@@ -132,6 +132,16 @@ pub fn log_crash(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
+/// Ends the process for a reason of ours, which is said first: a line of the
+/// log alone is written by another thread, and lost where the process ends
+/// right behind it.
+#[cold]
+pub fn stop(why: &str) -> ! {
+    let thread = std::thread::current();
+    log_crash(&format!("larp: stopped on thread {:?}: {why}", thread.name().unwrap_or("?")));
+    std::process::abort()
+}
+
 fn open_crash_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .create(true)
@@ -1076,6 +1086,8 @@ fn location(address: usize) -> Text<820> {
 }
 
 fn module_of(address: usize) -> Option<Text<820>> {
+    let place = crate::rebuilt::place(address);
+    let address = crate::rebuilt::to_old(address);
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1097,7 +1109,22 @@ fn module_of(address: usize) -> Option<Text<820>> {
         let _ = text.write_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
     let _ = write!(text, "+{:#x}", address.wrapping_sub(module as usize));
+    let _ = write!(text, "{}", Place(place, address.wrapping_sub(module as usize)));
     Some(text)
+}
+
+/// Behind an address of a rebuilt image: what lies there, and the address as
+/// it is where the one named is the original's.
+struct Place(Option<(&'static str, usize)>, usize);
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => Ok(()),
+            Some((what, now)) if now != self.1 => write!(f, " [{what}, now +{now:#x}]"),
+            Some((what, _)) => write!(f, " [{what}]"),
+        }
+    }
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1296,6 +1323,8 @@ mod heap_report {
 
     /// `module+rva` as [`super::locate`] writes it, or the bare address.
     pub(super) fn locate(out: &mut Line, address: usize) {
+        let place = crate::rebuilt::place(address);
+        let address = crate::rebuilt::to_old(address);
         let mut name = [0u16; 128];
         if let Some(base) = image_base(address)
             && let Some(units) = image_name(base, &mut name)
@@ -1305,6 +1334,7 @@ mod heap_report {
                 let _ = out.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER));
             }
             let _ = write!(out, "+{:#x}", address.wrapping_sub(base));
+            let _ = write!(out, "{}", super::Place(place, address.wrapping_sub(base)));
         } else {
             let _ = write!(out, "{address:#x}");
         }

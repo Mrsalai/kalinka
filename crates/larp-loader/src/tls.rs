@@ -155,7 +155,38 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 /// title code calls into it for the life of the process (these thunks, and
 /// the blocks of `crate::detour`).
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
-    near_block(base, size, 4096)
+    let page = near_block(base, size, 4096)?;
+    PAGES.lock().unwrap_or_else(|e| e.into_inner()).push(page as usize);
+    Ok(page)
+}
+
+/// Every page [`near`] gave out: code of ours.
+static PAGES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// `page` holds code of ours with jumps into the title's, as those of
+/// [`near`] do.
+pub(crate) fn add_page(page: usize) {
+    PAGES.lock().unwrap_or_else(|e| e.into_inner()).push(page);
+}
+
+/// Hands each page of [`near`], made writable, to `each`; the sum of what it
+/// returns. No title code runs.
+pub(crate) fn pages_of_ours(each: impl Fn(&mut [u8]) -> usize) -> Result<usize> {
+    let mut sum = 0;
+    for &page in PAGES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let mut old = 0;
+        // SAFETY: a page of ours that stays mapped, and that only title
+        // code, which does not run, executes; its protection is given back.
+        unsafe {
+            if VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) == 0 {
+                bail!("VirtualProtect(page of ours) failed: {}", std::io::Error::last_os_error());
+            }
+            sum += each(std::slice::from_raw_parts_mut(page as *mut u8, 4096));
+            VirtualProtect(page as _, 4096, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), page as _, 4096);
+        }
+    }
+    Ok(sum)
 }
 
 /// `len` writable, zeroed bytes within `rel32` reach of `[base, base +

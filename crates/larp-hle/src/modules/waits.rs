@@ -26,7 +26,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
-        .and_then(|base| caller.checked_sub(base))
+        .and_then(|base| larp_loader::rebuilt::to_old(caller).checked_sub(base))
         .unwrap_or(0);
     // SAFETY: plain wait.
     let sleep = || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };

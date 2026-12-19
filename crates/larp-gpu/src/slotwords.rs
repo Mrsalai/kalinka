@@ -25,6 +25,7 @@ use std::time::Instant;
 use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
 
 use crate::descriptor::DecodedRecord;
+use crate::native::args::Known;
 use crate::descriptor::host::HostHeap;
 use crate::native::args;
 use crate::native::complete::{Not, Whole};
@@ -553,34 +554,38 @@ fn packed(host: &HostHeap, kind: usize, word: u32) -> u32 {
 /// The number of the view in a record's 32 bytes, its kind and what else it
 /// says ([`TEXTURE`], [`FRAMED`]).
 fn number(host: &HostHeap, record: [u64; 4]) -> (usize, u32, u64) {
-    let (kind, word) = match crate::descriptor::record_from_words(record) {
-        None => (NULL, host.title_null()),
-        Some(DecodedRecord::Staged(r)) => {
-            if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r)
+    number_of(host, &Known::of(record))
+}
+
+fn number_of(host: &HostHeap, known: &Known) -> (usize, u32, u64) {
+    let (kind, word) = match *known {
+        Known::Nothing => (NULL, host.title_null()),
+        Known::Bytes(.., ref r) | Known::View(ref r) => {
+            if let Known::Bytes(at, len, _) = *known
                 && let Some(units) = host.heap_view(at, len)
                 && crate::heapfeed::holds(at, u64::from(len))
             {
                 return (BYTES, BYTES_IN_HEAP | units, 0);
             }
-            match crate::descriptor::stage::quick(&r) {
+            match crate::descriptor::stage::quick(r) {
                 // (A slot carried in the record is of a view of per-frame memory, which lies
                 // in the fed heap: the card's buffer is the only copy of it.)
                 Some(q) => {
                     return (VIEW, q.index, flags_of(q.texture, q.carried, q.settled));
                 }
-                None => match nothing(host, &r) {
+                None => match nothing(host, r) {
                     Some(slot) => (NULL_CONSTANTS, slot),
                     None => (NOT_MADE, host.title_null()),
                 },
             }
         }
-        Some(DecodedRecord::Constant(address, size)) if address == 0 || size == 0 => {
+        Known::Constants(address, size) if address == 0 || size == 0 => {
             match CARD.get().and_then(Option::as_ref) {
                 Some(card) => (NULL_CONSTANTS, card.zeros),
                 None => (ELSEWHERE, host.title_null()),
             }
         }
-        Some(DecodedRecord::Constant(address, size)) => {
+        Known::Constants(address, size) => {
             match host.heap_view(address, size).filter(|_| crate::heapfeed::holds(address, u64::from(size))) {
                 Some(units) => (CONSTANTS, CONSTANTS_IN_HEAP | units),
                 None => match piece_constants(host, address, size) {
@@ -712,18 +717,19 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
                     _ => (0, crate::descriptor::record_words(table + k as u64 * 32)),
                 }
             };
-            let (mut kind, mut word, mut flags) = number(host, record);
+            let known = Known::of(record);
+            let (mut kind, mut word, mut flags) = number_of(host, &known);
             // Read through a slot by a program of this layout: the view a list would need.
             if kind == BYTES
                 && slots.is_some_and(|s| s.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
-                && let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(record)
-                && let Some(slot) = crate::descriptor::stage::frame_slot(&r)
+                && let Known::Bytes(.., ref r) | Known::View(ref r) = known
+                && let Some(slot) = crate::descriptor::stage::frame_slot(r)
             {
                 (kind, word, flags) = (VIEW, slot, FRAMED);
             }
             (words[k], shifted[k]) = (word, packed(host, kind, word));
             if !places.is_empty() {
-                keep(k, crate::native::frameviews::at_fill(slot, record));
+                keep(k, crate::native::frameviews::at_fill(slot, record, &known));
             }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
             all_of_it.take(entry_of(kind, flags, group));
