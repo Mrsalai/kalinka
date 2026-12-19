@@ -5166,6 +5166,35 @@ mod kept_limit_tests {
     }
 
     #[test]
+    fn a_refreshed_missing_budget_evicts_kept_textures_in_the_same_frame() {
+        let mut store = super::Store::default();
+        let bytes = 1 << 20;
+        // Seed a kept texture without creating a device. The tested path
+        // only consumes the store's byte count and the hosted reference.
+        let tick = 1;
+        let name = super::Name { path: 1, index: tick as u32, first: 0 };
+        store.by_name.insert(name, super::Stored {
+            hosted: super::Hosted::for_compaction_test(1),
+            key: [0; 14],
+            users: 0,
+            since: tick,
+            bytes,
+            hashes: None,
+        });
+        store.kept.insert(tick, name);
+        store.kept_bytes += bytes;
+        store.looked = Some((10, 1));
+        store.limit = 2 * bytes;
+        store.trim_at(10, 1, || panic!("sample unchanged"));
+        assert_eq!(store.kept_bytes, bytes);
+        store.trim_at(10, 2, || (2, None));
+        assert_eq!(store.limit, 0);
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.going.back().unwrap().2, bytes);
+    }
+
+    #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
         assert_eq!(compaction_mode(None), CompactionMode::Worker);
         for value in [" WoRkEr ", "unknown"] {
