@@ -132,8 +132,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
         let (count, stride, bind, flags, memory) = unsafe {
             (get::<u32>(buf + 8), get::<u16>(buf + 0xC), get::<u16>(buf + 0xE), get::<u8>(buf + 0x10), get::<usize>(buf + 0x18))
         };
-        let native = larp_hle::pieces::written_address(memory).is_some() || larp_hle::pieces::holds(memory as u64, 1);
-        larp_hle::native::made(native, bind, flags, allocates, u64::from(count) * u64::from(stride & 0xFFF));
+        larp_hle::native::made(memory, bind, flags, allocates, u64::from(count) * u64::from(stride & 0xFFF));
     }
     if ok && larp_hle::ledger::on() {
         // SAFETY: as above.

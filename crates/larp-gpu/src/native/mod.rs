@@ -49,16 +49,45 @@ pub fn place(bind: u16, mem_flags: u8, level: u32) -> Option<Place> {
     }
 }
 
-/// Buffers made and their bytes, by bind, flags, whether the memory is the
-/// title's own, and whether they are native.
-static MADE: Mutex<BTreeMap<(bool, u16, u8, bool), [u64; 2]>> = Mutex::new(BTreeMap::new());
+/// Whose memory a buffer was made in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Memory {
+    /// Ours.
+    Native,
+    /// The streaming arena's, with a piece for the card.
+    Streamed,
+    /// The pool the passes of a frame share.
+    Pool,
+    WriteCombined,
+    Coherent,
+    Other,
+}
 
-pub fn made(native: bool, bind: u16, mem_flags: u8, own: bool, size: u64) {
-    if level() != 0 {
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        let e = made.entry((native, bind, mem_flags & 0x1B, own)).or_default();
-        (e[0], e[1]) = (e[0] + 1, e[1] + size);
+/// Buffers made and their bytes, by memory, bind, flags and whether the
+/// memory is the title's own.
+static MADE: Mutex<BTreeMap<(Memory, u16, u8, bool), [u64; 2]>> = Mutex::new(BTreeMap::new());
+
+/// The title made a buffer of `size` bytes at `memory`.
+pub fn made(memory: usize, bind: u16, mem_flags: u8, own: bool, size: u64) {
+    if level() == 0 {
+        return;
     }
+    let of = if crate::pieces::written_address(memory).is_some() || crate::pieces::holds(memory as u64, 1) {
+        Memory::Native
+    } else if crate::pager::in_arena(memory, 1) {
+        Memory::Streamed
+    } else if crate::regions::pool_at(memory).is_some() {
+        Memory::Pool
+    } else if crate::regions::in_wc_heap(memory, 0) {
+        Memory::WriteCombined
+    } else if crate::regions::in_coherent(memory, 0) {
+        Memory::Coherent
+    } else {
+        Memory::Other
+    };
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = made.entry((of, bind, mem_flags & 0x1B, own)).or_default();
+    (e[0], e[1]) = (e[0] + 1, e[1] + size);
 }
 
 /// Asks of the card for memory by the CPU's pointer to a native buffer: a
@@ -92,10 +121,10 @@ pub(crate) fn report() {
     let mut rows: Vec<_> = made.iter().collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.1[1]));
     let line = |native: bool| -> String {
-        let of = rows.iter().filter(|r| r.0.0 == native).take(14);
-        of.map(|((_, bind, f, own), [n, b])| {
+        let of = rows.iter().filter(|r| (r.0.0 <= Memory::Streamed) == native).take(16);
+        of.map(|((memory, bind, f, own), [n, b])| {
             let own = if *own { "" } else { " given" };
-            format!(" [{bind:#x} cpu {} gpu {}{own}: {n}, {:.1} MB]", f & 3, f >> 3, *b as f64 / 1e6)
+            format!(" [{memory:?} {bind:#x} cpu {} gpu {}{own}: {n}, {:.1} MB]", f & 3, f >> 3, *b as f64 / 1e6)
         })
         .collect()
     };
