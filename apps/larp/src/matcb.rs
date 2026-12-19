@@ -15,11 +15,23 @@
 //! bits of units its block alone held. Both are locked instructions on single
 //! words, here as in the engine, so either side's change is whole for the other.
 
+//!
+//! A block freed is free at once if its material was last used three of the
+//! engine's frames ago, or within two frames (`04FB0200`); after that only
+//! the cursor's way round the pool keeps it from its next owner, and places
+//! on 256 bytes make that way shorter. `LARP_MATERIAL_POOL=count` counts
+//! blocks taken while submissions from before their return still run;
+//! `LARP_MATERIAL_POOL=engine` leaves the placing to the engine.
+
+use larp_gpu::faults::{self, Mode, N, Switch};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed}};
 
 /// `allocate(out, size) -> address`, with `{address, 0}` in `out`; three
 /// pushes (r15, r14, r12).
 const ALLOCATE: (usize, &[u8]) = (0xF_9F00, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54]);
+/// `free(address, size, align)`: `lea rax, [rdx + r8 - 1]; neg r8`.
+const FREE: (usize, &[u8]) = (0x4FB_0330, &[0x4A, 0x8D, 0x44, 0x02, 0xFF, 0x49, 0xF7, 0xD8]);
 /// The pool's address, the cursor (a unit), the bits (a pointer), the units.
 const BASE: usize = 0x760_E158;
 const CURSOR: usize = 0x760_E168;
@@ -34,6 +46,67 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static LEFT: AtomicU64 = AtomicU64::new(0);
+static ORIGINAL_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// By unit, the submission last begun when it was freed, and one (0: never
+/// freed, or taken since).
+static FREED: OnceLock<Box<[AtomicU32]>> = OnceLock::new();
+
+/// The units of `size` bytes at `address` in the pool at `base`.
+fn units_at(base: u64, address: u64, size: u64) -> std::ops::Range<usize> {
+    let first = (address.wrapping_sub(base) / UNIT) as usize;
+    first..first.saturating_add(size.div_ceil(UNIT) as usize)
+}
+
+fn note_freed(freed: &[AtomicU32], units: std::ops::Range<usize>, started: u64) {
+    for unit in freed.get(units).into_iter().flatten() {
+        unit.store((started as u32).wrapping_add(1).max(1), Relaxed);
+    }
+}
+
+/// Whether `units` held a block before, and whether a submission begun by
+/// its return is not among the `finished`. Forgets it.
+fn taken_again(freed: &[AtomicU32], units: std::ops::Range<usize>, finished: u64) -> (bool, bool) {
+    let (mut before, mut early) = (false, false);
+    for unit in freed.get(units).into_iter().flatten() {
+        let at = unit.swap(0, Relaxed);
+        before |= at != 0;
+        early |= at != 0 && (at.wrapping_sub(1).wrapping_sub(finished as u32) as i32) > 0;
+    }
+    (before, early)
+}
+
+/// The pool's address, and the notes of what was freed once it stands.
+fn notes() -> Option<(u64, &'static [AtomicU32])> {
+    let image = IMAGE.load(Relaxed);
+    // SAFETY: the pool's globals in this image, as in [`allocate`].
+    let (base, count) = unsafe { (((image + BASE) as *const u64).read(), ((image + UNITS) as *const u32).read()) };
+    if base == 0 || count == 0 || count > 1 << 24 {
+        return None;
+    }
+    Some((base, FREED.get_or_init(|| (0..count).map(|_| AtomicU32::new(0)).collect())))
+}
+
+extern "system" fn free(address: u64, size: u64, align: u64) {
+    // Ahead of the engine's: from its first bit on the block can be taken.
+    if let Some((base, freed)) = notes() {
+        note_freed(freed, units_at(base, address, size.next_multiple_of(align.max(1))), faults::submissions().0);
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u64, u64, u64) = unsafe { std::mem::transmute(ORIGINAL_FREE.load(Acquire)) };
+    original(address, size, align);
+}
+
+fn check_taken(address: u64, size: u64) {
+    if !faults::mode(Switch::MaterialPool).counts() {
+        return;
+    }
+    if let Some((base, freed)) = notes() {
+        let (before, early) = taken_again(freed, units_at(base, address, size), faults::submissions().1);
+        faults::add(N::MaterialTaken, before.into());
+        faults::add(N::MaterialTakenEarly, early.into());
+    }
+}
 
 /// The first free run of `units` in `[from, to)` that starts `phase` past a
 /// multiple of [`STEP`].
@@ -97,17 +170,22 @@ extern "system" fn allocate(out: *mut [u64; 2], size: u64) -> u64 {
         (((image + BASE) as *const u64).read(), &*((image + CURSOR) as *const AtomicU32), count, bits)
     };
     let phase = ((256 - base % 256) % 256 / UNIT) as u32;
-    let start = if units == 0 || base % UNIT != 0 { None } else { take(bits, cursor, count, units, phase) };
+    let engine = faults::mode(Switch::MaterialPool) == Mode::On;
+    let start = if engine || units == 0 || base % UNIT != 0 { None } else { take(bits, cursor, count, units, phase) };
     let Some(start) = start else {
         LEFT.fetch_add(1, Relaxed);
         // SAFETY: the function as it was.
         let original: extern "system" fn(*mut [u64; 2], u64) -> u64 =
             unsafe { std::mem::transmute(ORIGINAL.load(Acquire)) };
-        return original(out, size);
+        let end = original(out, size);
+        // SAFETY: what the engine's function wrote there.
+        check_taken(unsafe { (*out)[0] }, u64::from(units) * UNIT);
+        return end;
     };
     let address = base + u64::from(start) * UNIT;
     // SAFETY: the caller's room for the result.
     unsafe { out.write([address, 0]) };
+    check_taken(address, u64::from(units) * UNIT);
     let n = PLACED.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() && n >= 1 << 12 {
         let free: u64 = bits.iter().map(|b| u64::from(b.load(Relaxed).count_ones())).sum();
@@ -135,11 +213,32 @@ pub fn install(hash: &str, base: usize) {
         Ok(()) => tracing::info!("material constants: placed on 256 bytes (title+{:#x})", ALLOCATE.0),
         Err(e) => tracing::error!("material constants: title+{:#x} not hooked: {e}", ALLOCATE.0),
     }
+    if faults::mode(Switch::MaterialPool).counts() {
+        // SAFETY: as above; the two instructions are whole and hold no branch.
+        match unsafe { larp_loader::detour(base + FREE.0, FREE.1, &[], free as *const () as usize, &ORIGINAL_FREE) } {
+            Ok(()) => tracing::info!("material constants: blocks freed are noted (title+{:#x})", FREE.0),
+            Err(e) => tracing::error!("material constants: title+{:#x} not hooked: {e}", FREE.0),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_taken_before_its_submissions_end_is_early() {
+        let freed: Vec<_> = (0..64).map(|_| AtomicU32::new(0)).collect();
+        assert_eq!(units_at(0x1000, 0x1100, 0x28), 16..19);
+        note_freed(&freed, 16..19, 7);
+        assert_eq!(taken_again(&freed, 0..16, 0), (false, false));
+        assert_eq!(taken_again(&freed, 18..32, 6), (true, true));
+        assert_eq!(taken_again(&freed, 18..32, 6), (false, false), "asked once");
+        assert_eq!(taken_again(&freed, 16..32, 7), (true, false));
+        // Past the end of the pool nothing is noted.
+        note_freed(&freed, 60..70, 7);
+        assert_eq!(taken_again(&freed, 60..64, 0), (false, false));
+    }
 
     fn pool(words: &[u32]) -> Vec<AtomicU32> {
         words.iter().map(|&w| AtomicU32::new(w)).collect()

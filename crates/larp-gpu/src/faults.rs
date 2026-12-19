@@ -58,14 +58,18 @@ pub enum Switch {
     /// Title memory that changed between a list's recording and its
     /// submission ([`late`]).
     LateReads,
+    /// Blocks of the engine's material constants taken again early. `engine`
+    /// (that is, on) leaves their placing to the engine.
+    MaterialPool,
 }
 
-const SWITCHES: [&str; 5] = [
+const SWITCHES: [&str; 6] = [
     "LARP_CUT_CACHES",
     "LARP_DESCRIPTOR_HOLDS",
     "LARP_TEXTURE_FILL",
     "LARP_PIECE_REST",
     "LARP_LATE_READS",
+    "LARP_MATERIAL_POOL",
 ];
 
 /// What `switch` is set to.
@@ -90,9 +94,11 @@ pub enum N {
     LetGoWhileLoading,
     PieceTakenEarly,
     PieceRoused,
+    MaterialTaken,
+    MaterialTakenEarly,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
     "cached views taken again by a later part of a cut list",
     "cached views taken again behind a write",
     "slots of buffers made null while a list may read them",
@@ -105,12 +111,19 @@ const NAMES: [&str; 12] = [
     "textures let go by all but their load",
     "pieces taken again while submissions from before their return run",
     "pieces that could not rest, for room",
+    "material blocks taken that were freed before",
+    "material blocks taken while submissions from before their return run",
 ];
 
 static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];
 
 pub fn add(n: N, by: u64) {
     COUNTS[n as usize][0].fetch_add(by, Relaxed);
+}
+
+/// The last submission begun, and the last the card has finished.
+pub fn submissions() -> (u64, u64) {
+    (crate::host::started(), crate::host::finished())
 }
 
 /// Called with the frame line, says it every thirty seconds.
