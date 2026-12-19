@@ -18,6 +18,7 @@
 //! What the card wrote is there when its list has run, with no copy.
 
 pub(crate) mod address;
+pub(crate) mod needs;
 
 /// What the engine's dispatches become.
 pub mod compute {
@@ -122,6 +123,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 
 /// Called with the frame line, says it every thirty seconds.
 pub(crate) fn report() {
+    needs::report();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if level() == 0 {
         return;

@@ -6451,6 +6451,11 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
+    /// What the compute program set takes (`crate::native::needs`).
+    pub(crate) fn compute_needs(&self) -> Option<crate::native::needs::Needs> {
+        crate::pipeline::peek_host_pipeline(self.pipeline as This)?.stages.first().map(crate::native::needs::of)
+    }
+
     /// The compute root arguments set, to compare two states by.
     #[cfg(test)]
     pub(crate) fn compute_roots_text(&self) -> String {

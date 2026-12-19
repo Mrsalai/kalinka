@@ -110,6 +110,7 @@ pub(super) fn play(back: &mut Recorded, w: &[u64], counts: &mut ChunkCounts) {
         for (op, args) in commands(calls) {
             set(state, op, args);
         }
+        state.compute_needs().into_iter().for_each(crate::native::needs::played);
     });
     if word(head, 0) == GROUPS {
         counts.dispatches += 1;
