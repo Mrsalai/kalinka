@@ -1282,6 +1282,7 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
+            crate::hudless::note_title_target(resource);
             let reflex = crate::reflex::present_prepare();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_finish(reflex);
