@@ -5,7 +5,8 @@
 //! there, a camera of ours at its view, the clock stopped at its time, its
 //! weather set, and people and traffic thinned to its share. After
 //! [`SETTLE`] for the streaming, every frame of its seconds is timed, and the
-//! scene's line in the log has them. The last scene stays.
+//! scene's line in the log has them, with a warning if another view than the
+//! scene's was shown. The last scene stays.
 //!
 //! `LARP_SCENE=pick:<file>` changes nothing: F7 adds the line of the present
 //! view to the file, with a sound.
@@ -28,6 +29,8 @@ const ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30];
 const FRAME_COUNT: usize = 0x3E8_5700;
 const THIS_THREAD: usize = 0x446_8FF0;
 const FADED_IN: usize = 0x3CD_48C0;
+const PLAYERS_CAMERA: usize = 0x3CD_4260;
+const SWITCHING: usize = 0x445_FE00;
 const GET_COORDS: usize = 0x3C0_9D00;
 const GET_HEADING: usize = 0x3C0_9ED0;
 const SET_COORDS: usize = 0x3C1_36D0;
@@ -37,6 +40,8 @@ const CAMERA_MADE: usize = 0x3CC_FEE0;
 const CAMERA_PLACE: usize = 0x3CD_6540;
 const CAMERA_TURN: usize = 0x3CD_67E0;
 const CAMERA_FOV: usize = 0x3CD_6640;
+const CAMERA_ACTIVE: usize = 0x3CD_64A0;
+const CAMERA_SHOWS: usize = 0x3CD_3BA0;
 const CAMERAS_SHOWN: usize = 0x3CD_5EE0;
 const SEEN_PLACE: usize = 0x3CD_2F10;
 const SEEN_FOV: usize = 0x3CD_2FD0;
@@ -52,8 +57,9 @@ const SHARES: [usize; 5] = [0x4A9_08C0, 0x4A9_0FD0, 0x4A9_2990, 0x4BD_8960, 0x4B
 
 /// Between a scene's making and its first timed frame.
 const SETTLE: Duration = Duration::from_secs(15);
-/// Frames the player has to be in a shown world before the first scene.
-const READY: u32 = 180;
+/// For so long the player's own camera has to show the world before the first
+/// scene: the story's opening shots come after it is first seen.
+const READY: Duration = Duration::from_secs(5);
 /// Frames over which the scripts' calls are counted to choose one: that seen
 /// in the most frames. After so many without a call of it another is chosen.
 const CHOICE: i64 = 60;
@@ -204,13 +210,18 @@ struct Player {
     choice: (i64, Vec<(u64, i64, u32)>),
     frame: i64,
     frame_at: Option<Instant>,
-    ready: u32,
+    ready: Option<Instant>,
     /// The scene shown, its begin, and whether its frames are being timed.
     now: Option<(usize, Instant)>,
     timed: bool,
     over: bool,
     camera: u64,
+    shows: bool,
     frames: Vec<f32>,
+    /// Of them, those that showed another view than the scene's.
+    astray: u32,
+    /// [`work`] at the first of them.
+    work: (f64, f64, f64),
 }
 
 impl Player {
@@ -257,10 +268,15 @@ impl Player {
         }
         self.seen = frame;
         let ped = call(PLAYER_PED, &[]);
-        let there = ped[0] != 0 && call(FADED_IN, &[])[0] & 0xFF != 0;
-        self.ready = if there { self.ready + 1 } else { 0 };
-        if self.ready < READY && self.now.is_none() {
-            return;
+        if self.now.is_none() {
+            let is = |at: usize| call(at, &[])[0] & 0xFF != 0;
+            if ped[0] == 0 || !is(FADED_IN) || !is(PLAYERS_CAMERA) || is(SWITCHING) {
+                self.ready = None;
+                return;
+            }
+            if now - *self.ready.get_or_insert(now) < READY {
+                return;
+            }
         }
         if let Some(file) = &self.pick {
             let held = key_held();
@@ -279,7 +295,7 @@ impl Player {
             self.held = held;
             return;
         }
-        let (i, since) = match self.now {
+        let (i, mut since) = match self.now {
             Some((i, since)) if self.camera != 0 => (i, since),
             shown => {
                 // (Its camera lost: from its beginning again.)
@@ -290,6 +306,21 @@ impl Player {
                 return;
             }
         };
+        // (A place far off ends what is shown, frames after it was asked for.)
+        let shows = call(CAMERA_SHOWS, &[self.camera])[0] & 0xFF != 0;
+        if !shows {
+            call(CAMERA_ACTIVE, &[self.camera, 1]);
+            call(CAMERAS_SHOWN, &[1, 0, 0, 1, 0, 0]);
+        }
+        if shows != self.shows {
+            self.shows = shows;
+            // (Taken from us: the scene from its beginning.)
+            if !shows && !self.over {
+                (since, self.timed) = (now, false);
+                self.now = Some((i, now));
+            }
+            tracing::info!(ms = (now - since).as_millis() as u64, "scene: the camera {}", if shows { "shows" } else { "is off, asked for again" });
+        }
         let scene = self.scenes[i].clone();
         if scene.crowd != 1.0 {
             for share in SHARES {
@@ -303,9 +334,28 @@ impl Player {
         if !self.timed {
             self.timed = true;
             self.frames.clear();
+            self.astray = 0;
+            self.work = work();
             tracing::info!("scene: {} begins, as: {}", scene.name, view(ped, &scene.name));
-        } else if now - since >= end {
-            tracing::info!("scene: {} measured: {}", scene.name, summary(&mut self.frames));
+        } else if now - since < end {
+            // (The engine's idle camera takes over a while after the last input.)
+            let seen = vector(call(SEEN_PLACE, &[]));
+            self.astray += u32::from(seen.iter().zip(scene.eye).any(|(a, b)| (a - b).abs() > 0.05));
+        } else {
+            let (from, to) = (self.work, work());
+            let (all, ours, used) = (to.0 - from.0, to.1 - from.1, to.2 - from.2);
+            let share = |t: f64| 100.0 * t / all.max(1e-9);
+            let each = ours * 1000.0 / self.frames.len().max(1) as f64;
+            tracing::info!(
+                "scene: {} measured: {}; processor: ours {:.1}%, {each:.1} ms a frame, others {:.1}%",
+                scene.name,
+                summary(&mut self.frames),
+                share(ours),
+                share((used - ours).max(0.0))
+            );
+            if self.astray != 0 {
+                tracing::warn!("scene: {} is not to be compared: {} frames showed another view", scene.name, self.astray);
+            }
             self.timed = false;
             if i + 1 < self.scenes.len() {
                 self.show(ped, i + 1);
@@ -350,6 +400,30 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn Beep(hertz: u32, ms: u32) -> i32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetProcessTimes(
+        process: *mut std::ffi::c_void,
+        created: *mut u64,
+        exited: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+
+/// Seconds of processor time so far: what all cores had, what this program
+/// used of it, and what all programs did.
+fn work() -> (f64, f64, f64) {
+    let [mut made, mut ended, mut kernel, mut user, mut idle, mut all_kernel, mut all_user] = [0u64; 7];
+    // SAFETY: each is a time of 8 bytes.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut made, &mut ended, &mut kernel, &mut user);
+        GetSystemTimes(&mut idle, &mut all_kernel, &mut all_user);
+    }
+    // (The system's kernel time holds the idle time.)
+    let all = all_kernel + all_user;
+    let seconds = |t: u64| t as f64 / 1e7;
+    (seconds(all), seconds(kernel + user), seconds(all.saturating_sub(idle)))
 }
 
 /// F7, while a window of this process is in front.
