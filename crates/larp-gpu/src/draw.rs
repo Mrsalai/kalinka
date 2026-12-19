@@ -7219,6 +7219,7 @@ impl State {
         let mut lap = crate::flushlog::lap(compute);
         crate::stacksample::bound();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _bound = crate::native::ready::binding();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -11499,6 +11500,7 @@ impl State {
             return false;
         }
         let Ok(steady) = readable(list, kind, taken.view(), Some(&taken)) else { return false };
+        crate::native::ready::asked(self.seen.named.test(n), steady.is_some(), kind == ResourceType::Uav);
         self.seen.named.set(n);
         if let Some(steady) = steady {
             self.seen.made_ready(list, n, steady);
@@ -11530,6 +11532,10 @@ impl State {
         // ([`State::own_lists`]).
         let mut own = native_args::OwnLists::default();
         let from = made.len();
+        use crate::native::ready::{Entry as Was, Stage as Entries};
+        let mut entries = Entries::default();
+        use crate::native::complete;
+        let mut all_whole = true;
         for table_plan in &plan.tables {
             let slot = usize::from(table_plan.slot);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else {
@@ -11542,6 +11548,19 @@ impl State {
             if view.is_none() {
                 slotwords::make(host, table, first, first + view_records_in(heap, table));
                 return Err(Why::NoTwin);
+            }
+            let whole = if complete::on() { self.whole_table(host, table_plan, compute, table, first, moved) } else { Err(complete::Not::Unknown) };
+            if complete::on() {
+                complete::bound(whole.map(|_| ()));
+                all_whole &= whole.is_ok();
+            }
+            if let Ok((w, most)) = whole
+                && complete::mode() == complete::Mode::On
+            {
+                own.table(table_plan.slot, first, most);
+                fed |= w.fed;
+                made.push((table_plan.slot, first * 32));
+                continue;
             }
             let described = self.table_slots[usize::from(compute)].get(slot).filter(|s| s.table == table).map_or(Described::None, |s| s.described);
             let (first, count) = match described {
@@ -11570,20 +11589,28 @@ impl State {
                 let takes_slot =
                     || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                 own.reads(k);
+                if whole.is_ok() {
+                    complete::checked(slotwords::entry_checked(host, first + k, handle, &e));
+                }
                 let mut without = |why: Why| {
                     if slotwords::checks() || args::mode() != args::Mode::On {
                         return Err(why);
                     }
                     own.without(k, handle, e.group, e.kind, takes_slot(), stands);
+                    entries.saw(Was::Record);
                     Ok(())
                 };
                 match e.kind {
-                    slotwords::NULL | slotwords::NULL_CONSTANTS => {}
-                    slotwords::CONSTANTS => fed = true,
+                    slotwords::NULL | slotwords::NULL_CONSTANTS => entries.saw(Was::Number),
+                    slotwords::CONSTANTS => {
+                        entries.saw(Was::Number);
+                        fed = true;
+                    }
                     slotwords::BYTES => {
                         if takes_slot() {
                             return without(Why::OwnBytes);
                         }
+                        entries.saw(Was::Number);
                         fed = true;
                     }
                     slotwords::VIEW => {
@@ -11601,6 +11628,7 @@ impl State {
                         };
                         // Per-frame memory: the card's buffer is the only copy, for any use.
                         if e.framed {
+                            entries.saw(Was::Frame);
                             fed = true;
                             return Ok(());
                         }
@@ -11614,8 +11642,12 @@ impl State {
                         {
                             return without(held(if named { Why::NotReady } else { Why::FirstUse }));
                         }
+                        entries.saw(if ready { Was::Ready } else { Was::Asked });
                     }
-                    slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => slotwords::put(first + k, word),
+                    slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => {
+                        entries.saw(Was::Asked);
+                        slotwords::put(first + k, word);
+                    }
                     kind => {
                         slotwords::held(Why::NotMade, e.group, false, handle);
                         slotwords::without(global, k, kind, handle);
@@ -11660,6 +11692,10 @@ impl State {
             let start = crate::heapfeed::start().ok_or(Why::NoHold)?;
             let copy = crate::heapfeed::copy_holding(start, 16).ok_or(Why::NoHold)?;
             hold_fed_once(&mut self.fed_held, list, copy, start, 16, Who::TableSrv);
+        }
+        entries.bound();
+        if complete::on() {
+            complete::stage(all_whole);
         }
         if own.needed() {
             made.truncate(from);
@@ -14747,6 +14783,31 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+/// What a buffer view's copy is, for the count of what binds do.
+fn bytes_of_kind(shadow: &crate::shadow::Shadow) -> crate::native::ready::Of {
+    use crate::native::ready::Of;
+    if shadow.fed() {
+        Of::Frame
+    } else if shadow.has_uploaded() {
+        Of::Object
+    } else {
+        Of::Native
+    }
+}
+
+/// The same of a texture view's.
+fn texture_of_kind(view: &View, placed: bool, copy: &crate::resource::HostTexture) -> crate::native::ready::Of {
+    use crate::native::ready::Of;
+    // Targets, depth and textures shaders write.
+    const WRITTEN: u32 = 1 | 2 | 4;
+    match view {
+        View::Shader(r, _) | View::Unordered(r, ..) if crate::resource::made_for_views(*r as This) => Of::Streamed,
+        _ if placed => Of::Placed,
+        _ if copy.flags() & WRITTEN != 0 => Of::Written,
+        _ => Of::Still,
+    }
+}
+
 /// `staged`: the staged view the list took for `view`. What its making
 /// resolved is used in place of resolving the view again: a buffer view's
 /// copy (`crate::descriptor::stage`'s `Answer`), and what a use of a texture
@@ -14791,6 +14852,7 @@ fn readable(
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
+        crate::native::ready::note(|| crate::native::ready::Of::Nothing, false);
         return Ok(Some(Steady::Any));
     }
     let mut steady = None;
@@ -14859,6 +14921,7 @@ fn readable(
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            crate::native::ready::note(|| bytes_of_kind(shadow), _first);
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
@@ -14872,6 +14935,7 @@ fn readable(
             }
         } else {
             shadow.refresh(list, address, len, Ask::sized(who, len));
+            crate::native::ready::note(|| crate::native::ready::Of::Mirrored, true);
             if !declared {
                 steady = Some(Steady::Read);
             }
@@ -14946,7 +15010,8 @@ fn readable(
                 };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    let new = list.uses(this, copy, SHADER_READ);
+                    crate::native::ready::note(|| texture_of_kind(view, placed.is_some(), copy), new);
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -14991,7 +15056,8 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                let new = list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                crate::native::ready::note(|| texture_of_kind(view, placed.is_some(), copy), new);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the

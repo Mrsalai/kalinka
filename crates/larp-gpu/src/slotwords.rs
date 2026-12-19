@@ -28,6 +28,7 @@ use crate::descriptor::DecodedRecord;
 use crate::native::args::Known;
 use crate::descriptor::host::HostHeap;
 use crate::native::args;
+use crate::native::complete::{Not, Whole};
 
 /// What a number is, in both lists; the last four only natively.
 const KINDS: [&str; 9] =
@@ -306,6 +307,11 @@ pub(crate) fn make(host: &HostHeap, table: u64, first: u32, slots: u32) {
             } else {
                 Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 2]).collect())
             },
+            wholes: if crate::native::complete::on() {
+                Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 2]).collect())
+            } else {
+                &[]
+            },
         });
     });
 }
@@ -333,7 +339,7 @@ pub(crate) struct Entry {
 
 const STAMP: u32 = 40;
 fn pack(kind: usize, word: u32, flags: u64, group: usize, moved: u64) -> u64 {
-    moved << STAMP | (group as u64) << 37 | flags | (kind as u64 + 1) << 32 | u64::from(word)
+    moved << STAMP | (group as u64) << 37 | flags & !SETTLED | (kind as u64 + 1) << 32 | u64::from(word)
 }
 fn kind_of(slot: u64) -> usize {
     ((slot >> 32 & 15) as usize).checked_sub(1).unwrap_or(NOT_FILLED)
@@ -522,6 +528,9 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
 /// per-frame memory in the fed heap.
 const TEXTURE: u64 = 1 << 36;
 const FRAMED: u64 = 1 << 39;
+/// A bind has nothing to do for the view (`stage::Quick::settled`): not kept with
+/// the number, as it is the whole table's word that says it.
+const SETTLED: u64 = 1 << 63;
 
 /// A number as a shader reads it that takes a view's shift in its upper bits
 /// (`HostShader::packed_shifts`).
@@ -549,7 +558,10 @@ fn number_of(host: &HostHeap, known: &Known) -> (usize, u32, u64) {
             match crate::descriptor::stage::quick(r) {
                 // (A slot carried in the record is of a view of per-frame memory, which lies
                 // in the fed heap: the card's buffer is the only copy of it.)
-                Some(q) => return (VIEW, q.index, if q.texture { TEXTURE } else { 0 } | if q.carried { FRAMED } else { 0 }),
+                Some(q) => {
+                    let flag = |is: bool, flag: u64| if is { flag } else { 0 };
+                    return (VIEW, q.index, flag(q.texture, TEXTURE) | flag(q.carried, FRAMED) | flag(q.settled, SETTLED));
+                }
                 None => match nothing(host, r) {
                     Some(slot) => (NULL_CONSTANTS, slot),
                     None => (NOT_MADE, host.title_null()),
@@ -624,6 +636,16 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         return;
     }
     let twin = &f.twin[first..first + all];
+    // The whole table's word is gone while its entries change; the sets of per-frame views
+    // that had ended before any of them is asked for.
+    let whole = f.wholes.get(first);
+    let sets = crate::descriptor::stage::sets_ended();
+    if let Some(w) = whole {
+        w[0].store(0, Release);
+        fence(SeqCst);
+    }
+    let mut all_of_it = Whole { entries: all as u16, ..Whole::default() };
+    let mut named = [0u64; 16];
     let places = f.places.get(first..first + all).unwrap_or(&[]);
     let keep = |k: usize, at: Option<crate::native::args::Place>| {
         if let Some(place) = places.get(k) {
@@ -667,7 +689,13 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
                 keep(k, crate::native::frameviews::at_fill(slot, record, &known));
             }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
+            all_of_it.take(entry_of(kind, flags, group));
+            named[k / 64] |= 1 << (k % 64);
         }
+    }
+    if whole.is_some() {
+        // (What an earlier table left between this one's entries: nothing is read there.)
+        (0..all).filter(|k| named[k / 64] >> (k % 64) & 1 == 0).for_each(|k| twin[k].store(0, Release));
     }
     if f.data != 0 {
         // SAFETY: room for the table's slots in the mapped twin. The title fills a table's
@@ -677,7 +705,86 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             std::ptr::copy_nonoverlapping(shifted.as_ptr(), (f.data as *mut u32).add(f.slots + first), all);
         }
     }
+    if let Some(w) = whole {
+        w[1].store(sets, Relaxed);
+        w[0].store(all_of_it.pack(moved), Release);
+    }
     count_here(0, entries, since.map_or(0, |s| s.elapsed().as_nanos() as u64));
+}
+
+/// What an entry of that number is to its whole table.
+fn entry_of(kind: usize, flags: u64, group: usize) -> crate::native::complete::Entry {
+    use crate::native::complete::Entry;
+    match kind {
+        NULL | NULL_CONSTANTS => Entry::Nothing,
+        CONSTANTS => Entry::Constants,
+        BYTES => Entry::Bytes,
+        VIEW => Entry::View { framed: flags & FRAMED != 0, settled: flags & SETTLED != 0, written: group == 1 },
+        ELSEWHERE => Entry::Elsewhere,
+        _ => Entry::NotMade,
+    }
+}
+
+/// The table whose first slot is `index`, if it is complete now, `moved` read by
+/// a state that is live: what its slots show stands for that state's list.
+#[inline]
+pub(crate) fn whole(index: u32, moved: u64) -> Result<Whole, Not> {
+    let [word, sets] = FIXED.get().and_then(|f| f.wholes.get(index as usize)).ok_or(Not::Unknown)?;
+    let now = word.load(Acquire);
+    let table = Whole::of(now, moved)?;
+    let then = sets.load(Acquire);
+    if table.framed && then != crate::descriptor::stage::sets_ended() {
+        return Err(Not::SetEnded);
+    }
+    // (A fill meanwhile: the count may be of the one after.)
+    if word.load(Relaxed) == now { Ok(table) } else { Err(Not::Unknown) }
+}
+
+/// A table that stays, after a view moved: each of its entries is asked for again
+/// under the count of now, once, and its word left as a fill does.
+pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) {
+    let Some(f) = FIXED.get() else { return };
+    let Some([word, sets]) = f.wholes.get(index as usize) else { return };
+    let was = word.load(Acquire);
+    let entries = (was >> 16) as u16;
+    if was == 0 || was >> STAMP == moved & 0xFF_FFFF {
+        return;
+    }
+    let ended = crate::descriptor::stage::sets_ended();
+    let mut table = Whole { entries, ..Whole::default() };
+    for k in 0..u32::from(entries) {
+        if f.twin.get((index + k) as usize).is_none_or(|t| t.load(Acquire) == 0) {
+            continue;
+        }
+        let at = handle + u64::from(k) * 32;
+        let Some(e) = entry(host, index + k, at, moved, live) else { return };
+        // (What the number does not keep is asked of the record.)
+        let (kind, _, flags) = number(host, crate::descriptor::record_words(at));
+        let flags = if kind == VIEW { flags } else { if e.framed { FRAMED } else { 0 } };
+        table.take(entry_of(e.kind, flags, e.group as usize));
+    }
+    sets.store(ended, Relaxed);
+    // (A fill since: its word stands.)
+    if word.compare_exchange(was, table.pack(moved), Release, Relaxed).is_ok() {
+        crate::native::complete::judged_again();
+    }
+}
+
+/// With the check: an entry of a complete table beside its record, which a look
+/// at it found to have number `word`.
+pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Entry) -> Option<String> {
+    let record = crate::descriptor::record_words(handle);
+    let (kind, word, flags) = number(host, record);
+    let differs = match kept.kind {
+        NULL | NULL_CONSTANTS | CONSTANTS | BYTES => kind != kept.kind || word != kept.word && kind != NULL_CONSTANTS,
+        // (Per-frame: any set's slot that shows it.)
+        VIEW if kept.framed => false,
+        VIEW => kind != VIEW || word != kept.word || flags & SETTLED == 0,
+        _ => true,
+    };
+    differs.then(|| {
+        format!("slot {index}: {} {:#x}, its record {} {word:#x}, settled {}, {record:x?}", KINDS[kept.kind], kept.word, KINDS[kind], flags & SETTLED != 0)
+    })
 }
 
 /// The slot of the view heap that `handle` names, once the twin is made.
@@ -711,6 +818,9 @@ struct Fixed {
     /// With `LARP_NATIVE_ARGS`: where each slot's entry lies on the card
     /// (`crate::native::args::At`).
     places: &'static [[AtomicU64; 2]],
+    /// With `LARP_NATIVE_COMPLETE`, at a table's first slot: its word
+    /// (`crate::native::complete`), and the sets that had ended at its fill.
+    wholes: &'static [[AtomicU64; 2]],
 }
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
