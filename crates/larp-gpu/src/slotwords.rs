@@ -361,9 +361,10 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
     let at = TWIN.get()?.get(index as usize)?;
     let mut slot = at.load(Acquire);
     if asks_again(slot, moved, |word| {
-        // Its own slot, as long as its set has it: what the record carries is asked.
+        // The slot of any thread's set that shows it and has not ended. (Asked only of its own
+        // set, eight threads wrote the number over one another's at each bind.)
         match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
-            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::quick(&r).is_some_and(|q| q.index == word),
+            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::framed_as(word, &r, live),
             _ => false,
         }
     }) {
