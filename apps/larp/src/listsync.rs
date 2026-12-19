@@ -16,7 +16,7 @@ use crate::compute::{engine, get, method, open_list, put};
 const PLACE: usize = 0x4ED_46D0;
 
 /// The open list of `holder`, opened if it is not.
-unsafe fn list(holder: usize) -> usize {
+pub(crate) unsafe fn list(holder: usize) -> usize {
     // SAFETY: the holder of this thread's context.
     unsafe {
         if get::<usize>(holder + 0x48) == 0 {

@@ -139,12 +139,14 @@ pub fn install(hash: &str, base: usize) {
         return;
     }
     if larp_hle::slotwords::fills() {
+        // (`crate::seam` has the fill itself, and tells its numbers.)
         for (i, ((at, entry), hook)) in [
             (GLOBAL_FILL, global_table::<0> as *const () as usize),
             (GLOBAL_PUT, global_table::<1> as *const () as usize),
         ]
         .into_iter()
         .enumerate()
+        .skip(usize::from(crate::seam::way() != crate::seam::Way::Off))
         {
             // SAFETY: as below.
             match unsafe { larp_loader::detour(base + at, entry, &[], hook, &GLOBALS[i]) } {

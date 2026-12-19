@@ -47,7 +47,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). `LARP_SUBRENDER_ASYNC=1` leaves it on, with the
+//! places left shared by all threads (`crate::asyncpool`).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -73,6 +74,39 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// Where the title's array at `rva` of the image at `base` is now: moved, if it
+/// has an element for each recording thread and there are more of these than the
+/// build has. Code of ours that reads such an array asks here.
+pub(crate) fn home(base: usize, rva: usize) -> usize {
+    LIVE.get().and_then(|live| moved(live.table.tables, &live.homes, rva)).unwrap_or(base + rva)
+}
+
+fn moved(tables: &[Table], homes: &[usize], rva: usize) -> Option<usize> {
+    tables.iter().zip(homes).find(|(t, _)| (t.rva..t.rva + t.len).contains(&rva)).map(|(t, home)| home + rva - t.rva)
+}
+
+#[test]
+fn an_array_is_asked_for_where_it_was_moved_to() {
+    let tables = larp_game::hooks::hooks(crate::flush::BUILD).and_then(|h| h.subrender).expect("this build").tables;
+    let homes: Vec<usize> = (0..tables.len()).map(|i| 0x10_0000 * (i + 1)).collect();
+    assert_eq!(moved(tables, &homes, tables[1].rva + 8), Some(0x20_0008));
+    assert_eq!(moved(tables, &homes, 0x1000), None);
+    // And no code of ours names one by its place in the image.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in std::fs::read_dir(source).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+        if file.file_stem().is_some_and(|s| s.to_string_lossy().starts_with("subrender")) {
+            continue;
+        }
+        for line in std::fs::read_to_string(&file).unwrap().lines().filter(|l| !l.contains("MOVED")) {
+            for number in line.split("0x").skip(1) {
+                let digits: String = number.chars().filter(|c| *c != '_').take_while(char::is_ascii_hexdigit).collect();
+                let at = usize::from_str_radix(&digits, 16).unwrap_or(0);
+                assert_eq!(moved(tables, &homes, at), None, "{}: {line}", file.display());
+            }
+        }
+    }
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -638,7 +672,6 @@ mod tests {
         assert_eq!(target_of(SITE_WAKE), 0x0000_5930);
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
-        assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
         assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
@@ -1858,7 +1891,10 @@ unsafe fn verify_call_sites(base: usize, sites: &[CallSitePatch]) -> Result<(), 
 const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva: 0x43C_3B41, expected: [0xE8, 0xFA, 0x7A, 0xAD, 0x00] };
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
-const SITE_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_task", rva: 0x43C_430F, expected: [0xE8, 0x5C, 0x00, 0x00, 0x00] };
+/// `subrender_exec_task(task, graphics context, compute context)`, which the
+/// worker loop alone calls. Four pushes.
+const EXEC_TASK: (usize, &[u8]) = (0x43C_4370, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]);
+static EXEC_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 const FREE_PHASE_RVA: usize = 0x04EA_5B20;
 const FREE_PHASE_ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
@@ -3027,7 +3063,7 @@ fn default_on(value: Option<&str>) -> bool {
 
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| !crate::asyncpool::wanted() && default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
@@ -3069,7 +3105,7 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| !crate::asyncpool::wanted() && default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3917,6 +3953,12 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     })
 }
 
+/// Where a split part goes on in the title: `rva`, which a rebuilt image has
+/// elsewhere.
+fn goes_on_at(rva: usize) -> usize {
+    larp_loader::rebuilt::to_new(LPT_BASE.load(Ordering::Relaxed) + rva)
+}
+
 /// Called by `larp_light_at_5120` (`0x15b5120: call 0x50ccb70`, right after
 /// depth copy + `UnlockRT(0x4fa7ab0)`, at exact RT-depth=0, crossing=0).
 /// In 4-way split mode, Part A1 (`role == 1`) jumps directly to Epilog.
@@ -3925,7 +3967,7 @@ extern "C" fn on_light_at_5120() -> usize {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(Cell::get) == 1 {
-        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        return goes_on_at(0x015B_6D84);
     }
     0
 }
@@ -3938,7 +3980,7 @@ extern "C" fn on_light_at_49() -> usize {
         return 0;
     }
     light_signal_part_a_done();
-    LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84
+    goes_on_at(0x015B_6D84)
 }
 
 /// Called by `larp_p11_at_58` (`0x1258b62: call 0x369a50`, Marker `0x58`).
@@ -4026,7 +4068,7 @@ extern "C" fn on_p11_at_6d() -> usize {
             let gctx = *((tls + 0x12A8) as *const usize);
             clear_p11_rt_active_flag(gctx);
         }
-        return LPT_BASE.load(Ordering::Relaxed) + P11_CLEANUP;
+        return goes_on_at(P11_CLEANUP);
     }
     0
 }
@@ -4044,7 +4086,7 @@ extern "C" fn on_light_at_63b4() -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role == 2 {
         light_signal_part_b_done();
-        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        return goes_on_at(0x015B_6D84);
     }
     if role == 3 {
         light_wait_part_c();
@@ -4559,7 +4601,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
     (light, p11)
 }
 
-/// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
+/// In place of `0x43c4370` (`subrender_exec_task`), so the
 /// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
 /// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
@@ -4632,9 +4674,22 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
 
-    // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
-    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
-    let res = exec(task, gctx, async_ctx);
+    // SAFETY: the function as it was, or ours in its place, with its arguments;
+    // `[task]` is the phase object.
+    let res = unsafe {
+        let exec = |task: usize, graphics: usize, compute: usize| {
+            if crate::asyncpool::shares() {
+                crate::task::run(task, graphics, compute);
+                return 0;
+            }
+            let original: extern "system" fn(usize, usize, usize) -> u64 = std::mem::transmute(EXEC_ORIGINAL.load(Ordering::Acquire));
+            original(task, graphics, compute)
+        };
+        let phase = if task == 0 { 0 } else { (task as *const usize).read() };
+        crate::asyncpool::task(phase, async_ctx, |compute| {
+            crate::asyncuse::task(base, phase, compute, || exec(task, gctx, compute))
+        })
+    };
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
@@ -4734,7 +4789,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled()
+        || crate::asyncpool::shares();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4768,7 +4824,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     // is placed whole or not at all (`install_sites`).
     unsafe {
         // 1. Exec wrapper (feeds live EMA, thread priority boosts, and split TLS roles).
-        let exec_ok = match install_sites(base, &[(SITE_EXEC, call(lpt_exec_task as *const () as usize))]) {
+        let (at, entry) = EXEC_TASK;
+        let exec_ok = match larp_loader::detour(base + at, entry, &[], lpt_exec_task as *const () as usize, &EXEC_ORIGINAL) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("subrender LPT: exec hook not placed, disabling LPT/boosts/splits: {e}");
@@ -5278,7 +5335,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -5389,7 +5446,16 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    let shared = crate::asyncpool::wanted().then(|| unsafe { crate::asyncpool::place(base, threads) });
+    match &shared {
+        Some(Ok(contexts)) => tracing::info!("async compute: on, {contexts} contexts for it shared by {threads} recording threads"),
+        Some(Err(e)) => tracing::warn!("async compute: not shared: {e}"),
+        None => {}
+    }
+    if !matches!(shared, Some(Ok(_))) {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+        tracing::info!("async compute: off, as each recording thread would need a context of its own for it");
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

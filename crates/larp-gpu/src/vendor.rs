@@ -238,7 +238,8 @@ impl HostPolicy {
                 && compiler_guard(amd, wine, setting("LARP_COMPILER_GUARD").as_deref()),
             pipeline_worker_cap: amd.then_some(8),
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
-            radeon_descriptor_holds: amd,
+            radeon_descriptor_holds: amd
+                || setting("LARP_DESCRIPTOR_HOLDS").is_some_and(|v| v.trim() == "1"),
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
             tiled_alias_allowed,

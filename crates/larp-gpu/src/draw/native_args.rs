@@ -187,6 +187,53 @@ impl State {
         stage::numbered_in(base, slots, e.word).is_some_and(|n| self.make_ready(list, kind, e.word, n, handle))
     }
 
+    /// The table at `table`, whose first slot in the twin is `first`, if the
+    /// stage can be given it with no look at an entry, and how many entries it
+    /// reads from the first on.
+    pub(super) fn whole_table(
+        &self,
+        host: &crate::descriptor::host::HostHeap,
+        plan: &crate::pipeline::host::TablePlan,
+        compute: bool,
+        table: u64,
+        first: u32,
+        moved: u64,
+    ) -> Result<(crate::native::complete::Whole, u32), crate::native::complete::Not> {
+        use crate::native::complete::Not;
+        let mut whole = crate::slotwords::whole(first, moved);
+        if whole == Err(Not::Moved) {
+            // One the engine fills once and binds from many places is worth a look at all of it.
+            let at = self.table_slots[usize::from(compute)].get(usize::from(plan.slot)).filter(|s| s.table == table);
+            if matches!(at.map(|s| s.described), Some(Described::Persistent(_))) {
+                crate::slotwords::judge_again(host, first, table, moved, &self.live);
+                whole = crate::slotwords::whole(first, moved);
+            }
+        }
+        let whole = whole?;
+        let picked = plan.indexed.iter().map(|i| {
+            let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
+            (i.byte_offset.wrapping_add(constant << i.shift) / 32).saturating_add(1)
+        });
+        let most = picked.fold(plan.named.len() as u32, u32::max);
+        let as_slots = whole.bytes && crate::slotwords::bytes_among(first, &plan.slot_bits, plan.every_slot, most);
+        whole.serves(most, !plan.halves.is_empty(), as_slots)?;
+        if whole.not.is_none() {
+            return Ok((whole, most));
+        }
+        // Some entry was not final at the fill: one this stage reads?
+        let picked = plan.indexed.iter().map(|i| {
+            let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
+            i.byte_offset.wrapping_add(constant << i.shift) / 32
+        });
+        let framed = crate::slotwords::open_now(first, table, moved, &self.live, &plan.named_bits, picked)?;
+        // (No fill meanwhile.)
+        if crate::slotwords::whole(first, moved) != Ok(whole) {
+            return Err(Not::Unknown);
+        }
+        let whole = crate::native::complete::Whole { fed: whole.fed || framed, framed: whole.framed || framed, not: None, ..whole };
+        Ok((whole, most))
+    }
+
     /// The lists of a stage's tables in the list's scratch memory: their
     /// numbers, with the entries that have none found in their records as the
     /// old way finds them. The view over them; each table's place into `made`.
@@ -391,13 +438,18 @@ impl State {
         in_bundle: bool,
         steady: &mut bool,
     ) -> Result<(u32, u32), Lack> {
-        use crate::{descriptor::stage, slotwords};
+        use crate::{descriptor::stage, native::complete, slotwords};
         slotwords::view(host, false).ok_or(Lack::Number)?;
         let (base, slots) = staged_here.ok_or(Lack::Number)?;
         let (index, handle) = self.native_index(compute, slot, entry).ok_or(Lack::Number)?;
-        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live).ok_or(Lack::Number)?;
         let group = if kind == ResourceType::Uav { 1 } else { 0 };
         let raw = encoded_shape & 0x3F == 11;
+        // Bytes of the graphics heap read raw: where they lie is all there is to know, whether or
+        // not a list can name them by their place (those on 16 bytes alone).
+        if raw && group == 0 && in_graphics_heap(slotwords::place(index)) {
+            return self.native_raw(list, host, index, in_bundle).ok_or(Lack::Ready);
+        }
+        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live).ok_or(Lack::Number)?;
         let nothing = |s: &mut Self| {
             let slot = s.null_view_of_shape(s.view_heap_key(), host, encoded_shape, kind);
             slot.map(|slot| (slot, 0)).ok_or(Lack::Ready)
@@ -406,11 +458,8 @@ impl State {
             slotwords::VIEW => {}
             // The engine filled it with no view: one of nothing, of the shape declared.
             slotwords::NULL => return nothing(self),
-            slotwords::BYTES if raw && group == 0 => {
-                return self.native_raw(list, host, index, in_bundle).ok_or(Lack::Ready);
-            }
             slotwords::BYTES => return Err(Lack::Bytes),
-            slotwords::CONSTANTS | slotwords::ELSEWHERE => return Err(Lack::Constants),
+            slotwords::CONSTANTS | slotwords::ELSEWHERE | slotwords::PIECE => return Err(Lack::Constants),
             slotwords::NULL_CONSTANTS => return Err(Lack::Nothing),
             _ => return Err(Lack::Made),
         }
@@ -435,6 +484,14 @@ impl State {
             return self.native_hold(list, Who::TableSrv).then_some((e.word, bias)).ok_or(Lack::Ready);
         }
         let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
+        if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
+            complete::checked(slotwords::entry_checked(host, index, handle, &e, &self.live));
+        }
+        if self.nothing_to_tell(list, kind, &e, n) {
+            // (A write has to be looked at again at the next bind, as before.)
+            *steady &= group == 0;
+            return Ok((e.word, bias));
+        }
         let ready = |s: &mut Self| s.seen.named.test(n) && s.seen.ready(list, n, kind, e.texture).is_some();
         if !ready(self) {
             if !self.make_ready(list, kind, e.word, n, handle) {
@@ -518,6 +575,14 @@ impl State {
         steady_out: &mut bool,
         mut old: Option<(&crate::descriptor::Heap, &mut u64)>,
     ) -> Option<u32> {
+        use crate::native::bundles;
+        let at_fill = if bundles::mode() == bundles::Mode::Off { None } else { self.row_at_fill(list, compute, bundle, kind) };
+        if let Some((first, shifts)) = at_fill
+            && bundles::mode() == bundles::Mode::On
+        {
+            *shifts_out |= shifts;
+            return Some(first);
+        }
         let heap_key = self.view_heap_key();
         let mut inline: BundleSlots = [0; BUNDLE_INLINE];
         let mut wide = Vec::new();
@@ -533,12 +598,48 @@ impl State {
                 list, host, heap, heap_key, staged_here, compute, slot, entry, shape, kind, true, None, &mut false, steady,
             )
         });
+        if let Some((first, theirs)) = at_fill.filter(|_| all) {
+            row_checked(host, bundle, (first, theirs), slots, shifts);
+        }
         let first = if all { self.bundle_of(host, heap_key, kind, slots) } else { None };
         if first.is_some() {
             *shifts_out |= shifts;
             *steady_out &= steady;
         }
         first
+    }
+
+    /// The row of `bundle` as its table's fill made it (`crate::native::bundles`): its
+    /// first slot and the shifts of the stage. Where there is none, later fills of the
+    /// layout are told to make it.
+    fn row_at_fill(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        bundle: &crate::pipeline::host::BundlePlan,
+        kind: ResourceType,
+    ) -> Option<(u32, u32)> {
+        use crate::native::bundles::{self, Not};
+        let found = match bundles::row_of(bundle).filter(|_| kind == ResourceType::Srv) {
+            None => Err(Not::Kind),
+            Some((row, slot)) => {
+                let (index, table) = self.native_index(compute, slot, 0)?;
+                let found = crate::slotwords::row_at(index, crate::descriptor::stage::moved(), row.id);
+                if found == Err(Not::Made) {
+                    let at = self.table_slots[usize::from(compute)].get(usize::from(slot)).filter(|s| s.table == table);
+                    let layout = match at.map_or(Described::None, |s| s.described) {
+                        Described::Transient(layout) => layout,
+                        Described::Persistent(i) => crate::tablefill::persistent_layout(i),
+                        Described::None => 0,
+                    };
+                    bundles::wants().add(layout, row);
+                }
+                found
+            }
+        };
+        bundles::bound(found.map(|_| ()));
+        // (A view of it may be of the graphics heap, which the list holds once.)
+        found.ok().filter(|_| self.native_hold(list, Who::TableSrv))
     }
 
     /// With the check, before a bundle is bound as before: each entry's slot
@@ -595,6 +696,12 @@ impl State {
             }
         }
     }
+}
+
+/// Whether a fill knew an entry as a buffer's bytes in the graphics heap: its
+/// record carries them, and the old way shows them through a view of its own.
+fn in_graphics_heap(place: Option<Place>) -> bool {
+    matches!(place, Some(Place::At(at)) if at.buffer && at.piece.is_none())
 }
 
 /// The tables of a stage whose lists are bound by number, and the entries it
@@ -684,6 +791,33 @@ fn fitting(shape: u8, shown: u8, arrays: bool) -> Fit {
     }
 }
 
+/// With the check: the row at `first`, and its shifts, beside the slots a look at each
+/// entry found.
+fn row_checked(
+    host: &crate::descriptor::host::HostHeap,
+    bundle: &crate::pipeline::host::BundlePlan,
+    (first, theirs): (u32, u32),
+    slots: &[u32],
+    shifts: u32,
+) {
+    use crate::descriptor::stage;
+    use crate::native::bundles;
+    for &(at, _, table, k, shape) in &bundle.entries {
+        let found = slots[usize::from(at)];
+        let source = bundles::source(first, at);
+        // (A view of nothing, and raw bytes of per-frame memory, have a slot of each list's own.)
+        let same = |s: u32| {
+            s == found
+                || stage::same_framed(s, found)
+                || host.slot_meta(s) == host.slot_meta(found) && !(stage::in_region(s) && stage::in_region(found))
+        };
+        let differs = !source.is_some_and(same) || theirs != shifts;
+        bundles::checked(differs.then(|| {
+            format!("register {at} at {first:#x}, table {table} entry {k} shape {shape:#x}: from {source:x?}, now {found:#x}, shifts {theirs:#x} {shifts:#x}")
+        }));
+    }
+}
+
 /// A raw view of `len` bytes at `offset` of a buffer that has `left` from
 /// there on: from the 16 bytes below; its offset, its bytes and how many the
 /// shader adds.
@@ -739,6 +873,18 @@ mod tests {
         assert_eq!(words, [100, 101, 400, 401, 402, 403, 404], "one picked by a constant lies past those named");
         let o = &own.others[0];
         assert_eq!(words[starts[o.table] + o.k as usize], 404);
+    }
+
+    #[test]
+    fn only_a_buffers_bytes_in_the_graphics_heap_are_shown_from_their_place() {
+        let at = crate::native::args::At { va: 0x1_0004, len: 60, constants: false, buffer: true, piece: None };
+        assert!(in_graphics_heap(Some(Place::At(at))), "off 16 bytes too");
+        for place in [None, Some(Place::Nothing)] {
+            assert!(!in_graphics_heap(place));
+        }
+        let streamed = crate::native::args::At { piece: Some(3), ..at };
+        let constants = crate::native::args::At { buffer: false, constants: true, ..at };
+        assert!(!in_graphics_heap(Some(Place::At(streamed))) && !in_graphics_heap(Some(Place::At(constants))));
     }
 
     #[test]

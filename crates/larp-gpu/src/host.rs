@@ -2118,6 +2118,16 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// Ends the run where the layer cannot go on, with the reason said by the
+/// runtime's report first (a line of the log alone may not be written any more).
+#[cold]
+pub(crate) fn give_up(why: &str) -> ! {
+    match ON_FAILURE.get() {
+        Some(report) => report(why),
+        None => std::process::abort(),
+    }
+}
+
 /// What the runtime prints with the diagnostics report, after the GPU side's
 /// lines (`larp-hle`: the storage module's counts, the settings
 /// manager's update), in the order they were added.
@@ -16154,6 +16164,7 @@ impl HostList {
             return FillDisposition::AtClose;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+        crate::faults::late::asked(dst, src, len, std::panic::Location::caller());
         if src == original { FillDisposition::DeferredOriginal } else { FillDisposition::Redirected }
     }
 
@@ -16968,6 +16979,7 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
+                    crate::faults::late::runs(dst as *const u8, src as *const u8, len);
                     copies.begin(len);
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     // Its source in place where views the runtime mapped

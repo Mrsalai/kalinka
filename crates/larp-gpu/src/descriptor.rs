@@ -180,6 +180,17 @@ struct HeapSnapshot {
     generation: u64,
 }
 
+/// Every descriptor heap there is, by address range: where a record may be
+/// written ([`in_heaps`]).
+static ALL_HEAPS: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether each of `slots` is the place of a record of `bytes` in a heap of the
+/// title's.
+pub(crate) fn in_heaps(slots: impl IntoIterator<Item = u64>, bytes: u64) -> bool {
+    let heaps = ALL_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    slots.into_iter().all(|at| heaps.iter().any(|&(start, end)| at >= start && at < end && end - at >= bytes))
+}
+
 /// A reset can run while the title destroys a descriptor heap. Pin just
 /// the host heap for the scan, without reading through a title pointer or
 /// holding a registry lock while waiting for individual slots.
@@ -385,6 +396,10 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by, None));
+    // (One the title writes now is there; another is read only while its heap is.)
+    if crate::native::early::on() && (by == host::By::Write || shader_slot(handle).is_some()) {
+        crate::native::early::made(handle);
+    }
 }
 
 /// Pin only a materialized host heap between slots. A placement can be
@@ -439,6 +454,10 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
             with_host_or_pending(handle, |host, index| host.remake(index, handle, by, Some(&mut batch)));
         }
     }
+    drop(batch);
+    if crate::native::early::on() {
+        handles.iter().filter(|&&h| shader_slot(h).is_some()).for_each(|&h| crate::native::early::made(h));
+    }
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -486,6 +505,12 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        {
+            let mut all = ALL_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = all.iter().position(|&(start, _)| start == self.start) {
+                all.swap_remove(i);
+            }
+        }
         if self.desc.shader_visible() {
             let at = std::ptr::from_ref::<Heap>(self) as usize;
             SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
@@ -1063,6 +1088,69 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     Some(View::Placed(unordered, resource, desc))
 }
 
+/// The lasting number of the shape of a shader view of the fed heap's bytes
+/// and how many it shows (`crate::native::frameviews`). None for any other
+/// view, and for a shape without such a number yet.
+pub(crate) fn frame_shape(resource: &[u32; 14], desc: &[u32; 16]) -> Option<(u32, u32)> {
+    let desc = normalize_placed_desc(false, desc);
+    let (at, len) = host::fed_bytes(resource, &desc).ok()?;
+    let (shape, address) = shape_of(false, &crate::resource::placed_desc_key(resource), &desc);
+    match shape_lookup(&shape) {
+        ShapeFound::Number(n) if at == address => Some((n, len)),
+        _ => None,
+    }
+}
+
+/// The whole record of the view of shape `shape` of the `len` bytes at
+/// `address` of the fed heap.
+pub(crate) fn frame_record(shape: u32, address: u64, len: u32) -> Option<[u32; 8]> {
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let [i, generation] = placed_words(shape, address);
+    let [a, b, c, d, e] = stage::bytes_carried(i, generation, address, len);
+    Some([VIEW_TAG, i, generation, a, b, c, d, e])
+}
+
+/// The whole record of constants, where it names them whole.
+pub(crate) fn frame_constants(address: u64, size: u32) -> Option<[u32; 8]> {
+    let [i, generation] = constant_words(address, size)?;
+    Some([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+}
+
+/// Writes one of these at `handle`, as [`placed_record`] or [`record`] do.
+pub(crate) fn write_frame_record(handle: u64, [_, i, generation, a, b, c, d, e]: [u32; 8], placed: bool) {
+    write_words(handle, i, generation, Some([a, b, c, d, e]));
+    if placed {
+        remake(handle, host::By::Write);
+    } else {
+        mirror(handle, host::By::Write);
+    }
+}
+
+#[test]
+fn a_frame_views_record_is_the_one_its_description_gets() {
+    let resource = [1, 0, 0, 0, 0x400, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+    let mut desc = [0u32; 16];
+    desc[..9].copy_from_slice(&[0x27, 1, 0x1688, 0, 0, 0, 0x100, 0, 1]);
+    (desc[10], desc[11]) = (0x1234_5600, 0x21);
+    let view = View::Placed(false, resource, desc);
+    let words = words_for(view.clone());
+    let (shape, address) = shape_of(false, &resource, &desc);
+    let ShapeFound::Number(n) = shape_lookup(&shape) else { panic!("numbered just now") };
+    let record = frame_record(n, address, 0x400).unwrap();
+    assert_eq!((record[0], [record[1], record[2]]), (VIEW_TAG, words));
+    // SAFETY: the same 32 bytes.
+    let Some(DecodedRecord::Staged(r)) = record_from_words(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(record) }) else { panic!() };
+    assert_eq!(stage::carried_bytes(&r), Some((0x21_1234_5600, 0x400)));
+    assert!(view_of_record(&r) == Some(view));
+    assert_eq!(frame_record(n, 1 << PLACED_ADDRESS_BITS, 0x400), None);
+
+    let record = frame_constants(0x21_1234_5600, 0x7F0).unwrap();
+    assert_eq!([record[1], record[2]], words_for(View::Constant(0x21_1234_5600, 0x7F0)));
+    assert_eq!(frame_constants(0x21_1234_5600, 0x4010), None, "a table's entry names such a one");
+}
+
 /// The record words that name the view of the mip handle `handle` with
 /// shape number `shape`: the handle's [`crate::mips::RECORD_BITS`] bits
 /// where a placed view has its address.
@@ -1427,14 +1515,19 @@ pub(crate) fn make_waiting() {
             };
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
+                crate::native::early::made(handle);
             }
         }
     }
 }
 
 fn record(handle: u64, view: View) {
+    let named = !matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_));
     if write_record(handle, view) {
         mirror(handle, host::By::Write);
+        if named {
+            crate::native::early::made(handle);
+        }
     }
 }
 
@@ -1447,7 +1540,11 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
+    let made = crate::native::ready::on().then(|| view.clone());
     let [i, generation] = words_for(view);
+    if let Some(view) = &made {
+        crate::native::ready::maker(view, i, generation);
+    }
     write_words(handle, i, generation, carried);
     true
 }
@@ -2119,6 +2216,9 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        if crate::native::frameviews::takes_constants(handle, address, size) {
+            return;
+        }
         record(handle, View::Constant(address, size));
     }
 }
@@ -2158,6 +2258,10 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        crate::native::told::heard(|| crate::native::told::Told::Placed { unordered: false, resource, view: desc, slot: handle });
+        if crate::native::frameviews::takes_shader(handle, &resource, &desc) {
+            return;
+        }
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -2202,6 +2306,7 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 fn event_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
+    crate::native::ready::maker(&host, i, generation);
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2251,6 +2356,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        crate::native::told::heard(|| crate::native::told::Told::Placed { unordered: true, resource, view: desc, slot: handle });
         placed_record(handle, &View::Placed(true, resource, normalize_placed_desc(true, &desc)));
     }
 }
@@ -2264,6 +2370,7 @@ fn placed_record(handle: u64, view: &View) {
         return;
     }
     let [i, generation] = words_for_placed_normalized(view);
+    crate::native::ready::maker(view, i, generation);
     let carried = stage::carry(view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
@@ -2338,6 +2445,9 @@ fn copy_with_header(dst: u64, src: u64, step: u64) -> [u32; 3] {
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
+    if count == 1 {
+        crate::native::told::heard(|| crate::native::told::Told::Copied { to: dst, from: src, kind });
+    }
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
@@ -2400,6 +2510,36 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             crate::tablefill::written(dst, len);
         }
     }
+}
+
+/// Views copied over the slots of one table, `[to, from]` each: what
+/// [`copy_simple`] does one by one, with the table looked up, kept from draws
+/// and counted as written once.
+pub(crate) fn copy_table(pairs: &[[u64; 2]]) {
+    const STEP: u64 = 32;
+    let slots = || pairs.iter().map(|p| p[0]);
+    let (Some(low), Some(high)) = (slots().min(), slots().max()) else { return };
+    let len = high - low + STEP;
+    let one = |&[to, from]: &[u64; 2]| copy_simple(std::ptr::null(), 1, to, from, VIEWS_KIND);
+    let heap = match copy_range(low, low + len, VIEWS_KIND, (len / STEP) as u32) {
+        CopyRange::Shader(heap, first) if low != 0 && fast_write_enabled() && matches!(heap.host.get(), Some(Some(_))) => Some((heap, first)),
+        _ => None,
+    };
+    let Some((heap, first)) = heap else { return pairs.iter().for_each(one) };
+    let _zone = larp_tracy::zone_fine!("views: the title copies views");
+    crate::tablefill::will_write(low, len);
+    with_host_range(heap, first, (len / STEP) as u32, |host| {
+        for &[to, from] in pairs.iter().filter(|p| p[1] != 0) {
+            let (writing, before) = begin_write(to);
+            let words = copy_with_header(to, from, STEP);
+            drop(writing);
+            let expected = before.wrapping_add(STRIPE_DONE);
+            let copied = (expected & STRIPE_WRITERS == 0
+                && stripe(to).load(std::sync::atomic::Ordering::Acquire) == expected).then_some(words);
+            host.mirror_copy(first + ((to - low) / STEP) as u32, to, copied);
+        }
+    });
+    crate::tablefill::written(low, len);
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
@@ -2514,6 +2654,7 @@ pub(crate) extern "system" fn create_heap(
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
     });
+    ALL_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((start, start + size));
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         SHADER_HEAPS.change(|heaps| heaps.push((start, start + size, at)));
@@ -2537,6 +2678,17 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
 /// The same address for the CPU and the GPU start.
 extern "system" fn start(this: This) -> u64 {
     heap(this).start
+}
+
+/// The function table of these objects and what ends a reference to one
+/// (`object::let_go`).
+pub(crate) fn own() -> (*const *const (), extern "system" fn(This) -> u32) {
+    (FUNCTIONS.0.as_ptr(), release)
+}
+
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("descriptor heap", FUNCTIONS.0.as_ptr(), 24)]
 }
 
 /// IUnknown 3, object 4, device child 1, heap 3.

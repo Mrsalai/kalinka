@@ -210,6 +210,13 @@ pub(crate) fn shed_dxil() {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
 }
+impl Shader {
+    /// The name its container carries.
+    pub(crate) fn program_name(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container)
+    }
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shared_shader(stage, blake3::hash(bytes), Cow::Borrowed(bytes))
@@ -1436,6 +1443,17 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
+}
+
+/// The function table of these objects and what ends a reference to one
+/// (`object::let_go`).
+pub(crate) fn own() -> (*const *const (), extern "system" fn(This) -> u32) {
+    (FUNCTIONS.0.as_ptr(), release)
+}
+
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("pipeline", FUNCTIONS.0.as_ptr(), 24)]
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

@@ -4,17 +4,27 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod asyncpool;
+mod asyncuse;
 mod census;
 mod copyback;
+mod creation;
 mod evidence;
 mod first_person_fov;
 mod compute;
+mod copies;
 mod draws;
 mod drawstate;
+#[cfg(test)]
+mod enginetest;
 mod flush;
+mod frameviews;
 mod graphics;
 mod listsync;
 mod raytracing;
+mod freecheck;
+mod savewait;
+mod storage;
 mod matcb;
 mod heap_events;
 mod hooks;
@@ -26,8 +36,12 @@ mod rain;
 mod record_room;
 mod run;
 mod scene;
+mod seam;
 mod shader;
+mod submit;
 mod subrender;
+mod targets;
+mod task;
 mod textures;
 mod shader_manifest;
 mod translate;

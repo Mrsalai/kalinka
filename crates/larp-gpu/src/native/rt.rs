@@ -263,6 +263,9 @@ pub type Instance = [u32; 16];
 pub struct Structure {
     /// D3D12's build flags, without the one for an update.
     pub flags: u32,
+    /// Of a top level: its scene's place in the engine's table, and the bit
+    /// that chose its instances.
+    pub scene: Option<(u32, u32)>,
     parts: Parts,
 }
 
@@ -274,11 +277,11 @@ enum Parts {
 
 impl Structure {
     pub fn of_geometries(flags: u32, geometries: Vec<Geometry>) -> Structure {
-        Structure { flags, parts: Parts::Geometries(geometries) }
+        Structure { flags, scene: None, parts: Parts::Geometries(geometries) }
     }
 
     pub fn of_instances(flags: u32, instances: Vec<Instance>) -> Structure {
-        Structure { flags, parts: Parts::Instances(instances) }
+        Structure { flags, scene: None, parts: Parts::Instances(instances) }
     }
 
     pub fn top(&self) -> bool {
@@ -461,6 +464,18 @@ pub fn indices_set(record: usize, i: u32, buffer: u64, size: u32, indices: u32) 
     kept().change(record, i, |t| (t.index_buffer, t.index, t.indices) = (buffer, index, indices));
 }
 
+/// Names the top levels among `builds` for who traces them.
+fn name_tops(builds: &[Build]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    for b in builds {
+        if let Some(s) = known(b.record).filter(|s| s.top()) {
+            crate::rt::pairs::built(b.place, s.scene, s.count());
+        }
+    }
+}
+
 fn known(record: usize) -> Option<Arc<Structure>> {
     let s = kept().by_record.as_ref()?.get(&record)?.clone();
     stands(record, &s).then_some(s)
@@ -515,7 +530,21 @@ fn inputs(record: usize) -> crate::rt::Inputs {
 
 /// Records `builds` on the title's list `list`.
 pub fn build(list: usize, builds: &[Build]) {
+    if !takes() {
+        // Nothing is built. The engine waits for a size other than 0.
+        for b in builds.iter().filter(|b| b.size_to != 0) {
+            // SAFETY: the engine's own 8 bytes for it ([`read_back`]).
+            unsafe { (b.size_to as *mut u64).write_unaligned(crate::rt::OFF_SIZE) };
+        }
+        return;
+    }
     count(BUILT, builds.len());
+    name_tops(builds);
+    if crate::cardzones::times() {
+        // (Bit 31 of a record's number: it lives for a frame.)
+        let frames = builds.iter().filter_map(|b| crate::rt::read::<u32>(b.record as u64 + 0x18)).filter(|n| n >> 31 != 0);
+        frames.for_each(|_| crate::cardzones::rays::for_a_frame());
+    }
     let order = |b: &Build| crate::rt::Order {
         dest: b.place,
         scratch: b.scratch,
@@ -541,8 +570,19 @@ pub fn read_back(resource: usize, offset: u64) -> u64 {
 
 /// The bytes the host needs: the result, its scratch, an update's scratch. All
 /// 0 for what it does not build.
+///
+/// Where nothing is built at all the engine still has to be told sizes: it
+/// makes memory by them, and takes 0 for no structure.
 pub fn sizes(structure: &Structure) -> [u64; 3] {
-    crate::rt::sizes_typed(structure).unwrap_or_default()
+    if takes() { crate::rt::sizes_typed(structure).unwrap_or_default() } else { [crate::rt::OFF_SIZE; 3] }
+}
+
+/// With the check: `what` the engine asked for, our answer and its own.
+pub fn compared_answer<T: PartialEq + std::fmt::Debug>(what: &'static str, ours: T, theirs: T) {
+    COMPARED.fetch_add(1, Relaxed);
+    if ours != theirs {
+        wrong(what, || format!("ours {ours:x?}, the engine's {theirs:x?}"));
+    }
 }
 
 /// What the engine asks of geometry `i` of a record, to see whether another
@@ -553,12 +593,18 @@ pub fn likeness(record: usize, i: u32) -> (u32, u32, bool) {
 
 /// Builds the structures the engine would unpack, each a record and its place.
 pub fn unpack(list: usize, structures: &[(usize, u64)]) {
+    if !takes() {
+        return;
+    }
     count(UNPACKED, structures.len());
     crate::rt::rehydrate_typed(list, structures.iter().map(|&(record, place)| (place, inputs(record))).collect());
 }
 
 /// Compacts the structure at `source` to `place`.
 pub fn compact(list: usize, source: u64, place: u64) {
+    if !takes() {
+        return;
+    }
     count(COPIED, 1);
     crate::rt::copied(list, place, source, COMPACT);
 }
@@ -614,6 +660,7 @@ fn wrong(what: &'static str, say: impl FnOnce() -> String) {
 /// With the check: `f` runs the engine's function, which is expected to hand
 /// over `builds`.
 pub fn expecting<R>(builds: &[Build], f: impl FnOnce() -> R) -> R {
+    name_tops(builds);
     EXPECTED.with_borrow_mut(|e| e.extend(builds.iter().map(|&build| Expected { build, structure: known(build.record) })));
     let result = f();
     let left = EXPECTED.with_borrow_mut(std::mem::take);

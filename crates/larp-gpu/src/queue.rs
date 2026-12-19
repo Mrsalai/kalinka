@@ -953,7 +953,9 @@ pub(crate) struct Plane {
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
+    // SAFETY: the title passes `count` lists.
+    crate::listcalls::made(|| unsafe { crate::listcalls::execute(this as usize, count, lists.cast(), token, flags) });
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
@@ -973,6 +975,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    crate::listcalls::made(|| crate::listcalls::Call::Other("signal", vec![this as u64, fence as u64, value]));
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     let _order = guest_order(this);
@@ -1184,8 +1187,10 @@ extern "system" fn present(
     this: This,
     planes: u32,
     plane_parameters: *const Plane,
-    _parameters: *const u8,
+    parameters: *const u8,
 ) -> HRESULT {
+    // SAFETY: the planes as the title passes them, and its 32 bytes of how.
+    crate::listcalls::made(|| unsafe { crate::listcalls::present(this as usize, planes, plane_parameters.cast(), parameters.cast()) });
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1391,6 +1396,12 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
         i += 1;
     }
     f
+}
+
+/// [`crate::native::method`] of a queue.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 38] = queue_table(true);
+    (table == NEWER_FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
 }
 
 /// The tables the title calls through (`crate::callmap`).

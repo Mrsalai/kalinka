@@ -96,6 +96,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+pub(crate) mod counted;
+pub(crate) mod pairs;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -177,7 +179,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -223,7 +224,7 @@ fn off() -> bool {
 }
 
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
-const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
+pub(crate) const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
@@ -330,7 +331,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -385,7 +385,7 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = counted::AT + counted::DWORDS;
 
 // ---- the pool ----
 
@@ -2599,8 +2599,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = view;
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -2614,6 +2612,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     list.note_rt_read();
+    pairs::traced(title, hash, view);
     let pool = ready.copies.gpu;
     if let Some(title) = title {
         let held = readers(title, list.id());
@@ -3575,6 +3574,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let retired = slot_owners(&mut slots, epoch, &mut held);
     drop(retired);
     let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
+    for slot in slots.iter().filter(|slot| slot.now.is_some()) {
+        pairs::traced(Some(slot.title), hash, pairs::FROM_HEAP);
+    }
     for slot in slots {
         match slot.now {
             Some(SlotNow::Generation(g)) => keep_generation(list, g),
@@ -5878,6 +5880,7 @@ fn record_jobs(
     {
         // The decoder can run even if all subsequent builds are rejected.
         let out = out.hold(l);
+        crate::cardzones::own(l, crate::cardzones::rays::DECODE);
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
@@ -6263,6 +6266,7 @@ fn record_jobs(
         let addresses = table.addresses;
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
+            crate::cardzones::own(l, crate::cardzones::rays::INSTANCES);
             ready.copies.instances.bind(l);
             l.keep(&ready.counts);
         }
@@ -6340,7 +6344,6 @@ fn record_jobs(
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -6369,6 +6372,13 @@ fn record_jobs(
                     build_barriers(scoped, destinations.clone(), title_scratch)
                 });
                 l4.ResourceBarrier(barriers);
+            }
+            // (Of two levels the barrier above stands between.)
+            let (job, rays) = (&jobs[*k], (crate::cardzones::rays::BOTTOMS, crate::cardzones::rays::TOPS));
+            crate::cardzones::own(l, if job.top { rays.1 } else { rays.0 });
+            if crate::cardzones::times() {
+                let triangles = job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
+                crate::cardzones::rays::built(job.top, rehydrate, desc.Inputs.Flags.0 as u32, desc.Inputs.NumDescs, triangles);
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
@@ -6824,7 +6834,7 @@ fn instance_array(dest: u64, len: u64) -> Option<Arc<Range>> {
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline_static("[layer: position copies]");
-    crate::cardzones::own(l, "layer: position copies for the builds");
+    crate::cardzones::own(l, crate::cardzones::rays::POSITIONS);
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     let mut previous_views = None;

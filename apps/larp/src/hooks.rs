@@ -340,13 +340,14 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
     };
-    let placed = hooks
+    let placed: Vec<usize> = hooks
         .constant_alignments
         .iter()
+        .copied()
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet; `mov r8d, 10h` becomes
         // `mov r8d, 100h`.
-        .filter(|&&rva| match unsafe {
+        .filter(|&rva| match unsafe {
             larp_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
         } {
             Ok(()) => true,
@@ -355,11 +356,21 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
                 false
             }
         })
-        .count();
+        .collect();
     tracing::debug!(
-        "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
-        hooks.constant_alignments.len()
+        "hook: {} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
+        placed.len(), hooks.constant_alignments.len()
     );
+    let _ = CONSTANTS_ALIGNED.set(placed);
+}
+
+/// The uploads [`constant_uploads`] made allocate on 256 bytes.
+static CONSTANTS_ALIGNED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// What the upload whose alignment the title sets at `rva` allocates on: for
+/// code of ours in its place, which must not read it out of the title's.
+pub(crate) fn constant_alignment(rva: usize) -> u32 {
+    if CONSTANTS_ALIGNED.get().is_some_and(|placed| placed.contains(&rva)) { 0x100 } else { 0x10 }
 }
 
 /// The write-combined heap's size given to the title in place of the

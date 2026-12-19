@@ -300,7 +300,7 @@ pub fn run(
     diagnostics();
     larp_hle::producers::start(image.base(), image.info().size_of_image as usize);
     larp_hle::ledger::start(image.base(), image.info().size_of_image as usize);
-    larp_hle::callmap::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::callmap::start(image.base(), image.info().size_of_image as usize, &larp_hle::modules::xg::map_tables());
     larp_hle::listcost::start(image.base(), image.info().size_of_image as usize);
     larp_hle::flushlog::start(image.base(), image.info().size_of_image as usize);
     larp_loader::rebuilt::parts(PARTS);
@@ -332,9 +332,16 @@ pub fn run(
     crate::raytracing::install(&hash, image.base());
     crate::textures::install(&hash, image.base());
     crate::graphics::install(&hash, image.base());
+    crate::submit::install(&hash, image.base());
+    crate::asyncuse::install(&hash, image.base());
+    crate::frameviews::install(&hash, image.base());
+    crate::seam::install(&hash, image.base());
     crate::scene::install(&hash, image.base());
     crate::flush::install_ledger(&hash, image.base());
     crate::matcb::install(&hash, image.base());
+    crate::freecheck::install(&hash, image.base());
+    crate::savewait::install(&hash, image.base());
+    crate::storage::install(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
@@ -423,6 +430,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     }
     let mut console_prebuild = 0;
     for (symbol, entry) in imports {
+        let entry = larp_hle::callmap::import(symbol, entry);
         let original = image.hook_import(DLL, symbol, entry)?;
         if symbol == PREBUILD {
             console_prebuild = original.unwrap_or(0);

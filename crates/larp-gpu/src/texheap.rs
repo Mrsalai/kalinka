@@ -68,6 +68,9 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_on_back(back: unsafe extern "C" fn(*mut c_void, u64, u64, u64) -> i32);
+    fn larp_d3d12ma_let_go(allocation: *mut c_void);
+    fn larp_d3d12ma_piece(texture: *mut c_void, heap: *mut u64, offset: *mut u64, size: *mut u64);
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
 }
@@ -155,6 +158,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                    if crate::faults::rest::watched() {
+                        larp_d3d12ma_on_back(crate::faults::rest::back);
+                    }
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
@@ -190,6 +196,8 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
+    // SAFETY: an allocation the allocator gave into the rest's keeping, once.
+    crate::faults::rest::before_placing(|allocation| unsafe { larp_d3d12ma_let_go(allocation) });
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -227,6 +235,12 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    if crate::faults::rest::watched() {
+        let (mut heap, mut offset, mut size) = (0, 0, 0);
+        // SAFETY: the texture just made; the out pointers are ours.
+        unsafe { larp_d3d12ma_piece(texture, &mut heap, &mut offset, &mut size) };
+        crate::faults::rest::placed(heap, offset, size);
+    }
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }

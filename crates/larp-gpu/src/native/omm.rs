@@ -1,8 +1,18 @@
 //! Opacity micromaps, the groundwork: what a texture's alpha says of the small
 //! triangles a triangle is divided into ([`bake`]), in the order the card
 //! takes them, and a test that the card finds the same hits with them. Nothing
-//! of the engine's uses them yet; where its textures and coordinates are is in
+//! of the engine's uses them; where its textures and coordinates are is in
 //! `super::rt`.
+//!
+//! **Stopped here, 2026-12-19, for want of anything to win.** On a street at
+//! 4K (RTX 5080, `LARP_CARD_TIMES=1` over 260 frames) all 13 programs that trace
+//! take 0.363 ms a frame together, the heaviest 0.105. Micromaps, and geometry
+//! split into opaque and other, could win a part of that and no more. The
+//! builds take 0.353 ms (bottom levels 0.147, top levels 0.176). What costs is
+//! around the tracing: 2.143 ms in 325 passes that shade, filter and resolve
+//! what the rays found. Look again if a setting traces far more rays:
+//! `crate::cardzones::rays` has the times, `scripts/count-rays.py` the
+//! candidates, `crate::rt::pairs` which top levels could have micromaps.
 //!
 //! **Opting in.** The header of the Agility SDK this repository uses (1.620.2,
 //! `d3d12.h`) has the flag for programs of Shader Model 6.5 to 6.8:

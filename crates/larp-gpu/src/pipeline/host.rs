@@ -619,6 +619,9 @@ pub(crate) struct Stage {
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
 /// of `count` views in consecutive registers.
 pub(crate) struct BundlePlan {
+    /// As a table's fill makes it, with the root parameter of its table
+    /// (`crate::native::bundles::row_of`).
+    pub(crate) at_fill: std::sync::OnceLock<Option<(&'static crate::native::bundles::Row, u8)>>,
     /// Our root parameter.
     pub(crate) param: u32,
     /// The descriptors of its range.
@@ -1531,6 +1534,7 @@ impl HostPipeline {
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_bundle = Some(BundlePlan {
+                    at_fill: Default::default(),
                     param: params.len() as u32,
                     count,
                     entries: bundled
@@ -1639,6 +1643,7 @@ impl HostPipeline {
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_uav_bundle = Some(BundlePlan {
+                    at_fill: Default::default(),
                     param: params.len() as u32,
                     count,
                     entries: t
@@ -2594,10 +2599,10 @@ mod tests {
             ],
             promoted_srvs: vec![(0, 0, 0, 4, 9)],
             promoted_table_srvs: vec![(0, 0, 0, 11, 10)],
-            promoted_bundle: Some(BundlePlan { param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
+            promoted_bundle: Some(BundlePlan { at_fill: Default::default(), param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
             root_uavs: vec![(1, 12)],
             promoted_table_uavs: vec![(0, 0, 0, 11, 13)],
-            promoted_uav_bundle: Some(BundlePlan { param: 14, count: 2, entries: vec![] }),
+            promoted_uav_bundle: Some(BundlePlan { at_fill: Default::default(), param: 14, count: 2, entries: vec![] }),
             promoted_samplers: vec![(0, 0, 1, 15)],
             walks_listed: false,
             heap_structures: false,

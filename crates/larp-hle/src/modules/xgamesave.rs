@@ -116,6 +116,16 @@ macro_rules! save_warning {
 /// Documented: the path part (up to the last `/`) letters, digits, `_` and
 /// `/`; the file part letters, digits, `_`, `.` and `-`, not empty, not
 /// ending in `.`, no `..`; 256 characters at most.
+/// `hr`, after a line that says which call answers it and why: an error the
+/// title is told of and the log is not leaves nothing to find it by.
+macro_rules! refused {
+    ($operation:literal, $category:literal, $hr:expr) => {{
+        let hr: HRESULT = $hr;
+        save_warning!($operation, $category, hr);
+        hr
+    }};
+}
+
 fn valid_container(name: &str) -> bool {
     let (path, file) = name.rsplit_once('/').unwrap_or(("", name));
     name.len() <= 256
@@ -507,7 +517,7 @@ impl Update {
                 match migrate(root, &self.name, &old) {
                     Ok(Some(dir)) => match current_named(&dir, &self.name) {
                         Ok(Some(v)) => current = Some(v),
-                        _ => return NO_ACCESS,
+                        _ => return refused!("submit_update", "migrated_save_unreadable", NO_ACCESS),
                     },
                     Ok(None) => {}
                     Err(e) => return io_error!("migrate_update_base", e),
@@ -516,7 +526,7 @@ impl Update {
         }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return refused!("submit_update", "name_collision", NO_ACCESS);
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -552,7 +562,9 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return refused!("submit_update", "no_version_left", NO_ACCESS);
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error!("commit_update", e);
         }
@@ -758,6 +770,23 @@ mod legacy_tests {
             assert!(line.starts_with("WARN") && line.contains("operation=") && line.contains("category="));
             assert!(line.contains(label) && line.contains(&format!("hresult=0x{:08X}", hr as u32)));
             assert!(!line.contains("private") && !line.contains("larp-legacy-"));
+        }
+    }
+
+    /// A title's wrong argument is answered with an error that is in the log.
+    #[test]
+    fn refused_calls_are_in_the_log() {
+        let log = Warnings::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let none = std::ptr::null();
+        assert_eq!(create_update(none, none.cast(), none.cast(), std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(write_blob(none, std::ptr::null_mut(), none.cast(), none.cast(), 0), E_INVALIDARG);
+        assert_eq!(delete_blob(none, std::ptr::null_mut(), none.cast()), E_INVALIDARG);
+        assert_eq!(enumerate_containers(none, none.cast(), std::ptr::null_mut(), None), E_INVALIDARG);
+        let lines = log.0.lock().unwrap();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for (line, call) in lines.iter().zip(["create_update", "write_blob", "delete_blob", "enumerate_containers"]) {
+            assert!(line.contains(call) && line.contains("hresult=0x80070057"), "{line}");
         }
     }
 
@@ -1088,7 +1117,7 @@ fn read_payload(path: &Path, expected: u64) -> Result<Vec<u8>, HRESULT> {
     // can still change the file. Probe one extra byte to catch growth.
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize + 1)
-        .map_err(|_| NO_ACCESS)?;
+        .map_err(|_| refused!("read_blob", "no_memory", NO_ACCESS))?;
     file.take(expected + 1)
         .read_to_end(&mut data)
         .map_err(|e| io_error!("read_blob", e))?;
@@ -1104,7 +1133,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error!("load_read_base", e))?
-        .ok_or(BLOB_NOT_FOUND)?;
+        .ok_or_else(|| refused!("read_blobs", "no_container", BLOB_NOT_FOUND))?;
     read_version(&version, names)
 }
 
@@ -1131,7 +1160,7 @@ fn read_version(
                     .blobs
                     .iter()
                     .position(|b| *b == name)
-                    .ok_or(BLOB_NOT_FOUND)?;
+                    .ok_or_else(|| refused!("read_blobs", "no_blob", BLOB_NOT_FOUND))?;
                 read_at(i, name)
             })
             .collect(),
@@ -1144,15 +1173,15 @@ const BLOB: usize = 24;
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
 fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
-    let headers = blobs.len().checked_mul(BLOB).ok_or(NO_ACCESS)?;
+    let headers = blobs.len().checked_mul(BLOB).ok_or_else(|| refused!("layout_blobs", "too_large", NO_ACCESS))?;
     let total = blobs
         .iter()
         .try_fold(headers, |len, (name, data)| {
             len.checked_add(name.len() + 1)?.checked_add(data.len())
         })
-        .ok_or(NO_ACCESS)?;
+        .ok_or_else(|| refused!("layout_blobs", "too_large", NO_ACCESS))?;
     let mut out = Vec::new();
-    out.try_reserve_exact(total).map_err(|_| NO_ACCESS)?;
+    out.try_reserve_exact(total).map_err(|_| refused!("layout_blobs", "no_memory", NO_ACCESS))?;
     out.resize(headers, 0);
     for (i, (name, data)) in blobs.iter().enumerate() {
         let size = blob_size(data.len() as u64)?;
@@ -1275,7 +1304,7 @@ extern "system" fn quota_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = get(provider)
-        .ok_or(E_INVALIDARG)
+        .ok_or_else(|| refused!("query_quota", "no_provider", E_INVALIDARG))
         .map(|p| xasync::bytes(p.remaining() as i64));
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
@@ -1291,8 +1320,8 @@ extern "system" fn delete_async(
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+        (Some(_), Some(_)) => refused!("delete_container", "invalid_name", INVALID_CONTAINER_NAME),
+        _ => refused!("delete_container", "invalid_argument", E_INVALIDARG),
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
@@ -1311,10 +1340,10 @@ extern "system" fn container_info(
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
     let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
-        return E_INVALIDARG;
+        return refused!("container_info", "invalid_argument", E_INVALIDARG);
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return refused!("container_info", "invalid_name", INVALID_CONTAINER_NAME);
     }
     report(&p.root, |n| n == name, context, callback);
     S_OK
@@ -1327,7 +1356,7 @@ extern "system" fn enumerate_containers(
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
     let (Some(p), Some(callback)) = (get(provider), callback) else {
-        return E_INVALIDARG;
+        return refused!("enumerate_containers", "invalid_argument", E_INVALIDARG);
     };
     report(&p.root, |_| true, context, callback);
     S_OK
@@ -1341,10 +1370,10 @@ extern "system" fn create_container(
     out: *mut *mut Container,
 ) -> HRESULT {
     let (Some(p), Some(name)) = (get(provider), text(name)) else {
-        return E_INVALIDARG;
+        return refused!("create_container", "invalid_argument", E_INVALIDARG);
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return refused!("create_container", "invalid_name", INVALID_CONTAINER_NAME);
     }
     put(out, give(p.container(&name)))
 }
@@ -1360,7 +1389,7 @@ extern "system" fn enumerate_blobs(
     callback: Option<BlobCallback>,
 ) -> HRESULT {
     let (Some(c), Some(callback)) = (get(container), callback) else {
-        return E_INVALIDARG;
+        return refused!("enumerate_blobs", "invalid_argument", E_INVALIDARG);
     };
     let prefix = text(prefix).unwrap_or_default();
     let version = {
@@ -1418,7 +1447,7 @@ extern "system" fn read_blobs(
     out: *mut u8,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return refused!("read_blobs", "no_container_handle", E_INVALIDARG);
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
@@ -1431,7 +1460,7 @@ extern "system" fn read_blobs(
         Err(hr) => return hr,
     };
     if out.is_null() || size < bytes.len() {
-        return BUFFER_TOO_SMALL;
+        return refused!("read_blobs", "buffer_too_small", BUFFER_TOO_SMALL);
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
@@ -1449,7 +1478,7 @@ extern "system" fn read_async(
 ) -> HRESULT {
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+        None => Err(refused!("read_blobs_async", "no_container_handle", E_INVALIDARG)),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
 }
@@ -1465,7 +1494,7 @@ extern "system" fn read_result(
     // The documented error for a small buffer; the result stays for a
     // retry with a larger one.
     if hr == xasync::E_NOT_SUFFICIENT_BUFFER {
-        return BUFFER_TOO_SMALL;
+        return refused!("read_blobs_result", "buffer_too_small", BUFFER_TOO_SMALL);
     }
     if hr < 0 {
         return hr;
@@ -1496,7 +1525,7 @@ extern "system" fn create_update(
     out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return refused!("create_update", "no_container_handle", E_INVALIDARG);
     };
     put(
         out,
@@ -1521,10 +1550,10 @@ extern "system" fn write_blob(
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
-        return E_INVALIDARG;
+        return refused!("write_blob", "invalid_argument", E_INVALIDARG);
     };
     if name.is_empty() || (data.is_null() && size > 0) {
-        return E_INVALIDARG;
+        return refused!("write_blob", "no_name_or_data", E_INVALIDARG);
     }
     if size > MAX_UPDATE {
         save_warning!("write_blob", "update_too_big", UPDATE_TOO_BIG);
@@ -1547,7 +1576,7 @@ extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c
             Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
-        _ => E_INVALIDARG,
+        _ => refused!("delete_blob", "invalid_argument", E_INVALIDARG),
     }
 }
 
@@ -1558,14 +1587,26 @@ extern "system" fn submit_async(
 ) -> HRESULT {
     let identity = (&raw const SUBMIT).cast();
     let Some(snapshot) = get(update).cloned() else {
-        return xasync::finished(block, identity, E_INVALIDARG);
+        let hr = refused!("submit_update", "no_update_handle", E_INVALIDARG);
+        return xasync::finished(block, identity, hr);
     };
     // Cancellation ends the wait, not the accepted commit. A callback
     // entering the FIFO must already be behind this snapshot.
-    SAVES.schedule(
+    let hr = SAVES.schedule(
         || xasync::pending_status(block, identity),
-        move |turn| snapshot.apply(turn),
-    )
+        move |turn| {
+            let hr = snapshot.apply(turn);
+            let bytes: usize = snapshot.changes.iter().filter_map(|(_, data)| data.as_ref().map(Vec::len)).sum();
+            // Each, not the first alone: with the title's own message of a
+            // failed save, whether a save came here at all is the question.
+            tracing::info!(bytes, hresult = format_args!("0x{:08X}", hr as u32), "game save: update done");
+            hr
+        },
+    );
+    if hr < 0 {
+        return refused!("submit_update", "not_taken", hr);
+    }
+    hr
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

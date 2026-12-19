@@ -201,7 +201,9 @@ impl Holds {
 static WAITING: std::sync::LazyLock<Holds> = std::sync::LazyLock::new(Holds::default);
 
 fn track_holds() -> bool {
-    cfg!(feature = "diagnostics") || crate::vendor::policy().radeon_descriptor_holds
+    cfg!(feature = "diagnostics")
+        || crate::vendor::policy().radeon_descriptor_holds
+        || crate::faults::mode(crate::faults::Switch::DescriptorHolds).counts()
 }
 
 /// The title pool detour owns the eventual return of every freed slot.
