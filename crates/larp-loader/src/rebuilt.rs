@@ -11,8 +11,10 @@
 //! what its instructions name seen through the map, and aims our own jumps
 //! back into the title's code at the copies. From then on the old code
 //! cannot be executed. A call of ours to an address of the original still
-//! works: the first one on a page faults, the page is filled with jumps to
-//! the copies, and the faults are counted.
+//! works: the first one on a page faults and the page is filled with jumps
+//! to the copies, where units began; the first one to a place inside a unit
+//! (where a hook of ours goes on behind its site) faults and puts a jump
+//! there. The faults are counted and the places named.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,7 +29,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentProcess};
 
 use crate::PreparedImage;
 
@@ -129,7 +131,29 @@ struct Live {
 static LIVE: OnceLock<Live> = OnceLock::new();
 static FAULTS: AtomicU64 = AtomicU64::new(0);
 static FILLED: AtomicUsize = AtomicUsize::new(0);
-static LAST: AtomicUsize = AtomicUsize::new(0);
+/// Jumps put inside units.
+static INSIDE: AtomicUsize = AtomicUsize::new(0);
+/// Where old code was entered other than at the begin of a unit, each place
+/// once: the offset, what lay on top of the stack, and whether it has a jump
+/// now. Those the log has named, and how many there are.
+static ENTRIES: [Entry; 64] = [const { Entry(AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false)) }; 64];
+static ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct Entry(AtomicUsize, AtomicUsize, AtomicBool);
+
+impl Entry {
+    /// Keeps a place not kept yet. Under the lock of `filling`.
+    fn keep(rva: u32, above: usize, jump: bool) {
+        let count = ENTRY_COUNT.load(Ordering::Relaxed);
+        if count >= ENTRIES.len() || ENTRIES[..count].iter().any(|e| e.0.load(Ordering::Relaxed) == rva as usize) {
+            return;
+        }
+        ENTRIES[count].0.store(rva as usize, Ordering::Relaxed);
+        ENTRIES[count].1.store(above, Ordering::Relaxed);
+        ENTRIES[count].2.store(jump, Ordering::Relaxed);
+        ENTRY_COUNT.store(count + 1, Ordering::Release);
+    }
+}
 
 impl Live {
     fn old_code(&self) -> &'static [u8] {
@@ -336,16 +360,26 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
 
 /// Says every 30 s whether old addresses are still in use.
 fn report() {
-    let mut said = u64::MAX;
+    let (mut said, mut named) = (u64::MAX, 0);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
+        let count = ENTRY_COUNT.load(Ordering::Acquire);
+        for entry in &ENTRIES[named..count] {
+            tracing::info!(
+                entered = format_args!("title+{:#x}", entry.0.load(Ordering::Relaxed)),
+                top_of_stack = %crate::locate(entry.1.load(Ordering::Relaxed)),
+                jump_put_there = entry.2.load(Ordering::Relaxed),
+                "rebuilt image: old code entered inside a unit"
+            );
+        }
+        named = count;
         let faults = FAULTS.load(Ordering::Relaxed);
         if faults != said {
             said = faults;
             tracing::info!(
                 faults,
                 pages_filled = FILLED.load(Ordering::Relaxed),
-                last = format_args!("title+{:#x}", LAST.load(Ordering::Relaxed)),
+                jumps_inside_units = INSIDE.load(Ordering::Relaxed),
                 "rebuilt image: calls to old addresses"
             );
         }
@@ -434,6 +468,38 @@ fn fill(live: &Live, page: u32) {
     FILLED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Puts a jump to the copy at `rva`, inside `unit`, on a page that is filled
+/// and may be running: five traps become one, its first byte last. Whether
+/// there was room.
+fn jump_inside(live: &Live, unit: Moved, rva: u32) -> bool {
+    let (end, page) = (rva + 5, (rva - live.map.text.start) / PAGE);
+    if end > unit.old + unit.len || (end - 1 - live.map.text.start) / PAGE != page {
+        return false;
+    }
+    let at = (live.base + rva as usize) as *mut u8;
+    let to = (unit.new + (rva - unit.old)).wrapping_sub(end);
+    let mut was = 0;
+    // SAFETY: five bytes of one filled page of the old code, readable. Only
+    // this writes there, under the lock. A thread that comes by meanwhile
+    // runs the trap or the whole jump: the displacement is seen by every
+    // processor before the first byte changes.
+    unsafe {
+        if std::slice::from_raw_parts(at, 5) != [0xCC; 5] {
+            return false;
+        }
+        if VirtualProtect(at.cast(), 5, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return false;
+        }
+        at.add(1).cast::<u32>().write_unaligned(to);
+        FlushProcessWriteBuffers();
+        at.write_volatile(0xE9);
+        VirtualProtect(at.cast(), 5, was, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at.cast(), 5);
+    }
+    INSIDE.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Execution at an address of the old code goes on in the copy.
 unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes a valid record and context.
@@ -449,8 +515,13 @@ unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(unit) = live.rva(at).and_then(|rva| live.map.unit(rva)) else { return EXCEPTION_CONTINUE_SEARCH };
     let rva = (at - live.base) as u32;
     FAULTS.fetch_add(1, Ordering::Relaxed);
-    LAST.store(rva as usize, Ordering::Relaxed);
     fill(live, (rva - live.map.text.start) / PAGE);
+    if rva != unit.old {
+        let _one = live.filling.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the stack of the thread that came here.
+        let above = unsafe { (context.Rsp as *const usize).read() };
+        Entry::keep(rva, above, jump_inside(live, unit, rva));
+    }
     context.Rip = live.base as u64 + u64::from(unit.new + (rva - unit.old));
     EXCEPTION_CONTINUE_EXECUTION
 }
@@ -766,6 +837,29 @@ mod tests {
             assert!(if round == 0 { faults > 0 } else { faults == 0 });
         }
         println!("{calls} calls gave the same from both places");
+
+        // Behind the first instruction of some: a jump each, then no fault.
+        let inside: Vec<_> = sample
+            .iter()
+            .filter_map(|(m, _)| {
+                // SAFETY: a unit of the mapped image.
+                let bytes = unsafe { std::slice::from_raw_parts((first.base() + m.old as usize) as *const u8, m.len as usize) };
+                let len = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE).decode().len() as u32;
+                (len >= 5 && m.len >= len + 5).then_some(m.old + len)
+            })
+            .collect();
+        assert!(!inside.is_empty());
+        let before = (FAULTS.load(Ordering::Relaxed), INSIDE.load(Ordering::Relaxed));
+        for _ in 0..3 {
+            for &rva in &inside {
+                let with = [1, 2, 3, 4];
+                assert_eq!(call(first.base() + rva as usize, with), call(second.base() + rva as usize, with));
+            }
+        }
+        assert_eq!(FAULTS.load(Ordering::Relaxed) - before.0, inside.len() as u64);
+        assert_eq!(INSIDE.load(Ordering::Relaxed) - before.1, inside.len());
+        assert_eq!(ENTRY_COUNT.load(Ordering::Relaxed), inside.len());
+        println!("{} places inside units: one fault each", inside.len());
         let name = crate::locate(second.base() + hooked.new as usize);
         assert!(name.ends_with(&format!("+{:#x} [moved code, now +{:#x}]", hooked.old, hooked.new)), "{name}");
         let name = crate::locate(second.base() + data.rva as usize);
