@@ -4633,7 +4633,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
-    let res = exec(task, gctx, async_ctx);
+    // SAFETY: as above; `[task]` is the phase object.
+    let res = unsafe {
+        let phase = if task == 0 { 0 } else { (task as *const usize).read() };
+        crate::asyncuse::task(base, phase, async_ctx, || exec(task, gctx, async_ctx))
+    };
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
