@@ -127,7 +127,7 @@ impl Slot {
             // Continuing with a writable IAT is unsafe even if FreeLibrary
             // runs, since another reference can keep the DLL mapped.
             tracing::error!("DLSS neural rendering: {RESTORE_FAILED} after retry");
-            std::process::abort();
+            crate::host::give_up(&format!("DLSS neural rendering: {RESTORE_FAILED} after retry"));
         }
         Err(RESTORE_FAILED)
     }

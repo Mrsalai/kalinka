@@ -1063,6 +1063,69 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     Some(View::Placed(unordered, resource, desc))
 }
 
+/// The lasting number of the shape of a shader view of the fed heap's bytes
+/// and how many it shows (`crate::native::frameviews`). None for any other
+/// view, and for a shape without such a number yet.
+pub(crate) fn frame_shape(resource: &[u32; 14], desc: &[u32; 16]) -> Option<(u32, u32)> {
+    let desc = normalize_placed_desc(false, desc);
+    let (at, len) = host::fed_bytes(resource, &desc).ok()?;
+    let (shape, address) = shape_of(false, &crate::resource::placed_desc_key(resource), &desc);
+    match shape_lookup(&shape) {
+        ShapeFound::Number(n) if at == address => Some((n, len)),
+        _ => None,
+    }
+}
+
+/// The whole record of the view of shape `shape` of the `len` bytes at
+/// `address` of the fed heap.
+pub(crate) fn frame_record(shape: u32, address: u64, len: u32) -> Option<[u32; 8]> {
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let [i, generation] = placed_words(shape, address);
+    let [a, b, c, d, e] = stage::bytes_carried(i, generation, address, len);
+    Some([VIEW_TAG, i, generation, a, b, c, d, e])
+}
+
+/// The whole record of constants, where it names them whole.
+pub(crate) fn frame_constants(address: u64, size: u32) -> Option<[u32; 8]> {
+    let [i, generation] = constant_words(address, size)?;
+    Some([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+}
+
+/// Writes one of these at `handle`, as [`placed_record`] or [`record`] do.
+pub(crate) fn write_frame_record(handle: u64, [_, i, generation, a, b, c, d, e]: [u32; 8], placed: bool) {
+    write_words(handle, i, generation, Some([a, b, c, d, e]));
+    if placed {
+        remake(handle, host::By::Write);
+    } else {
+        mirror(handle, host::By::Write);
+    }
+}
+
+#[test]
+fn a_frame_views_record_is_the_one_its_description_gets() {
+    let resource = [1, 0, 0, 0, 0x400, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+    let mut desc = [0u32; 16];
+    desc[..9].copy_from_slice(&[0x27, 1, 0x1688, 0, 0, 0, 0x100, 0, 1]);
+    (desc[10], desc[11]) = (0x1234_5600, 0x21);
+    let view = View::Placed(false, resource, desc);
+    let words = words_for(view.clone());
+    let (shape, address) = shape_of(false, &resource, &desc);
+    let ShapeFound::Number(n) = shape_lookup(&shape) else { panic!("numbered just now") };
+    let record = frame_record(n, address, 0x400).unwrap();
+    assert_eq!((record[0], [record[1], record[2]]), (VIEW_TAG, words));
+    // SAFETY: the same 32 bytes.
+    let Some(DecodedRecord::Staged(r)) = record_from_words(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(record) }) else { panic!() };
+    assert_eq!(stage::carried_bytes(&r), Some((0x21_1234_5600, 0x400)));
+    assert!(view_of_record(&r) == Some(view));
+    assert_eq!(frame_record(n, 1 << PLACED_ADDRESS_BITS, 0x400), None);
+
+    let record = frame_constants(0x21_1234_5600, 0x7F0).unwrap();
+    assert_eq!([record[1], record[2]], words_for(View::Constant(0x21_1234_5600, 0x7F0)));
+    assert_eq!(frame_constants(0x21_1234_5600, 0x4010), None, "a table's entry names such a one");
+}
+
 /// The record words that name the view of the mip handle `handle` with
 /// shape number `shape`: the handle's [`crate::mips::RECORD_BITS`] bits
 /// where a placed view has its address.
@@ -2119,6 +2182,9 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        if crate::native::frameviews::takes_constants(handle, address, size) {
+            return;
+        }
         record(handle, View::Constant(address, size));
     }
 }
@@ -2158,6 +2224,9 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        if crate::native::frameviews::takes_shader(handle, &resource, &desc) {
+            return;
+        }
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {

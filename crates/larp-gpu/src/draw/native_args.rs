@@ -395,9 +395,14 @@ impl State {
         slotwords::view(host, false).ok_or(Lack::Number)?;
         let (base, slots) = staged_here.ok_or(Lack::Number)?;
         let (index, handle) = self.native_index(compute, slot, entry).ok_or(Lack::Number)?;
-        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live).ok_or(Lack::Number)?;
         let group = if kind == ResourceType::Uav { 1 } else { 0 };
         let raw = encoded_shape & 0x3F == 11;
+        // Bytes of the graphics heap read raw: where they lie is all there is to know, whether or
+        // not a list can name them by their place (those on 16 bytes alone).
+        if raw && group == 0 && in_graphics_heap(slotwords::place(index)) {
+            return self.native_raw(list, host, index, in_bundle).ok_or(Lack::Ready);
+        }
+        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live).ok_or(Lack::Number)?;
         let nothing = |s: &mut Self| {
             let slot = s.null_view_of_shape(s.view_heap_key(), host, encoded_shape, kind);
             slot.map(|slot| (slot, 0)).ok_or(Lack::Ready)
@@ -406,9 +411,6 @@ impl State {
             slotwords::VIEW => {}
             // The engine filled it with no view: one of nothing, of the shape declared.
             slotwords::NULL => return nothing(self),
-            slotwords::BYTES if raw && group == 0 => {
-                return self.native_raw(list, host, index, in_bundle).ok_or(Lack::Ready);
-            }
             slotwords::BYTES => return Err(Lack::Bytes),
             slotwords::CONSTANTS | slotwords::ELSEWHERE => return Err(Lack::Constants),
             slotwords::NULL_CONSTANTS => return Err(Lack::Nothing),
@@ -597,6 +599,12 @@ impl State {
     }
 }
 
+/// Whether a fill knew an entry as a buffer's bytes in the graphics heap: its
+/// record carries them, and the old way shows them through a view of its own.
+fn in_graphics_heap(place: Option<Place>) -> bool {
+    matches!(place, Some(Place::At(at)) if at.buffer && at.piece.is_none())
+}
+
 /// The tables of a stage whose lists are bound by number, and the entries it
 /// reads that have none.
 #[derive(Default)]
@@ -739,6 +747,18 @@ mod tests {
         assert_eq!(words, [100, 101, 400, 401, 402, 403, 404], "one picked by a constant lies past those named");
         let o = &own.others[0];
         assert_eq!(words[starts[o.table] + o.k as usize], 404);
+    }
+
+    #[test]
+    fn only_a_buffers_bytes_in_the_graphics_heap_are_shown_from_their_place() {
+        let at = crate::native::args::At { va: 0x1_0004, len: 60, constants: false, buffer: true, piece: None };
+        assert!(in_graphics_heap(Some(Place::At(at))), "off 16 bytes too");
+        for place in [None, Some(Place::Nothing)] {
+            assert!(!in_graphics_heap(place));
+        }
+        let streamed = crate::native::args::At { piece: Some(3), ..at };
+        let constants = crate::native::args::At { buffer: false, constants: true, ..at };
+        assert!(!in_graphics_heap(Some(Place::At(streamed))) && !in_graphics_heap(Some(Place::At(constants))));
     }
 
     #[test]

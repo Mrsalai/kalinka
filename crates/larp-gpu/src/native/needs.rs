@@ -71,13 +71,22 @@ static SEEN: Mutex<Seen> = Mutex::new(Seen { since: None, by: BTreeMap::new() })
 
 thread_local!(static MINE: std::cell::RefCell<(BTreeMap<Needs, u64>, u32)> = const { std::cell::RefCell::new((BTreeMap::new(), 0)) });
 
+/// Whether this dispatch is one of those looked at: one in 64 of a thread's.
+/// (The look costs a search of all the program's arguments.)
+pub(crate) fn looks() -> bool {
+    thread_local!(static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    let n = N.get();
+    N.set(n.wrapping_add(1));
+    n % 64 == 0
+}
+
 /// A packet of a program that takes `needs` was played. Told to the others
-/// every few hundred.
+/// now and then.
 pub(crate) fn played(needs: Needs) {
     MINE.with_borrow_mut(|(by, n)| {
         *by.entry(needs).or_default() += 1;
         *n += 1;
-        if *n >= 256 {
+        if *n >= 16 {
             *n = 0;
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             for (needs, n) in std::mem::take(by) {

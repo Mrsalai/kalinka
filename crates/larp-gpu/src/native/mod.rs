@@ -19,8 +19,10 @@
 
 pub(crate) mod address;
 pub(crate) mod args;
+pub mod frameviews;
 pub(crate) mod drops;
 pub(crate) mod needs;
+pub(crate) mod tally;
 pub mod texture;
 pub mod view;
 pub mod omm;
@@ -137,6 +139,7 @@ pub(crate) fn report() {
     drops::report();
     needs::report();
     args::report();
+    frameviews::report();
     view::report();
     texture::report();
     rt::report();

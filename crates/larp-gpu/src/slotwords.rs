@@ -25,6 +25,7 @@ use std::time::Instant;
 use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
 
 use crate::descriptor::DecodedRecord;
+use crate::native::args::Known;
 use crate::descriptor::host::HostHeap;
 use crate::native::args;
 
@@ -361,9 +362,10 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
     let at = TWIN.get()?.get(index as usize)?;
     let mut slot = at.load(Acquire);
     if asks_again(slot, moved, |word| {
-        // Its own slot, as long as its set has it: what the record carries is asked.
+        // The slot of any thread's set that shows it and has not ended. (Asked only of its own
+        // set, eight threads wrote the number over one another's at each bind.)
         match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
-            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::quick(&r).is_some_and(|q| q.index == word),
+            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::framed_as(word, &r, live),
             _ => false,
         }
     }) {
@@ -531,32 +533,36 @@ fn packed(host: &HostHeap, kind: usize, word: u32) -> u32 {
 /// The number of the view in a record's 32 bytes, its kind and what else it
 /// says ([`TEXTURE`], [`FRAMED`]).
 fn number(host: &HostHeap, record: [u64; 4]) -> (usize, u32, u64) {
-    let (kind, word) = match crate::descriptor::record_from_words(record) {
-        None => (NULL, host.title_null()),
-        Some(DecodedRecord::Staged(r)) => {
-            if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r)
+    number_of(host, &Known::of(record))
+}
+
+fn number_of(host: &HostHeap, known: &Known) -> (usize, u32, u64) {
+    let (kind, word) = match *known {
+        Known::Nothing => (NULL, host.title_null()),
+        Known::Bytes(.., ref r) | Known::View(ref r) => {
+            if let Known::Bytes(at, len, _) = *known
                 && let Some(units) = host.heap_view(at, len)
                 && crate::heapfeed::holds(at, u64::from(len))
             {
                 return (BYTES, BYTES_IN_HEAP | units, 0);
             }
-            match crate::descriptor::stage::quick(&r) {
+            match crate::descriptor::stage::quick(r) {
                 // (A slot carried in the record is of a view of per-frame memory, which lies
                 // in the fed heap: the card's buffer is the only copy of it.)
                 Some(q) => return (VIEW, q.index, if q.texture { TEXTURE } else { 0 } | if q.carried { FRAMED } else { 0 }),
-                None => match nothing(host, &r) {
+                None => match nothing(host, r) {
                     Some(slot) => (NULL_CONSTANTS, slot),
                     None => (NOT_MADE, host.title_null()),
                 },
             }
         }
-        Some(DecodedRecord::Constant(address, size)) if address == 0 || size == 0 => {
+        Known::Constants(address, size) if address == 0 || size == 0 => {
             match CARD.get().and_then(Option::as_ref) {
                 Some(card) => (NULL_CONSTANTS, card.zeros),
                 None => (ELSEWHERE, host.title_null()),
             }
         }
-        Some(DecodedRecord::Constant(address, size)) => {
+        Known::Constants(address, size) => {
             match host.heap_view(address, size).filter(|_| crate::heapfeed::holds(address, u64::from(size))) {
                 Some(units) => (CONSTANTS, CONSTANTS_IN_HEAP | units),
                 None => (ELSEWHERE, host.title_null()),
@@ -648,16 +654,17 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             }
             // SAFETY: the context's slots as the fill read them; where one is empty, the null
             // record the fill wrote into the table.
-            let record = unsafe {
+            let (slot, record) = unsafe {
                 match context.map(|c| crate::flushlog::record_of(c, group, entry)) {
-                    Some((record, object)) if object != 0 && record != 0 => (record as *const [u64; 4]).read_unaligned(),
-                    _ => crate::descriptor::record_words(table + k as u64 * 32),
+                    Some((record, object)) if object != 0 && record != 0 => (record, (record as *const [u64; 4]).read_unaligned()),
+                    _ => (0, crate::descriptor::record_words(table + k as u64 * 32)),
                 }
             };
-            let (kind, word, flags) = number(host, record);
+            let known = Known::of(record);
+            let (kind, word, flags) = number_of(host, &known);
             (words[k], shifted[k]) = (word, packed(host, kind, word));
             if !places.is_empty() {
-                keep(k, crate::native::args::At::of(record));
+                keep(k, crate::native::frameviews::at_fill(slot, record, &known));
             }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
         }
