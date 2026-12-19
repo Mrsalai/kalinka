@@ -1,10 +1,8 @@
 //! The engine's draw state `00032520(context, dirty bits)`, replaced
 //! (`LARP_NATIVE_GRAPHICS=1`): topology, shading rate, pipeline, index and
-//! vertex buffers, stencil, sample mask, blend factor, depth bounds, scissor
-//! and viewport, then the bindings (`crate::graphics`).
-//!
-//! Where the render targets change ([`TARGETS`], about one in fifteen) the
-//! engine's function still runs: it moves them through its layout tracker.
+//! vertex buffers, stencil, sample mask, blend factor, render targets
+//! (`crate::targets`), depth bounds, scissor and viewport, then the bindings
+//! (`crate::graphics`).
 //!
 //! `=check`: ours runs first and only says what it would call, the context
 //! is put back, the engine's runs, and both the calls and the fields both
@@ -15,6 +13,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ord
 use larp_hle::listcalls::Call;
 
 use crate::compute::{SEND_BARRIERS, engine, get, list_of, method, put};
+use crate::targets;
 
 const STATE: usize = 0x3_2520;
 const BINDINGS: usize = 0x3_2130;
@@ -28,7 +27,6 @@ const RATE_SHIFTS: usize = 0x615_A8B0;
 const RATE_MASKS: usize = 0x615_9F10;
 const WHOLE: usize = 0x615_9BC0;
 
-const TARGETS: u64 = 0x50_0000;
 const BOTH: u64 = 0x70_0000_F0FF;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -202,7 +200,7 @@ unsafe fn buffer(b: usize) -> (u64, u32, u32) {
     unsafe { (get(b + 0x38), get(b + 8), u32::from(get::<u16>(b + 0xC)) & 0xFFF) }
 }
 
-/// All but the targets and the bindings. The bits for the bindings.
+/// All but the bindings, and the bits for those.
 unsafe fn state(context: usize, bits: u64, out: &mut Out) -> u64 {
     // SAFETY: the context of this thread and its fields.
     unsafe {
@@ -264,10 +262,13 @@ unsafe fn state(context: usize, bits: u64, out: &mut Out) -> u64 {
             out.item(0xB8, "blend_factor", Some(&factor));
             put(context + 0x1_2390, factor);
         }
-        if bits & 1 << 30 != 0 {
+        if bits & targets::CHANGED != 0 {
+            targets::set(context, bits, out);
+        }
+        if bits & (1 << 30 | targets::CHANGED) != 0 {
             let format = get::<usize>(engine(FORMATS) + 8 * usize::from(get::<u16>(context + 0x1_236E)) + 0x10);
             let bounds: [f32; 2] = get(if get::<u32>(format + 0x44) != 0 { context + 0x1_2370 } else { engine(WHOLE) });
-            if bounds != get::<[f32; 2]>(context + 0x1_23F0) {
+            if bits & targets::OTHERS != 0 || bounds != get::<[f32; 2]>(context + 0x1_23F0) {
                 put(context + 0x1_23F0, bounds);
                 out.depth_bounds(bounds);
             }
@@ -290,14 +291,17 @@ extern "system" fn flush(context: usize, bits: u64) {
     // SAFETY: called as the engine calls its function.
     unsafe {
         let original: extern "system" fn(usize, u64) = std::mem::transmute(ORIGINAL.load(Acquire));
-        if bits & TARGETS != 0 {
-            original(context, bits);
-            return;
-        }
         if WAY.load(Relaxed) != 1 {
             compared(context, bits, original);
             return;
         }
+        replaced(context, bits);
+    }
+}
+
+unsafe fn replaced(context: usize, bits: u64) {
+    // SAFETY: as in `flush`.
+    unsafe {
         let mut out = Out { list: list_of(context), noted: None };
         let bits = state(context, bits, &mut out);
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
@@ -360,6 +364,71 @@ pub fn install(base: usize, way: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enginetest::{BASE, Dice, World, image, same, textures, view};
+
+    /// With the pipeline as it is: its lookup needs the title's own.
+    #[test]
+    #[ignore = "needs the title's program (LARP_TEST_IMAGE)"]
+    fn targets_and_draw_state_are_the_engines() {
+        let Some(()) = image() else { return };
+        let (mut w, mut dice) = (World::new(), Dice(2));
+        let mut seen = [0usize; 4];
+        for case in 0..30_000 {
+            w.clear();
+            // SAFETY: the engine's function and ours with objects made as it needs them.
+            unsafe {
+                w.begin(&mut dice);
+                let all = textures(&mut w, &mut dice, 6);
+                let c = w.context();
+                let n = dice.roll(5);
+                put(c + crate::copies::COUNT, n);
+                for i in 0..n as usize {
+                    let v = view(&mut w, &mut dice, &all);
+                    put(c + crate::copies::COLOURS + 8 * i, v);
+                }
+                if dice.roll(4) != 0 {
+                    let v = view(&mut w, &mut dice, &all);
+                    put(c + crate::copies::DEPTH, v);
+                }
+                put(c + 0x1_2688, dice.roll(2) as u8);
+                // A pipeline given and bound already.
+                put(c + 0x1_2330, 0x1000usize);
+                put(c + 0x1_23B0, 0x1000usize);
+                let program = w.make(0x100);
+                put(c + 0x1_2328, program);
+                let format = w.make(0x80);
+                put(format + 0x44, dice.roll(2));
+                put(c + 0x1_236E, 3u16);
+                put(engine(FORMATS) + 8 * 3 + 0x10, format);
+                put(c + 0x1_2370, [[0f32, 1.], [0.25, 0.5]][dice.roll(2) as usize]);
+                put(c + 0x1_23F0, [[0f32, 1.], [0.25, 0.5], [f32::NAN, 1.]][dice.roll(3) as usize]);
+                put(c + 0x1_237D, [4u8, 6, 0x13, 1][dice.roll(4) as usize]);
+                put(c + 0x1_2310, [0.5f32; 4]);
+                put(c + 0x1_2368, dice.roll(256));
+                put(c + 0x1_2360, u64::from(dice.roll(2)));
+                put(c + 0x1_2338, [dice.roll(50) as f32, 1.5, 640., 360., 0., 1.]);
+                put(c + 0x1_2350, [dice.roll(100), 7, dice.roll(900), dice.roll(500)]);
+                let mut bits = 0u64;
+                for bit in [20, 21, 22, 25, 26, 27, 28, 30] {
+                    bits |= u64::from(dice.roll(2)) << bit;
+                }
+                let mut planned = Out { list: 0, noted: Some(Vec::new()) };
+                let before = w.save();
+                state(c, bits, &mut planned);
+                w.restore(&before);
+                let theirs: extern "system" fn(usize, u64) = std::mem::transmute(BASE + STATE);
+                let calls = same(&mut w, &(case, format_args!("{bits:#x}")), || theirs(c, bits), || replaced(c, bits));
+                let made: Vec<_> = calls.iter().filter(|c| c.0 != 0x490).map(|c| c.1.clone()).collect();
+                let noted: Vec<_> = planned.noted.unwrap().into_iter().map(|c| if let Call::Other(_, w) = c { w } else { vec![] }).collect();
+                assert_eq!(made, noted, "what the check expects");
+                for (i, at) in [0x190, 0x230, 0xB0, 0x490].into_iter().enumerate() {
+                    seen[i] += calls.iter().filter(|c| c.0 == at).count();
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+        println!("draw state: targets, depth bounds, scissors, barrier calls {seen:?}, all the same");
+    }
 
     #[test]
     fn a_scissor_stays_inside_the_viewport() {
