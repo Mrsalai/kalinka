@@ -173,7 +173,7 @@ With **Keyboard vehicle controls** on, pilots use **W/S** for throttle, **Shift/
 
 **Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
 
-`F8` cycles **Camera auto-center** through **Auto**, **Off** and **Original**. If VODKA cannot save `bindings.ini`, the camera keeps its current mode.
+`F8` cycles **Camera auto-center** through **Auto**, **Off** and **Original**, and saves the choice to `bindings.ini`. **Auto** waits 1.5 seconds after you move the mouse. **Original** keeps the game's own timing. The launcher calls these **1.5 s** and **Console**, and `bindings.ini` uses `auto` and `on`. If VODKA cannot save `bindings.ini`, the camera keeps its current mode.
 
 ### Photo mode export
 
