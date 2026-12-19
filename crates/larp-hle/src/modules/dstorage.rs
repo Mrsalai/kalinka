@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod ahead;
+pub mod direct;
 mod inflate_cache;
 mod scratch;
 mod stats;
@@ -1514,12 +1515,13 @@ impl Status {
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
-    let Some(&request) = (unsafe { request.as_ref() }) else {
+    let Some(&request) = (unsafe { request.as_ref() }).inspect(|r| direct::heard(*r)) else {
         return;
     };
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
+    direct::tally::read(&request, into.as_ref());
     if larp_gpu::producers::on() {
         let kind = match &into {
             None => "pages",
@@ -1646,6 +1648,7 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     scheduler.submit_explicit(id);
+    direct::tally::submitted();
 }
 
 impl Scheduler {

@@ -340,6 +340,7 @@ pub fn run(
     crate::matcb::install(&hash, image.base());
     crate::freecheck::install(&hash, image.base());
     crate::savewait::install(&hash, image.base());
+    crate::storage::install(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
