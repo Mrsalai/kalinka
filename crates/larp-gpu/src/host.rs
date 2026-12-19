@@ -2695,7 +2695,61 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
         && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
 }
 
-type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
+type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1, Option<u64>);
+
+/// In the explicit OptiScaler experiment DXGI can report an RTX 4090 for
+/// a physical Radeon. Obtain the actual PCI IDs and driver by the same LUID
+/// from Windows DXCore, not from a guessed GPU name or an env override.
+/// Load DXCore dynamically so stock runs (including Wine) do not need it.
+fn optiscaler_physical_adapter(desc: &mut DXGI_ADAPTER_DESC1) -> Option<Option<u64>> {
+    use windows::Win32::Graphics::DXCore::{
+        DXCoreHardwareID, IDXCoreAdapter, IDXCoreAdapterFactory, HardwareID,
+        DriverDescription, DriverVersion, DedicatedAdapterMemory,
+    };
+    use windows::core::{GUID, HRESULT};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    type Create = unsafe extern "system" fn(*const GUID, *mut *mut std::ffi::c_void) -> HRESULT;
+    // SAFETY: system32 only, fixed export signature, checked out pointer.
+    unsafe {
+        let dll: Vec<u16> = "dxcore.dll".encode_utf16().chain([0]).collect();
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() { return None; }
+        let entry = GetProcAddress(module, c"DXCoreCreateAdapterFactory".as_ptr().cast())?;
+        let create: Create = std::mem::transmute(entry);
+        let mut raw = std::ptr::null_mut();
+        create(&IDXCoreAdapterFactory::IID, &mut raw).ok().ok()?;
+        if raw.is_null() { return None; }
+        // Keep the system module loaded for COM objects (these are local).
+        let factory = IDXCoreAdapterFactory::from_raw(raw);
+        let adapter: IDXCoreAdapter = factory.GetAdapterByLuid(&desc.AdapterLuid).ok()?;
+        let mut pci = DXCoreHardwareID::default();
+        adapter.GetProperty(HardwareID, size_of_val(&pci), (&raw mut pci).cast()).ok()?;
+        if pci.vendorID == 0 || pci.deviceID == 0 { return None; }
+        let size = adapter.GetPropertySize(DriverDescription).ok()?;
+        if size == 0 || size > 4096 { return None; }
+        let mut bytes = vec![0u8; size];
+        adapter.GetProperty(DriverDescription, size, bytes.as_mut_ptr().cast()).ok()?;
+        let name = String::from_utf8_lossy(&bytes);
+        let actual = name.trim_end_matches('\0');
+        if actual.is_empty() { return None; }
+        let mut version: u64 = 0;
+        let version = adapter.GetProperty(DriverVersion, size_of::<u64>(), (&raw mut version).cast()).ok().map(|_| version);
+        let mut dedicated: u64 = 0;
+        if adapter.GetProperty(DedicatedAdapterMemory, size_of::<u64>(), (&raw mut dedicated).cast()).is_ok() {
+            desc.DedicatedVideoMemory = dedicated as usize;
+        }
+        tracing::info!(dxgi_vendor = desc.VendorId, dxgi_device = desc.DeviceId,
+            actual_vendor = pci.vendorID, actual_device = pci.deviceID, name = %actual,
+            "OptiScaler: physical adapter identity from DXCore");
+        desc.VendorId = pci.vendorID;
+        desc.DeviceId = pci.deviceID;
+        desc.SubSysId = pci.subSysID;
+        desc.Revision = pci.revision;
+        desc.Description = [0; 128];
+        for (dst, src) in desc.Description.iter_mut().take(127).zip(actual.encode_utf16()) { *dst = src; }
+        Some(version)
+    }
+}
 
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
@@ -2715,21 +2769,30 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
             })
             .filter_map(|adapter| {
                 // SAFETY: a live adapter from the enumeration above.
-                let desc = unsafe { adapter.GetDesc1() }.ok()?;
-                hardware_adapter(&desc).then_some((adapter, desc))
+                let mut desc = unsafe { adapter.GetDesc1() }.ok()?;
+                let version = if crate::streamline::optiscaler_output().is_some() {
+                    match optiscaler_physical_adapter(&mut desc) {
+                        Some(version) => version,
+                        None => {
+                            tracing::warn!(luid = %adapter_luid(&desc), "OptiScaler: physical GPU identity unavailable; refusing spoofed DXGI identity");
+                            return None;
+                        }
+                    }
+                } else { None };
+                hardware_adapter(&desc).then_some((adapter, desc, version))
             })
             .collect::<Vec<_>>()
     };
     let mut adapters = if preferred.is_some() { enumerate(true) } else { Vec::new() };
     if adapters.is_empty() {
         adapters = enumerate(false);
-        adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
+        adapters.sort_by_key(|(_, desc, _)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
     let mut last_error = None;
-    let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
+    let usable = adapters.into_iter().filter_map(|(adapter, desc, version)| {
         match checked_device(&adapter, desc.VendorId, usage) {
-            Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
+            Ok((device, integrated)) => Some(((device, adapter, desc, version), integrated)),
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, attempted_luid = %adapter_luid(&desc),
                     ?usage, error = %error.error, "host device: skipping unsupported adapter");
@@ -3047,7 +3110,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 ),
             }
         }
-        let (device, selected, desc) = select_device(usage)?;
+        let (device, selected, desc, physical_version) = select_device(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
@@ -3060,7 +3123,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             .then_some(o1.WaveLaneCountMax);
         // Selection already excludes software adapters. Keep display labels
         // separate from the raw optional policy input, including a raw zero.
-        let (umd, driver_source) = if on_wine() {
+        let (umd, driver_source) = if crate::streamline::optiscaler_output().is_some() {
+            (physical_version, "DXCore")
+        } else if on_wine() {
             (None, "wine-skipped")
         } else {
             match selected.CheckInterfaceSupport(&IDXGIDevice::IID) {
@@ -3095,10 +3160,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         if let Some(max) = wave {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
+        if usage.needs_streamline(crate::xefg::on())
+            && (policy.vendor == crate::vendor::Vendor::Nvidia || crate::streamline::optiscaler_output().is_some())
+        {
+            crate::streamline::init(&device);
+        }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
-                crate::streamline::init(&device);
-            }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
         }

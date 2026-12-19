@@ -8,6 +8,7 @@ mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod fgtools;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -415,6 +416,9 @@ fn main() -> Result<()> {
             jobs,
         } => {
             use translate::PrepareMode;
+            // The same adapter identity is needed during offline preparation.
+            // HostUse::ShaderPreparation does not initialize Streamline.
+            fgtools::start(mods::load_library)?;
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
@@ -435,6 +439,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                fgtools::start(mods::load_library)?;
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
