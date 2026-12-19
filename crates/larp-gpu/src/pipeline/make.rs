@@ -1889,11 +1889,25 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
-    let p = shared(p);
+    enqueue_created(p, lazy, plan, prior_draws, prior_quads, shared, queue)
+}
+
+// Keep history lookup and scheduling together. Tests can drive the real
+// queue without starting the global workers or reading the player's files.
+fn enqueue_created<'a>(
+    p: Pending,
+    lazy: bool,
+    plan: Predictions,
+    drawn_keys: impl FnOnce() -> &'a HashSet<String>,
+    quad_keys: impl FnOnce() -> &'a HashSet<String>,
+    mut share: impl FnMut(Pending) -> Arc<Pending>,
+    mut enqueue: impl FnMut(&Arc<Pending>) -> bool,
+) -> Arc<Pending> {
+    let p = share(p);
     let (drawn, variant) = if p.computes() {
         (false, false)
     } else {
-        creation_history(p.key(), prior_draws(), lazy.then(prior_quads))
+        creation_history(p.key(), drawn_keys(), lazy.then(quad_keys))
     };
     if drawn {
         p.mark_preload_drawn();
@@ -1901,12 +1915,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
-        queue(&p);
+        enqueue(&p);
     }
     if variant {
-        let q = shared(Pending::quad_of(&p));
+        let q = share(Pending::quad_of(&p));
         q.mark_preload_drawn();
-        queue(&q);
+        enqueue(&q);
     }
     p
 }
@@ -4568,6 +4582,35 @@ mod tests {
         assert_eq!(creation_history("other", &drawn, Some(&quads)), (false, false));
         assert_eq!(creation_history("legacy", &drawn, None), (false, false));
         assert_eq!(creation_history("legacy", &drawn, Some(&quads)), (true, true));
+    }
+
+    #[test]
+    fn live_quad_only_history_queues_one_drawn_base_then_its_variant() {
+        let mesh = || Pending::new(
+            vec![test_shader("mesh", "308fb94acd6bff45")],
+            Some(Arc::new(GraphicsState::default())),
+        );
+        let drawn = HashSet::new();
+        let quads = HashSet::from([mesh().key().to_owned()]);
+        let mut shared = HashMap::new();
+        let mut jobs = Queue::new();
+        let mut create = |p| enqueue_created(
+            p,
+            true,
+            Predictions::default(),
+            || &drawn,
+            || &quads,
+            |p| shared.entry(p.key().to_owned()).or_insert_with(|| Arc::new(p)).clone(),
+            |p| jobs.push(p, QUEUED).is_some(),
+        );
+        let base = create(mesh());
+        assert!(Arc::ptr_eq(&base, &create(mesh())));
+        assert_eq!(jobs.preload_drawn.len(), 2);
+        assert!(Arc::ptr_eq(&base, &jobs.pop(0).unwrap()));
+        let variant = jobs.pop(0).unwrap();
+        assert_eq!(variant.key(), quad_key(base.key()));
+        assert!(Arc::ptr_eq(variant.base.as_ref().unwrap(), &base));
+        assert!(jobs.pop(0).is_none());
     }
 
     #[test]
