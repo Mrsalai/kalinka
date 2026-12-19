@@ -1,5 +1,7 @@
 //! Archivo, the launcher's typeface: measuring, wrapping and drawing.
 
+mod rtl;
+
 use crate::canvas::Canvas;
 use crate::geometry::Point;
 use crate::theme::Rgb;
@@ -87,13 +89,18 @@ fn fallback_fonts() -> &'static [FontRef<'static>] {
         let p = |name: &str| fonts_dir.join(name).to_string_lossy().into_owned();
         // Latin extended / Cyrillic first; Chinese after.
         try_file(&p("segoeui.ttf"), &[0]);
+        try_file(&p("tahoma.ttf"), &[0]);
         try_file(&p("malgun.ttf"), &[0]);
+        try_file(&p("YuGothM.ttc"), &[0]);
+        try_file(&p("meiryo.ttc"), &[0]);
+        try_file(&p("msgothic.ttc"), &[0]);
         try_file(&p("msyh.ttc"), &[0, 1]);
         try_file(&p("simsun.ttc"), &[0]);
         try_file(&p("arial.ttf"), &[0]);
         for path in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         ] {
             try_file(path, &[0]);
         }
@@ -204,6 +211,9 @@ impl Pen {
 /// so a changing figure does not move what stands beside it.
 pub fn measure(text: &str, style: TextStyle) -> f32 {
     let text = larp_core::i18n::ui(text);
+    if rtl::arabic(text) {
+        return rtl::layout(text, style, |_, _, _| {});
+    }
     let mut pen = Pen::new(style);
     for c in text.chars() {
         pen.push(c);
@@ -213,6 +223,10 @@ pub fn measure(text: &str, style: TextStyle) -> f32 {
 
 /// `text` in lines no wider than `width`, broken at spaces. At most
 /// `most` lines; the last ends in an ellipsis when text is left over.
+fn console_name_space(s: &str, i: usize) -> bool {
+    s[..i].ends_with("Series") && (s[i..].starts_with(" S") || s[i..].starts_with(" X"))
+}
+
 pub fn wrap(text: &str, style: TextStyle, width: f32, most: usize) -> Vec<String> {
     let text = larp_core::i18n::ui(text);
     let mut lines = Vec::new();
@@ -226,15 +240,33 @@ pub fn wrap(text: &str, style: TextStyle, width: f32, most: usize) -> Vec<String
             break;
         }
 
+        if rtl::arabic(rest) {
+            let mut end = rtl::prefix(rest, style, width, false);
+            if end == 0 { break; }
+            if end < rest.len() && (!rest[end..].starts_with(char::is_whitespace) || console_name_space(rest, end)) {
+                end = rest[..end].char_indices().rev()
+                    .find(|&(i, c)| c.is_whitespace() && !console_name_space(rest, i))
+                    .map_or(end, |(i, _)| i);
+            }
+            lines.push(rest[..end].trim_end().to_owned());
+            rest = rest[end..].trim_start();
+            continue;
+        }
         let mut pen = Pen::new(style);
         let mut end = rest.len();
         let mut space = None;
         for (i, c) in rest.char_indices() {
-            if c.is_whitespace() {
+            // Keep the console name together. CJK text can wrap between characters.
+            if c.is_whitespace() && !console_name_space(rest, i) {
+                space = Some(i);
+            } else if matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}') && i > 0 {
                 space = Some(i);
             }
             pen.push(c);
             if pen.width() > width {
+                if console_name_space(rest, i) && i > 6 {
+                    space = Some(i - 6);
+                }
                 // A single long word can span lines. Never split a UTF-8 character.
                 end = space.unwrap_or(i);
                 break;
@@ -259,6 +291,11 @@ pub fn fit(text: &str, style: TextStyle, width: f32) -> String {
         return text.to_owned();
     }
     let mut pen = Pen::new(style);
+    if rtl::arabic(text) {
+        if measure("…", style) > width { return String::new(); }
+        let cut = rtl::prefix(text, style, width, true);
+        return format!("{}…", text[..cut].trim_end());
+    }
     let mut cut = None;
     for (i, c) in text.char_indices() {
         let mut ending = pen;
@@ -390,10 +427,9 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
         return measure(text, style);
     }
     let y = (at.y * scale).round() as i32;
-    let mut pen = Pen::new(style);
     CACHE.with_borrow_mut(|cache| {
-        for c in text.chars() {
-            let (mark, offset) = pen.push(c);
+        let mut paint = |mark, offset: f32, dy: f32| {
+            let y = y + (dy * scale).round() as i32;
             let x = at.x + offset;
             match mark {
                 Mark::Glyph { font, glyph } => {
@@ -409,9 +445,17 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
                 }
                 Mark::Arrow { left } => arrow(canvas, Point::new(x, at.y), style.size, left, colour),
             }
+        };
+        if rtl::arabic(text) {
+            return rtl::layout(text, style, paint);
         }
-    });
-    pen.width()
+        let mut pen = Pen::new(style);
+        for c in text.chars() {
+            let (mark, offset) = pen.push(c);
+            paint(mark, offset, 0.0);
+        }
+        pen.width()
+    })
 }
 
 #[cfg(test)]
@@ -470,6 +514,10 @@ mod tests {
 
     #[test]
     fn wrap_and_fit_respect_both_limits() {
+        let japanese = "Series Sは品質、Series Xは性能が既定です。";
+        let lines = wrap(japanese, BODY, measure("Series Sは品質", BODY) + 1.0, 10);
+        assert!(lines[0].starts_with("Series S"));
+        assert!(!lines.iter().any(|line| line.ends_with("Series")));
         let width = measure("GPU in use", BODY);
         assert_eq!(wrap("GPU in use now", BODY, width, 2), ["GPU in use", "now"]);
         let lines = wrap("GPU in use with frame generation enabled", BODY, width, 2);

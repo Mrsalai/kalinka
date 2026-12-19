@@ -59,6 +59,17 @@ fn status(s: &str) -> Option<String> {
     let disabled = t("live.disabled");
     let ready = t("live.ready");
     let active = t("live.active");
+    if let Some(head) = s.strip_suffix(" is active.") {
+        let (prefix, backend) = head.rsplit_once(". ").unwrap_or(("", head));
+        if matches!(backend.split_whitespace().next(), Some("DLSS" | "FSR" | "XeSS")) {
+            let state = format!("{backend}: {active}");
+            return Some(if prefix.is_empty() {
+                state
+            } else {
+                format!("{} {state}", display(format!("{prefix}.")))
+            });
+        }
+    }
     let log = t("live.log");
     let or = t("live.or");
     let retry = t("live.retry");

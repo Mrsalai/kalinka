@@ -24,6 +24,11 @@ fn text(c: &mut Canvas, x: f32, y: f32, s: &str, style: TextStyle, colour: Rgb) 
     c.text(Point::new(x, baseline(y, style)), s, style, colour)
 }
 
+fn aligned(c: &mut Canvas, x: f32, y: f32, width: f32, s: &str, style: TextStyle, colour: Rgb) -> f32 {
+    let start = if rtl() { x + width - measure(s, style) } else { x };
+    text(c, start, y, s, style, colour)
+}
+
 fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
     let s = fit(s, style, rect.width);
     text(c, rect.center().x - measure(&s, style) / 2.0, rect.center().y, &s, style, colour);
@@ -83,8 +88,8 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         }
         let y = if detail.is_empty() { middle } else { middle - 9.5 };
         let colour = if limit.urgent { t.warn } else { t.fg };
-        text(c, EDGE, y, &fit(&limit.headline, TITLE, width), TITLE, colour);
-        text(c, EDGE, middle + 11.5, &fit(&detail, NOTE, width), NOTE, t.muted);
+        aligned(c, EDGE, y, width, &fit(&limit.headline, TITLE, width), TITLE, colour);
+        aligned(c, EDGE, middle + 11.5, width, &fit(&detail, NOTE, width), NOTE, t.muted);
     }
 }
 
@@ -104,10 +109,10 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
                     if *major {
                         c.fill(rule(LABEL_X, rect.y, right), t.line);
                     }
-                    text(c, LABEL_X, y, &fit(title, style, right - LABEL_X), style, t.fg);
+                    aligned(c, LABEL_X, y, right - LABEL_X, &fit(title, style, right - LABEL_X), style, t.fg);
                     let mut y = rect.y + line.note_top;
                     for note in &line.notes {
-                        text(c, LABEL_X, y + NOTE_HEIGHT / 2.0, note, NOTE, t.muted);
+                        aligned(c, LABEL_X, y + NOTE_HEIGHT / 2.0, right - LABEL_X, note, NOTE, t.muted);
                         y += NOTE_HEIGHT;
                     }
                 }
@@ -129,7 +134,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
     let y = rect.center().y;
     let control = control_rect(&setting.control, y);
     let label = label(setting, control);
-    text(c, LABEL_X, y, &label.text, LABEL, t.fg);
+    text(c, label.x, y, &label.text, LABEL, t.fg);
     if let (Some(tag), Some(bounds)) = (&setting.tag, label.tag) {
         let (line, ink) = if tag.warn { (t.warn, t.warn) } else { (t.line_strong, t.muted) };
         c.outline(bounds, 5.0, 1.0, line);
@@ -204,26 +209,26 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     let x = layout.rect.x + INSET;
     let mut y = layout.title_y + TITLE_HEIGHT / 2.0;
     for title in &layout.title {
-        text(c, x, y, title, TITLE, t.fg);
+        aligned(c, x, y, INNER, title, TITLE, t.fg);
         y += TITLE_HEIGHT;
     }
     y = layout.notice_y + NOTE_HEIGHT / 2.0;
     for line in &layout.notice {
-        text(c, x, y, line, BODY, t.warn);
+        aligned(c, x, y, INNER, line, BODY, t.warn);
         y += NOTE_HEIGHT;
     }
     y = layout.about_y + NOTE_HEIGHT / 2.0;
     for line in &layout.about {
-        text(c, x, y, line, BODY, t.muted);
+        aligned(c, x, y, INNER, line, BODY, t.muted);
         y += NOTE_HEIGHT;
     }
     y = layout.facts_y + NOTE_HEIGHT / 2.0;
     for (label, value) in view.info.facts.iter().take(layout.fact_count) {
         let label = fit(label, BODY, INNER / 2.0);
-        let width = text(c, x, y, &label, BODY, t.muted);
+        let width = aligned(c, x, y, INNER, &label, BODY, t.muted);
         let style = TextStyle::new(Face::SemiBold, BODY.size);
         let value = fit(value, style, INNER - width - 14.0);
-        text(c, x + INNER - measure(&value, style), y, &value, style, t.fg);
+        text(c, if rtl() { x } else { x + INNER - measure(&value, style) }, y, &value, style, t.fg);
         y += FACT_HEIGHT;
     }
     if let Some(rect) = layout.reset {

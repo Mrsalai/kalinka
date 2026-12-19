@@ -2,6 +2,12 @@
 
 Open F10, choose Interface, then Language. Use the left and right arrows to change the language. Auto uses the Windows UI language. A saved choice goes in the picture section of settings.ini. LARP_LANGUAGE overrides the choice. LARP_GAME_LANGUAGE remains independent.
 
+## Japanese and Arabic
+
+The F10 language selector includes 日本語 and العربية. Matching strings reuse the launcher catalogs, including the Japanese work by [Jear-Bear (#2226)](https://github.com/skuza-oss/vodka/pull/2226). Both overlay translations still need native review.
+
+Japanese requires a system font with Japanese coverage, such as Yu Gothic. Arabic requires a font with Arabic shaping support, such as Tahoma. The renderer uses unicode-bidi for visual ordering and rustybuzz for contextual forms. Arabic labels and values switch sides in the settings list. Check mixed lines containing DLSS, frame multipliers and percentages, as well as pointer targets after switching languages.
+
 ## Korean
 
 [rainstorm](https://gist.github.com/rainstorm/ba9c38c457b9528e62899224d179f00d) contributed 226 Korean entries from [#1219](https://github.com/skuza-oss/vodka/pull/1219). The integration covers all English catalog keys, including navigation, controls and runtime feedback. Matching strings reuse the project's Korean launcher translations (Zerohoon00, [#281](https://github.com/skuza-oss/vodka/pull/281)). Korean requires system fonts such as Malgun Gothic or Noto Sans CJK. Native review is pending.
@@ -24,7 +30,7 @@ Chinese labels and glyph rendering draw on [VGLALALA's #1641](https://github.com
 
 CUWF [adapted the shared column-width calculation and boundary tests](https://github.com/skuza-oss/vodka/pull/3875#issuecomment-7841540605) from [ikurta92-png's original fix](https://github.com/ikurta92-png/vodka/commit/3237b53) in 5cb3ec5.
 
-The 12 catalogs serve F10, startup progress, common F9 metrics and alert text. Russian retains additional runtime feedback. Driver replies and some diagnostic text can still appear in English. The launcher, game dialogue, subtitles and external mods have separate language settings. Native speaker review is welcome.
+The 14 catalogs serve F10, startup progress, common F9 metrics and alert text. Russian retains additional runtime feedback. Driver replies and some diagnostic text can still appear in English. The launcher, game dialogue, subtitles and external mods have separate language settings. Native speaker review is welcome.
 
 ## Review checklist
 

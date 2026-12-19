@@ -5,6 +5,14 @@ use super::{Control, Info, Row, Setting, SettingsView, Target, SIZE};
 use crate::text::{fit, measure, wrap, Face, TextStyle};
 use crate::{widgets, Point, Rect};
 
+pub(super) fn rtl() -> bool { larp_core::i18n::language() == "ar" }
+
+// Reflect rows within their own column. Drawing, hit tests and dragging
+// all use the same physical control rectangle.
+fn reflect(rect: Rect) -> Rect {
+    if rtl() { Rect { x: LABEL_X + RIGHT - rect.right(), ..rect } } else { rect }
+}
+
 pub(super) const EDGE: f32 = 26.0;
 pub(super) const PANEL: Rect = Rect::new(0.0, 0.0, SIZE.width, SIZE.height);
 pub(super) const LEAD: Rect = Rect::new(EDGE, 58.0, SIZE.width - EDGE * 2.0, 56.0);
@@ -31,7 +39,8 @@ pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> +
         let width = (measure(name, TAB) + 32.0).min(available.max(0.0));
         let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
         x = rect.right() + GAP;
-        (i, rect)
+        let x = if rtl() { CLOSE.x - (rect.right() - LOGO.right()) } else { rect.x };
+        (i, Rect { x, ..rect })
     })
 }
 
@@ -141,7 +150,7 @@ impl List {
 }
 
 pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
-    let place = |x: f32, width, height| Rect::new(x - width, middle - height / 2.0, width, height);
+    let place = |x: f32, width, height| reflect(Rect::new(x - width, middle - height / 2.0, width, height));
     match control {
         Control::Switch(_) => place(VALUE_RIGHT, 46.0, 26.0),
         // Reserve the widest readout so the track stays put during a drag.
@@ -159,14 +168,15 @@ fn button_width(text: &str) -> f32 {
 }
 
 pub(super) fn slider_value(track: Rect) -> Rect {
-    let x = track.right() + VALUE_GAP;
-    Rect::new(x, track.y, VALUE_RIGHT - x, track.height)
+    let x = reflect(track).right() + VALUE_GAP;
+    reflect(Rect::new(x, track.y, VALUE_RIGHT - x, track.height))
 }
 
 pub(super) const TAG: TextStyle = TextStyle::new(Face::SemiBold, 12.5);
 pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 15.5);
 
 pub(super) struct Label {
+    pub x: f32,
     pub text: String,
     pub tag: Option<Rect>,
     pub dot: Option<Point>,
@@ -178,12 +188,14 @@ pub(super) fn label(setting: &Setting, control: Rect) -> Label {
     let tag_width = setting.tag.as_ref().map(|s| (measure(&s.text, TAG) + 14.0).min(150.0));
     let extra = tag_width.map_or(0.0, |w| w + TAG_GAP)
         + if setting.changed { DOT_GAP + 2.0 * DOT_RADIUS } else { 0.0 };
-    let text = fit(&setting.label, LABEL, control.x - LABEL_X - 16.0 - extra);
+    let text = fit(&setting.label, LABEL, reflect(control).x - LABEL_X - 16.0 - extra);
     let x = LABEL_X + measure(&text, LABEL);
     let y = control.center().y;
     let tag = tag_width.map(|w| Rect::new(x + TAG_GAP, y - 10.0, w, 20.0));
     let dot = setting.changed.then(|| Point::new(tag.map_or(x, |r| r.right()) + DOT_GAP + DOT_RADIUS, y));
-    Label { text, tag, dot }
+    let x = if rtl() { RIGHT - (x - LABEL_X) } else { LABEL_X };
+    let dot = dot.map(|p| if rtl() { Point::new(LABEL_X + RIGHT - p.x, p.y) } else { p });
+    Label { x, text, tag: tag.map(reflect), dot }
 }
 
 pub(super) const DOT_RADIUS: f32 = 3.5;

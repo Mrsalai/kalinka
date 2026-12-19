@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 larp-core.workspace = true
 ab_glyph = "0.2"
+unicode-bidi = "0.3.18"
+rustybuzz = "0.20.1"
 
 [lints]
 workspace = true

@@ -5,6 +5,7 @@ use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
 impl Layout<'_> {
     pub fn draw(self, t: &Theme, scale: f32, opacity: u32) -> Picture {
+        let rtl = larp_core::i18n::language() == "ar";
         let mut canvas = Canvas::panel(self.size, scale, t.bg, opacity);
         for (r, block) in self.blocks {
             let y = r.center().y;
@@ -23,29 +24,44 @@ impl Layout<'_> {
                 Block::Limiter { heading, tip, urgent } => {
                     canvas.surface(r, 0.0, t.surface);
                     let mut middle = r.y + 9.0 + ROW / 2.0;
+                    let draw_line = if rtl { right } else { left };
+                    let start = if rtl { r.right() - PAD } else { PAD };
                     for line in heading {
-                        left(&mut canvas, PAD, middle, &line, TITLE, if urgent { t.warn } else { t.fg });
+                        draw_line(&mut canvas, start, middle, &line, TITLE, if urgent { t.warn } else { t.fg });
                         middle += ROW;
                     }
                     for line in tip {
-                        left(&mut canvas, PAD, middle, &line, LABEL, t.muted);
+                        draw_line(&mut canvas, start, middle, &line, LABEL, t.muted);
                         middle += ROW;
                     }
                 }
                 Block::Meter { label, value, fraction, warn } => {
-                    let bar = Rect::new(r.x + 106.0, y - 2.5, r.width - 106.0 - 72.0, 5.0);
+                    // Let translated labels borrow space from the meter.
+                    let label_width = crate::text::measure(label, LABEL).ceil().max(100.0)
+                        .min((r.width - 110.0).max(0.0));
+                    let start = label_width + 6.0;
+                    let bar = Rect::new(r.x + if rtl { 72.0 } else { start }, y - 2.5, (r.width - start - 72.0).max(0.0), 5.0);
                     if let Some(f) = fraction.filter(|f| f.is_finite()) {
                         widgets::meter(&mut canvas, t, bar, f.clamp(0.0, 1.0), false);
                     }
-                    left(&mut canvas, r.x, y, label, LABEL, t.muted);
+                    let label = fit(label, LABEL, label_width);
+                    if rtl { right(&mut canvas, r.right(), y, &label, LABEL, t.muted); }
+                    else { left(&mut canvas, r.x, y, &label, LABEL, t.muted); }
                     let colour = if warn { t.warn } else { t.fg };
-                    right(&mut canvas, r.right(), y, &fit(&value, VALUE, 62.0), VALUE, colour);
+                    let value = fit(&value, VALUE, 62.0);
+                    if rtl { left(&mut canvas, r.x, y, &value, VALUE, colour); }
+                    else { right(&mut canvas, r.right(), y, &value, VALUE, colour); }
                 }
                 Block::Line { label, value, warn } => {
-                    let end = left(&mut canvas, r.x, y, label, LABEL, t.muted);
+                    let end = if rtl {
+                        right(&mut canvas, r.right(), y, label, LABEL, t.muted);
+                        r.x + measure(label, LABEL)
+                    } else { left(&mut canvas, r.x, y, label, LABEL, t.muted) };
                     let width = if label.is_empty() { r.width } else { r.right() - end - 10.0 };
                     let colour = if warn { t.warn } else { t.fg };
-                    right(&mut canvas, r.right(), y, &fit(&value, VALUE, width), VALUE, colour);
+                    let value = fit(&value, VALUE, width);
+                    if rtl { left(&mut canvas, r.x, y, &value, VALUE, colour); }
+                    else { right(&mut canvas, r.right(), y, &value, VALUE, colour); }
                 }
                 Block::Memory(vram) => memory(&mut canvas, t, r, vram),
                 Block::Divider => canvas.fill(r, t.line),

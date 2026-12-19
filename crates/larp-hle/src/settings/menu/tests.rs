@@ -1047,6 +1047,12 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
     for (tag, _) in languages() {
         set_language(Some(tag));
         assert_eq!(language(), tag);
+        assert_eq!(larp_core::i18n::ui("(unbound)"), larp_core::i18n::text("controls.unbound"));
+        for backend in ["DLSS", "FSR 3.1", "XeSS 2.0"] {
+            let line = feedback::display(format!("{backend} is active."));
+            assert!(line.contains(backend));
+            if tag != "en" { assert!(!line.contains(" is active."), "{tag}: {line}"); }
+        }
         let counts = message("dyn.pipes", &[&"123", &"456"]);
         let cap = message("dyn.gpu", &[&"DLSS INT8", &3]);
         let notice = message("dyn.active", &[&3, &cap]);
