@@ -2029,6 +2029,8 @@ export default {
   "Rain Fix override (F10)": "Priorité du réglage de pluie (F10)",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "Appuyez sur F9 pour passer de l’affichage compact à l’affichage complet avec le graphique du temps par image, puis pour le masquer.",
   "How much VRAM the game may use.": "Limite la VRAM que le jeu peut utiliser.",
+  "Shared memory limit": "Limite de mémoire partagée",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "Permet au jeu d’utiliser cette quantité de RAM système quand la VRAM est pleine. Des valeurs élevées peuvent provoquer des saccades ou des plantages.",
   "VRAM limit": "Limite de VRAM",
   "{0} · {1} VRAM": "{0} · {1} de VRAM",
   "{0} GB": "{0} Go",

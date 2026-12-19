@@ -118,7 +118,7 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "dsTriggerStrength" => choices(TRIGGER_STRENGTHS),
         "dsLightbar" => choices(LIGHTBAR_MODES),
         "subrenderWorkers" => "0, 5, 6, 7, 8".into(),
-        "streamBudget" | "cardBudget" | "keptMipsMb" => {
+        "streamBudget" | "cardBudget" | "sharedMemoryMb" | "keptMipsMb" => {
             format!("1–{}, null", config::MAX_BUDGET_MB)
         }
         "dstorageCacheGb" => format!("0–{}, null", config::MAX_CACHE_GB),
@@ -954,6 +954,7 @@ mod tests {
             json!({"keptMipsMb":0}),
             json!({"streamBudget":0}),
             json!({"cardBudget":-1}),
+            json!({"sharedMemoryMb":0}),
             json!({"dstorageCacheGb":u64::MAX}),
             json!({"mipBias":1e80}),
             json!({"subrenderWorkers":4}),

@@ -84,6 +84,8 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    /// MB of shared GPU memory the game's budget may add to the card's own.
+    pub shared_memory_mb: Option<u64>,
     pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
@@ -165,6 +167,7 @@ impl Default for LaunchOptions {
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
+            shared_memory_mb: None,
             kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
@@ -424,6 +427,7 @@ impl Config {
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
+            ("Shared memory limit", options.shared_memory_mb),
         ] {
             ensure!(
                 value.is_none_or(|amount| (1..=MAX_BUDGET_MB).contains(&amount)),
@@ -846,6 +850,7 @@ mod tests {
         config.active_profile = "Profile 1".into();
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
+        config.launch.shared_memory_mb = Some(2048);
         config.theme.preset = "paper".into();
         config
             .theme

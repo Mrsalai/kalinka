@@ -1800,6 +1800,8 @@ export default {
   "Rain Fix override (F10)": "Nadpisanie poprawki deszczu (F10)",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "Klawisz F9 przełącza między widokiem skróconym, pełnym z wykresem czasu klatki i ukryciem nakładki.",
   "How much VRAM the game may use.": "Limit VRAM dla gry.",
+  "Shared memory limit": "Limit pamięci współdzielonej",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "Pozwala grze użyć tyle pamięci RAM, gdy VRAM się zapełni. Wysokie wartości mogą powodować przycięcia lub awarie.",
   "VRAM limit": "Limit VRAM",
   "{0} · {1} VRAM": "{0} · {1} VRAM",
   "{0} GB": "{0} GB",

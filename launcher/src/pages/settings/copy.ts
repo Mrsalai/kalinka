@@ -302,6 +302,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
   cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
+  sharedMemoryMb: {
+    label: 'Shared memory limit',
+    description:
+      'Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.',
+  },
   streamBudget: {
     label: 'Texture streaming budget',
     description: 'Limits memory for streamed textures. Auto gives the best quality.',

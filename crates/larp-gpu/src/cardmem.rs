@@ -113,7 +113,8 @@ pub fn ask(budget: Option<u64>) {
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's, or the launch's where that is lower, and
+    /// the shared overflow asked for ([`with_overflow`]).
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
@@ -127,6 +128,13 @@ impl Figures {
     /// (LarpCity PR #5691.)
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+    }
+
+    /// The card's own budget, without the shared overflow
+    /// ([`with_overflow`]): what sizes the card (small-card choices) and
+    /// what copies are placed against.
+    pub(crate) fn card(&self) -> u64 {
+        self.budget.min(effective_budget(self.system))
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -229,11 +237,41 @@ fn capped_budget(system: u64, asked: u64) -> u64 {
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: effective_budget(system),
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, shared, _]| Figures {
+        budget: with_overflow(effective_budget(system), shared, *OVERFLOW),
         system,
         used,
     })
+}
+
+/// Bytes the budget may go past the card's own into the PC's memory shared
+/// with it (`LARP_SHARED_OVERFLOW_MB`, in MB; the launcher's shared memory
+/// limit); 0, the default: none. The layer does not choose what moves:
+/// Windows pages what does not fit on the card, the card reads that over the
+/// bus, so frames can hitch and, far past the budget, the device can be
+/// removed (module comment). Small-card choices and copy placement keep the
+/// card's own budget ([`Figures::card`]).
+static OVERFLOW: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    let Ok(raw) = std::env::var("LARP_SHARED_OVERFLOW_MB") else { return 0 };
+    let Ok(mb) = raw.trim().parse::<u64>() else {
+        tracing::warn!(value = %raw, "card memory: LARP_SHARED_OVERFLOW_MB is not a number of MB; no shared overflow");
+        return 0;
+    };
+    if mb != 0 {
+        tracing::info!(
+            "card memory: the budget may go {mb} MB past the card's own into shared memory (LARP_SHARED_OVERFLOW_MB, at \
+             most half the shared budget)"
+        );
+    }
+    mb.saturating_mul(1 << 20)
+});
+
+/// `card`, the card's own budget, with up to `overflow` bytes of the shared
+/// budget added: at most half of `shared`, the rest is left to the uploads
+/// and read-backs that live there. No usable budget (0) stays none
+/// ([`pressure_figures`]).
+fn with_overflow(card: u64, shared: u64, overflow: u64) -> u64 {
+    if card == 0 { 0 } else { card.saturating_add(overflow.min(shared / 2)) }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -606,6 +644,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        // Part of the budget, and what the system counts in shared memory.
+        shared_overflow_mb = mb(f.budget.saturating_sub(f.card())),
+        shared_used_mb = crate::host::host().and_then(|h| h.video_memory_groups()).map(|[_, shared]| mb(shared[1])),
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
@@ -726,7 +767,7 @@ impl Look {
     fn demote_due(&self, pending: u64, force: bool) -> bool {
         let Some(f) = pressure_figures(self.figures) else { return false };
         let sustained = self.over_since.is_some_and(|first| self.frame.saturating_sub(first) >= 2);
-        (force || f.budget < SHARE_UNDER)
+        (force || f.card() < SHARE_UNDER)
             && (f.used >= f.budget || sustained)
             && f.used.saturating_sub(pending) > f.target().saturating_sub(128 << 20)
     }
@@ -737,7 +778,7 @@ impl Look {
                 .map(|mib| mib.saturating_mul(1 << 20))
         });
         let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
-        let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
+        let cap = copy_placement_cap(f.card(), upscaler, *RESERVE);
         let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
     }
@@ -804,7 +845,7 @@ pub(crate) fn compaction_threshold(f: Figures) -> u64 {
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
-    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.card(), upscaler))
 }
 
 fn placement_room() -> u64 {
@@ -842,7 +883,7 @@ pub(crate) fn tight_budget() -> bool {
 fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
     match cache.get() {
         Some(&tight) => tight,
-        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => pressure_figures(sample()).is_some_and(|f| *cache.get_or_init(|| f.card() < SHARE_UNDER)),
     }
 }
 
@@ -918,7 +959,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        match (f.card() < f.system, f.budget > f.card()) {
+            (true, true) => " (--card-budget, with shared overflow)",
+            (true, false) => " (--card-budget)",
+            (false, true) => " (with shared overflow)",
+            (false, false) => "",
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -980,6 +1026,30 @@ mod tests {
             assert_eq!(cached_tight_budget(&cache, || Some(initial)), expected);
             assert_eq!(cached_tight_budget(&cache, || panic!("valid budget already latched")), expected);
         }
+    }
+
+    #[test]
+    fn shared_overflow_widens_only_the_budget_and_keeps_the_card_size() {
+        let shared = 16 * GIB;
+        // Off, or with no usable budget: unchanged.
+        assert_eq!(with_overflow(EIGHT_GB_BUDGET, shared, 0), EIGHT_GB_BUDGET);
+        assert_eq!(with_overflow(0, shared, 4 * GIB), 0);
+        // On: added, at most half the shared budget.
+        assert_eq!(with_overflow(EIGHT_GB_BUDGET, shared, 4 * GIB), EIGHT_GB_BUDGET + 4 * GIB);
+        assert_eq!(with_overflow(EIGHT_GB_BUDGET, shared, 20 * GIB), EIGHT_GB_BUDGET + 8 * GIB);
+        // A launch budget only lowers the card's own; the overflow adds to it.
+        assert_eq!(with_overflow(capped_budget(EIGHT_GB_BUDGET, 6 * GIB), shared, 4 * GIB), 10 * GIB);
+        // The pressure and room follow the wider budget; the card stays small.
+        let f = Figures { budget: EIGHT_GB_BUDGET + 4 * GIB, system: EIGHT_GB_BUDGET, used: EIGHT_GB_BUDGET };
+        assert_eq!(f.card(), EIGHT_GB_BUDGET);
+        assert!(f.card() < SHARE_UNDER);
+        assert!(!f.over_budget());
+        assert_eq!(f.pressure_floor(), 0);
+        // Copies are still placed against the card's own budget.
+        assert!(compaction_threshold_for(f, false) <= placement_cap(EIGHT_GB_BUDGET, false));
+        // A launch budget below the system's is the card's size, as before.
+        let asked = Figures { budget: 5 * GIB, system: EIGHT_GB_BUDGET, used: 0 };
+        assert_eq!(asked.card(), 5 * GIB);
     }
 
     #[test]
@@ -1087,7 +1157,7 @@ mod tests {
         assert!(!l.demote_due(0, true));
         l.record(8, Some(Figures { used: f.budget, ..f }));
         assert!(l.demote_due(0, false));
-        l.record(9, Some(Figures { used: SHARE_UNDER, budget: SHARE_UNDER, ..f }));
+        l.record(9, Some(Figures { used: SHARE_UNDER, budget: SHARE_UNDER, system: SHARE_UNDER }));
         assert!(!l.demote_due(0, false));
         assert!(l.demote_due(0, true));
         l.record(10, Some(Figures { budget: 0, ..f }));

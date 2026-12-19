@@ -67,7 +67,8 @@ impl Window {
     };
 
     pub(super) fn sample(&mut self, f: Figures, level: u32) {
-        if f.used >> 20 < 3500 || f.system == 0 || f.budget == 0 {
+        // A run let into shared memory does not measure one that stays on the card.
+        if f.used >> 20 < 3500 || f.system == 0 || f.budget == 0 || f.budget > f.card() {
             return;
         }
         self.samples += 1;

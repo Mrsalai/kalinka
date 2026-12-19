@@ -1800,6 +1800,8 @@ export default {
   "Rain Fix override (F10)": "Yağmur ayarını geçersiz kıl (F10)",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "F9 ile küçük görünüm, kare süresi grafiğini içeren tam görünüm ve kapalı mod arasında geçiş yapın.",
   "How much VRAM the game may use.": "Oyunun kullanabileceği VRAM miktarı.",
+  "Shared memory limit": "Paylaşılan bellek sınırı",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "VRAM dolduğunda oyunun bu kadar sistem RAM'i kullanmasına izin verir. Yüksek değerler takılmalara veya çökmelere neden olabilir.",
   "VRAM limit": "VRAM sınırı",
   "{0} · {1} VRAM": "{0} · {1} VRAM",
   "{0} GB": "{0} GB",

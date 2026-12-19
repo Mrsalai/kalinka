@@ -2004,6 +2004,8 @@ export default {
   "Rain Fix override (F10)": "비 효과 수정 설정 재정의 (F10)",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "F9를 누를 때마다 간단히 보기, 프레임 시간 그래프가 있는 상세 보기, 숨기기 순으로 전환됩니다.",
   "How much VRAM the game may use.": "게임이 사용할 수 있는 VRAM 한도입니다.",
+  "Shared memory limit": "공유 메모리 한도",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "VRAM이 가득 차면 게임이 시스템 RAM을 이 용량만큼 사용할 수 있게 합니다. 값이 크면 끊김이나 충돌이 발생할 수 있습니다.",
   "VRAM limit": "VRAM 한도",
   "{0} · {1} VRAM": "{0} · VRAM {1}",
   "{0} GB": "{0}GB",
