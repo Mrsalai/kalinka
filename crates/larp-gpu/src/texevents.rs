@@ -121,6 +121,14 @@ fn address(desc: &[u32; 16]) -> u64 {
     u64::from(desc[10]) | u64::from(desc[11]) << 32
 }
 
+#[inline]
+fn left_counter(found: crate::resource::ObjectAt) -> usize {
+    match found {
+        crate::resource::ObjectAt::HostWritten => LEFT_HOST_WRITTEN,
+        crate::resource::ObjectAt::Created => LEFT_CREATED,
+    }
+}
+
 /// Single-lookup classification of a placed shader view for `create_placed_srv`:
 /// skips buffer views immediately, returns `true` if `crate::texevents` takes
 /// the texture view, or counts why it left the registry on the same lookup
@@ -138,12 +146,8 @@ pub(crate) fn take_or_leave_placed(view: &View) -> bool {
     }
     match crate::resource::object_at(addr) {
         None => true,
-        Some(crate::resource::ObjectAt::HostWritten) => {
-            add(LEFT_HOST_WRITTEN, 1);
-            false
-        }
-        Some(crate::resource::ObjectAt::Created) => {
-            add(LEFT_CREATED, 1);
+        Some(found) => {
+            add(left_counter(found), 1);
             false
         }
     }
@@ -8132,6 +8136,8 @@ mod filled_tests {
         assert!(!super::take_or_leave_placed(&tex_uav));
         assert!(super::take_or_leave_placed(&tex_srv));
         assert_eq!(super::take_or_leave_placed(&tex_srv), super::takes(&tex_srv));
+        assert_eq!(super::left_counter(crate::resource::ObjectAt::HostWritten), super::LEFT_HOST_WRITTEN);
+        assert_eq!(super::left_counter(crate::resource::ObjectAt::Created), super::LEFT_CREATED);
     }
 }
 

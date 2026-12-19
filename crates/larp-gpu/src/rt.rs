@@ -1642,6 +1642,80 @@ mod generation_tests {
     }
 
     #[test]
+    fn batch_standings_and_cached_scratch_match_interleaved_semantics() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, StandingQuery, resolve_batch_standings,
+            resolve_cached_scratch, standing_after_discards,
+        };
+
+        // Full builds only: MAP lookup closure is never invoked.
+        let mut map_calls = 0usize;
+        let full_only = [StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 }];
+        let standings = resolve_batch_standings(full_only, full_only.len(), false, false, |_| {
+            map_calls += 1;
+        });
+        assert_eq!(map_calls, 0);
+        assert_eq!(standings.as_slice(), &[None]);
+
+        // Mixed batch: one full build, one compatible refit, one incompatible refit,
+        // and a repeated dest whose first placement is refused (discarded).
+        let mixed = [
+            StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+            StandingQuery { dest: 0x3000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 99 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+        ];
+        let standings = resolve_batch_standings(mixed, mixed.len(), true, true, |visit| {
+            map_calls += 1;
+            visit(&|dest| match dest {
+                0x2000 => Some(((false, true, ALLOW_UPDATE, 42), 8192)),
+                // Compaction mismatch under keep_compaction=true promotes refit to full build.
+                0x3000 => Some(((false, true, ALLOW_UPDATE | ALLOW_COMPACTION, 99), 4096)),
+                _ => None,
+            });
+        });
+        assert_eq!(map_calls, 1);
+        assert_eq!(standings.as_slice(), &[None, Some(8192), None, Some(8192)]);
+
+        // If job 1's `placed()` refuses 0x2000 and calls `discard(0x2000)`, job 3
+        // sees `None` instead of the pre-discard standing size.
+        let discarded = [0x2000u64];
+        assert_eq!(standing_after_discards(standings[1], 0x2000, &[]), Some(8192));
+        assert_eq!(standing_after_discards(standings[3], 0x2000, &discarded), None);
+        assert_eq!(standing_after_discards(Some(1024), 0x4000, &discarded), Some(1024));
+
+        // Cached scratch skips `pieces::holds` when outside range, rejects when
+        // pieces hold the address, and reuses when inside range and unheld.
+        let cached = Some(77u32);
+        let mut pieces_checked = 0usize;
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| false, || {
+                pieces_checked += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 0);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                true
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 1);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                false
+            }),
+            Some(77)
+        );
+        assert_eq!(pieces_checked, 2);
+        assert_eq!(resolve_cached_scratch::<u32>(&None, |_| true, || false), None);
+    }
+
+    #[test]
     fn cancelled_larger_rehydrate_keeps_the_standing_lease() {
         let mut v = Versions::<(usize, Arc<()>)>::new();
         let a = v.record((256, Arc::new(())));
@@ -3785,25 +3859,31 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     }
     // Resolve standing update sizes under a single MAP read lock per batch
     // instead of re-acquiring MAP on every refit job.
-    let mut standings: smallvec::SmallVec<[Option<u64>; 16]> = smallvec::smallvec![None; candidates.len()];
-    if has_updates {
-        let m = map_read();
-        if let Some(m) = m.as_ref() {
-            for (slot, (_, job)) in standings.iter_mut().zip(&candidates) {
-                if job.flags & PERFORM_UPDATE != 0 {
-                    *slot = m.get(&job.dest).and_then(|s| {
-                        let flags = resolved_build_flags(
-                            job.flags, Some(s.update_source()), job.top, job.geom_sig, keep_compaction,
-                        );
-                        (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                    });
-                }
+    let standings = resolve_batch_standings(
+        candidates.iter().map(|(_, job)| StandingQuery {
+            dest: job.dest,
+            flags: job.flags,
+            top: job.top,
+            geom_sig: job.geom_sig,
+        }),
+        candidates.len(),
+        has_updates,
+        keep_compaction,
+        |visit| {
+            let m = map_read();
+            if let Some(m) = m.as_ref() {
+                visit(&|d| m.get(&d).map(|s| (s.update_source(), s.size)));
             }
-        }
-    }
+        },
+    );
     let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut discarded: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
     let mut jobs = Vec::with_capacity(candidates.len());
     for ((i, mut job), standing) in candidates.into_iter().zip(standings) {
+        // A refused `placed()` calls `discard(dest)`, removing that entry from
+        // `MAP`. Mirror that for any later job targeting the same `dest` in
+        // this batch so the batched lookup stays equivalent to interleaved reads.
+        let standing = standing_after_discards(standing, job.dest, &discarded);
         // An update writes where its source stands and needs the source's bytes (D3D12: "the
         // memory requirement for the output acceleration structure is the same as in the
         // input"), not a full build's: the title updates a compacted structure in the range
@@ -3819,12 +3899,69 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         };
         let scratch_need = job.scratch_size(standing.is_some());
         let Some(scratch) = title_scratch(scratches[i], &ordered_scratches, scratch_need, &mut last_scratch) else { continue };
-        let Some(placement) = placed(job.dest, need, job.top, what) else { continue };
+        let Some(placement) = placed(job.dest, need, job.top, what) else {
+            discarded.push(job.dest);
+            continue;
+        };
         job.placement = placement;
         job.scratch = Some(scratch);
         jobs.push(job);
     }
     record(list, jobs, false);
+}
+
+#[derive(Clone, Copy)]
+struct StandingQuery {
+    dest: u64,
+    flags: u32,
+    top: bool,
+    geom_sig: u64,
+}
+
+fn resolve_batch_standings(
+    queries: impl IntoIterator<Item = StandingQuery>,
+    len: usize,
+    has_updates: bool,
+    keep_compaction: bool,
+    with_map: impl FnOnce(&mut dyn FnMut(&dyn Fn(u64) -> Option<((bool, bool, u32, u64), u64)>)),
+) -> smallvec::SmallVec<[Option<u64>; 16]> {
+    let mut standings: smallvec::SmallVec<[Option<u64>; 16]> = smallvec::smallvec![None; len];
+    if !has_updates {
+        return standings;
+    }
+    let mut queries = Some(queries);
+    with_map(&mut |lookup| {
+        if let Some(iter) = queries.take() {
+            for (slot, q) in standings.iter_mut().zip(iter) {
+                if q.flags & PERFORM_UPDATE != 0 {
+                    *slot = lookup(q.dest).and_then(|(source, size)| {
+                        let flags = resolved_build_flags(q.flags, Some(source), q.top, q.geom_sig, keep_compaction);
+                        (flags & PERFORM_UPDATE != 0).then_some(size)
+                    });
+                }
+            }
+        }
+    });
+    standings
+}
+
+#[inline]
+fn standing_after_discards(standing: Option<u64>, dest: u64, discarded: &[u64]) -> Option<u64> {
+    if !discarded.is_empty() && discarded.contains(&dest) {
+        None
+    } else {
+        standing
+    }
+}
+
+#[inline]
+fn resolve_cached_scratch<T: Clone>(
+    cached: &Option<T>,
+    offset_in: impl FnOnce(&T) -> bool,
+    pieces_held: impl FnOnce() -> bool,
+) -> Option<T> {
+    let hit = cached.as_ref()?;
+    (offset_in(hit) && !pieces_held()).then(|| hit.clone())
 }
 
 impl Job {
@@ -3869,8 +4006,10 @@ fn title_scratch(
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let copy = if let Some(hit) = cached.as_ref().filter(|c| c.offset_in(at).is_some()) {
-        hit.clone()
+    let copy = if let Some(hit) =
+        resolve_cached_scratch(cached, |c| c.offset_in(at).is_some(), || crate::pieces::holds(at, 1))
+    {
+        hit
     } else {
         let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
             static SAID: std::sync::Once = std::sync::Once::new();
