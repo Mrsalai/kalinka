@@ -2153,15 +2153,16 @@ pub(crate) extern "system" fn create_placed_srv(
         }
         let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
         // A texture of `crate::texevents`: its levels go up now, and the
-        // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
+        // slot is made after their copy, at the next submission. Buffer views
+        // bypass `texevents` and non-taken textures count their reason on the
+        // same `object_at` lookup.
+        if crate::texevents::take_or_leave_placed(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
                 event_record(handle, view);
             }
             return;
         }
-        crate::texevents::left(&view);
         placed_record(handle, &view);
     }
 }
@@ -2406,36 +2407,32 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let step = u64::from(step);
+    let mut di = 0usize;
+    let mut to = 0u64;
+    let mut room = 0u32;
+    for si in 0..src_ranges as usize {
+        // SAFETY: the title passes `src_ranges` starts and sizes (or null sizes).
+        let (mut from, mut left) = unsafe {
+            (*src_starts.add(si), if src_sizes.is_null() { 1 } else { *src_sizes.add(si) })
+        };
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst_ranges as usize {
+                    return;
+                }
+                // SAFETY: the title passes `dst_ranges` starts and sizes (or null sizes).
+                (to, room) = unsafe {
+                    (*dst_starts.add(di), if dst_sizes.is_null() { 1 } else { *dst_sizes.add(di) })
+                };
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let bytes = u64::from(n) * step;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }

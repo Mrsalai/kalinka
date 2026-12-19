@@ -121,9 +121,38 @@ fn address(desc: &[u32; 16]) -> u64 {
     u64::from(desc[10]) | u64::from(desc[11]) << 32
 }
 
+/// Single-lookup classification of a placed shader view for `create_placed_srv`:
+/// skips buffer views immediately, returns `true` if `crate::texevents` takes
+/// the texture view, or counts why it left the registry on the same lookup
+/// without acquiring `crate::resource::object_at` twice.
+pub(crate) fn take_or_leave_placed(view: &View) -> bool {
+    let View::Placed(false, resource, desc) = view else {
+        return false;
+    };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let addr = address(desc);
+    if crate::mips::is_handle(addr) {
+        return true;
+    }
+    match crate::resource::object_at(addr) {
+        None => true,
+        Some(crate::resource::ObjectAt::HostWritten) => {
+            add(LEFT_HOST_WRITTEN, 1);
+            false
+        }
+        Some(crate::resource::ObjectAt::Created) => {
+            add(LEFT_CREATED, 1);
+            false
+        }
+    }
+}
+
 /// Whether `view` is the registry's: a shader view of a texture placed in
 /// memory where no texture object lies, or of a mip handle
 /// (`crate::mips`).
+#[allow(dead_code)]
 pub(crate) fn takes(view: &View) -> bool {
     matches!(view, View::Placed(false, r, d) if r[0] != BUFFER
         && (crate::mips::is_handle(address(d)) || crate::resource::object_at(address(d)).is_none()))
@@ -2738,6 +2767,7 @@ pub(crate) fn take_test_mirror(handle: u64) -> bool {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+#[allow(dead_code)]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
