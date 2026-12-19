@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -589,8 +589,9 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
+    let loads = backbuffer_loads(&sites, base);
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
-        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+        .map(|(w, h)| ((w, h), set_backbuffer_budget(loads, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
@@ -598,7 +599,7 @@ fn backbuffer_budget(
         crate::evidence::startup_output(w, h);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),
-            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+            None => set_backbuffer_budget(loads, w, h, ui),
         };
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
@@ -636,32 +637,52 @@ fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> 
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
-/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
-fn patch_backbuffer_budget(
-    sites: &[(usize, u8, u32); 2],
-    base: usize,
-    w: u32,
-    h: u32,
-    ui: Option<(u32, u32)>,
-) -> bool {
-    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
-    let mut patched = 0;
-    for &(rva, opcode, stock) in sites {
-        let code = |n: u32| {
-            let mut code = [opcode; 5];
-            code[1..].copy_from_slice(&n.to_le_bytes());
-            code
-        };
-        // SAFETY: the table is for this exact image, mapped at `base`; the
-        // stock bytes are compared before the write; the back buffers'
-        // creation, the only code that runs these, has not run yet.
-        match unsafe { larp_loader::patch(base + rva, &code(stock), &code(size)) } {
-            Ok(()) => patched += 1,
-            Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
+/// The two budgets, by console class: what the title's own instructions load,
+/// until [`set_backbuffer_budget`].
+static BACKBUFFER_BUDGET: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// Makes the title load both budgets from [`BACKBUFFER_BUDGET`]: the output
+/// may be known only when the title runs, and then its code is not written
+/// any more. Both loads stand behind each other, a call to a stub in their
+/// place. Whether it is in.
+fn backbuffer_loads(sites: &[(usize, u8, u32); 2], base: usize) -> bool {
+    let [(first, eax, _), (second, ecx, _)] = *sites;
+    if (eax, ecx, second) != (0xB8, 0xB9, first + 5) {
+        tracing::warn!("hook: back-buffer budget at title+{first:#x} not patched: not the two loads known");
+        return false;
+    }
+    let mut old = Vec::with_capacity(10);
+    let mut stub = Vec::with_capacity(25);
+    for (&(_, opcode, stock), budget) in sites.iter().zip(&BACKBUFFER_BUDGET) {
+        budget.store(stock, Ordering::Release);
+        old.push(opcode);
+        old.extend(stock.to_le_bytes());
+        // mov rax, <address>; mov eax, [rax], and the same of rcx: neither
+        // touches a flag or another register, as the loads they stand for.
+        stub.extend([0x48, opcode]);
+        stub.extend((budget.as_ptr() as u64).to_le_bytes());
+        stub.extend(if opcode == 0xB8 { [0x8B, 0x00] } else { [0x8B, 0x09] });
+    }
+    stub.push(0xC3);
+    // SAFETY: the table is for this exact image, mapped at `base`; two whole
+    // instructions, whose bytes are compared first and which no branch enters
+    // but at the first; no title code runs yet.
+    match unsafe { larp_loader::call_stub(base + first, &old, &stub) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("hook: back-buffer budget at title+{first:#x} not patched: {e}");
+            false
         }
     }
-    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
-    patched == sites.len()
+}
+
+/// The back-buffer block's budget for a `w` x `h` output, once a run and
+/// before the back buffers are made. `loads`: the title reads it.
+fn set_backbuffer_budget(loads: bool, w: u32, h: u32, ui: Option<(u32, u32)>) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui).filter(|_| loads) else { return false };
+    BACKBUFFER_BUDGET.iter().for_each(|budget| budget.store(size, Ordering::Release));
+    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output");
+    true
 }
 
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
@@ -3677,7 +3698,39 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{BACKBUFFER_BUDGET, backbuffer_budget_for, backbuffer_loads, backbuffer_target, budget_now, set_backbuffer_budget};
+
+    /// On code that looks like the title's: the stock budgets until the output
+    /// is known, then its own, and nothing else changed.
+    #[test]
+    fn the_title_loads_the_budget_of_the_output_known_late() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(at: *const u8, len: usize, kind: u32, protect: u32) -> *mut u8;
+        }
+        /// MEM_COMMIT | MEM_RESERVE, and PAGE_EXECUTE_READWRITE.
+        const NEW: (u32, u32) = (0x3000, 0x40);
+        // mov eax, 5200000h; mov ecx, 4000000h; shl rcx, 20h; or rax, rcx; ret
+        let code = [
+            0xB8, 0, 0, 0x20, 5, 0xB9, 0, 0, 0, 4, 0x48, 0xC1, 0xE1, 0x20, 0x48, 0x09, 0xC8, 0xC3,
+        ];
+        // SAFETY: a page of its own, run only here.
+        let both: extern "system" fn() -> u64 = unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, NEW.0, NEW.1);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            std::mem::transmute(page)
+        };
+        let sites = [(0x10, 0xB8, 0x0520_0000), (0x15, 0xB9, 0x0400_0000)];
+        let base = both as *const () as usize - 0x10;
+        assert!(!backbuffer_loads(&[sites[0], (0x16, 0xB9, 0x0400_0000)], base), "not behind each other");
+        assert!(backbuffer_loads(&sites, base));
+        assert_eq!(both(), 0x0400_0000_0520_0000);
+        assert!(set_backbuffer_budget(true, 2560, 1440, None));
+        assert_eq!(both(), 0x05E0_0000_05E0_0000);
+        assert!(!set_backbuffer_budget(false, 2560, 1440, None));
+        assert_eq!(BACKBUFFER_BUDGET[0].load(std::sync::atomic::Ordering::Relaxed), 0x05E0_0000);
+    }
     use crate::mods::UltrawideTarget;
 
     #[test]
