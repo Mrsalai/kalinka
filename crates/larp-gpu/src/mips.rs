@@ -2751,6 +2751,54 @@ mod kept_queue_tests {
     }
 
     #[test]
+    fn store_protects_only_a_released_cache_hit_when_enabled() {
+        use super::{Hosted, Store};
+        use std::process::Command;
+
+        // Each child gets its own OnceLock and frame counter. No live device.
+        const CHILD: &str = "VODKA_TEST_KEPT_CHILD";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["0", "1"] {
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "mips::kept_queue_tests::store_protects_only_a_released_cache_hit_when_enabled"])
+                    .env(CHILD, mode)
+                    .env("LARP_KEPT_MIPS_2Q", mode)
+                    .output().unwrap();
+                let log = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && log.contains("1 passed"), "mode {mode}: {log} {}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let mut store = Store { looked: Some(crate::frame::current()), limit: 100, ..Store::default() };
+        let texture = Hosted::for_kept_test(20);
+        let key = [0; 14];
+        let n = name(1);
+        assert!(store.enter(n, key, &texture, None));
+        let (shown, _) = store.find(n, &key, 0).unwrap();
+        store.release(n, &shown);
+        assert!(store.kept.is_empty());
+        store.release(n, &texture);
+        assert_eq!((store.kept_bytes, store.kept.hot_bytes), (20, 0));
+
+        let (hit, _) = store.find(n, &key, 0).unwrap();
+        assert_eq!(store.kept_bytes, 0);
+        store.release(n, &hit);
+        assert_eq!(store.kept.hot_bytes, if mode == "1" { 20 } else { 0 });
+
+        let replacement = Hosted::for_kept_test(15);
+        assert!(store.enter(n, key, &replacement, None));
+        assert_eq!((store.kept_bytes, store.kept.hot_bytes), (0, 0));
+        store.release(n, &hit);
+        assert!(store.kept.is_empty());
+        store.release(n, &replacement);
+        assert_eq!((store.kept_bytes, store.kept.hot_bytes), (15, 0));
+        store.limit = 0;
+        store.trim();
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    #[test]
     fn stale_hits_age_out_after_one_budget_of_cold_admissions() {
         let mut q = Kept::default();
         q.insert(1, name(1), 10, true);

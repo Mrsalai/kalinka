@@ -434,6 +434,8 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    #[cfg(test)]
+    test_bytes: Option<u64>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -671,6 +673,14 @@ impl Hosted {
         Arc::new(h)
     }
 
+    // A sized entry for CPU-only store tests. Never fabricate a COM resource.
+    #[cfg(test)]
+    pub(crate) fn for_kept_test(bytes: u64) -> Arc<Self> {
+        let mut h = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        h.test_bytes = Some(bytes);
+        Arc::new(h)
+    }
+
     #[cfg(test)]
     pub(crate) fn failed_for_test(&self) {
         assert!(self.made.set(None).is_ok());
@@ -689,6 +699,8 @@ impl Hosted {
             desc,
             title,
             made: OnceLock::new(),
+            #[cfg(test)]
+            test_bytes: None,
             kind,
             ready: AtomicBool::new(false),
             slot_requested: AtomicBool::new(false),
@@ -887,6 +899,10 @@ impl Hosted {
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.test_bytes.is_some() {
+            return self.test_bytes;
+        }
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
