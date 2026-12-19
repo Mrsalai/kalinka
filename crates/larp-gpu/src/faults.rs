@@ -8,6 +8,7 @@
 //! `picture faults [switches]: <what>: since the last line (since the start)`.
 
 mod fill;
+pub(crate) mod rest;
 
 pub(crate) use fill::fresh;
 
@@ -50,9 +51,12 @@ pub enum Switch {
     /// texture that lay there before. `1` fills it with one colour
     /// ([`fill`]).
     TextureFill,
+    /// Pieces of the texture heaps taken again right after they came back
+    /// ([`rest`]).
+    PieceRest,
 }
 
-const SWITCHES: [&str; 3] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS", "LARP_TEXTURE_FILL"];
+const SWITCHES: [&str; 4] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS", "LARP_TEXTURE_FILL", "LARP_PIECE_REST"];
 
 /// What `switch` is set to.
 #[inline]
@@ -74,9 +78,11 @@ pub enum N {
     ViewWhileLoading,
     UploadWhileLoading,
     LetGoWhileLoading,
+    PieceTakenEarly,
+    PieceRoused,
 }
 
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 12] = [
     "cached views taken again by a later part of a cut list",
     "cached views taken again behind a write",
     "slots of buffers made null while a list may read them",
@@ -87,6 +93,8 @@ const NAMES: [&str; 10] = [
     "views made of a texture DirectStorage still writes",
     "uploads queued into a texture DirectStorage still writes",
     "textures let go by all but their load",
+    "pieces taken again while submissions from before their return run",
+    "pieces that could not rest, for room",
 ];
 
 static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];
