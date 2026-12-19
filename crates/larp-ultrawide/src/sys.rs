@@ -1,5 +1,5 @@
 //! Win32 declarations and small helpers shared by the modules.
-#![allow(unsafe_code, non_snake_case, dead_code)]
+#![allow(unsafe_code, non_snake_case)]
 use std::ffi::c_void;
 use std::path::PathBuf;
 
@@ -9,12 +9,7 @@ pub type Hwnd = *mut c_void;
 #[repr(C)] pub struct MonitorInfo { pub size: u32, pub monitor: Rect, pub work: Rect, pub flags: u32 }
 #[cfg_attr(windows, link(name = "user32"))] // MSVC builds do not link it by default
 unsafe extern "system" {
-    pub fn LoadLibraryW(name: *const u16) -> *mut c_void;
-    pub fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
     pub fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-    pub fn GetModuleHandleExW(flags: u32, addr: *const c_void, out: *mut *mut c_void) -> i32;
-    pub fn GetSystemDirectoryW(buf: *mut u16, n: u32) -> u32;
-    pub fn GetModuleFileNameW(m: *mut c_void, buf: *mut u16, n: u32) -> u32;
     pub fn SetEnvironmentVariableW(k: *const u16, v: *const u16) -> i32;
     pub fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, protect: u32) -> *mut c_void;
     pub fn VirtualProtect(addr: *mut c_void, size: usize, new: u32, old: *mut u32) -> i32;
@@ -32,7 +27,9 @@ unsafe extern "system" {
     pub fn GetForegroundWindow() -> Hwnd;
     pub fn GetSystemMetrics(i: i32) -> i32;
     pub fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    #[cfg(test)]
     pub fn GetThreadDpiAwarenessContext() -> isize;
+    #[cfg(test)]
     pub fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> i32;
     pub fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
     pub fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd, menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> Hwnd;
