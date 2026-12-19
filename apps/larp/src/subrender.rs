@@ -47,7 +47,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). `LARP_SUBRENDER_ASYNC=1` leaves it on, with the
+//! places left shared by all threads (`crate::asyncpool`).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -3027,7 +3028,7 @@ fn default_on(value: Option<&str>) -> bool {
 
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| !crate::asyncpool::wanted() && default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
@@ -3069,7 +3070,7 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| !crate::asyncpool::wanted() && default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4636,7 +4637,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     // SAFETY: as above; `[task]` is the phase object.
     let res = unsafe {
         let phase = if task == 0 { 0 } else { (task as *const usize).read() };
-        crate::asyncuse::task(base, phase, async_ctx, || exec(task, gctx, async_ctx))
+        crate::asyncpool::task(phase, async_ctx, |compute| {
+            crate::asyncuse::task(base, phase, compute, || exec(task, gctx, compute))
+        })
     };
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
@@ -5281,7 +5284,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(replayed) => {
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -5392,7 +5395,16 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    let shared = crate::asyncpool::wanted().then(|| unsafe { crate::asyncpool::place(base, threads) });
+    match &shared {
+        Some(Ok(contexts)) => tracing::info!("async compute: on, {contexts} contexts for it shared by {threads} recording threads"),
+        Some(Err(e)) => tracing::warn!("async compute: not shared: {e}"),
+        None => {}
+    }
+    if !matches!(shared, Some(Ok(_))) {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+        tracing::info!("async compute: off, as each recording thread would need a context of its own for it");
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
