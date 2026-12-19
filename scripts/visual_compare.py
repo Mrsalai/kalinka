@@ -22,9 +22,6 @@ import zlib
 import numpy as np
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "evidence"))
-import proof
-
 
 ROLES = ("reference", "control", "candidate")
 # Heuristics in 8-bit RGB levels, for triage only. Include them in every report.
@@ -231,12 +228,29 @@ def check_intervals(data, log):
         data["interval_frames_checked"] = frame_count
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate key in capture metadata")
+    return fields
+
+
+def finite_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite number in capture metadata")
+    return number
+
+
 def check_capture(dirs, points, sequence):
     """Bind the review to the exact captured triplets and run conditions."""
     evidence, errors = {}, []
     for role, directory in dirs.items():
         try:
-            data = proof.read(directory / "run.json")
+            data = json.loads(
+                (directory / "run.json").read_text(encoding="utf-8-sig"),
+                object_pairs_hook=unique_fields, parse_float=finite_number, parse_constant=finite_number,
+            )
             if not isinstance(data, dict) or not isinstance(data.get("frames"), dict):
                 raise ValueError("expected run object and frame map")
             check_rendering(data, directory)
