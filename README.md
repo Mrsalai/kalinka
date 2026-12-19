@@ -171,7 +171,7 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 With **Keyboard vehicle controls** on, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **F10 → Key bindings → Aircraft** or **Vehicles and aircraft** in the launcher to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
 
-**Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
+**Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen. All VODKA overlay and layer hotkeys (`SettingsMenu`, `PerfOverlay`, `PerfAlerts`, `FirstPerson`, `ForceOnFoot`, `CursorLock`, `VehicleAutoCenterKey`, `AimSensitivityDown`, `AimSensitivityUp`) can be rebound under **Settings → Controls → Key bindings**, the in-game settings menu (**VODKA hotkeys**), or `bindings.ini`.
 
 ### Photo mode export
 

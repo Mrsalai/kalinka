@@ -17,6 +17,35 @@ export const defaultKeys: Bindings['keys'] = {
   Horn: ['N'], Handbrake: ['Space'], AircraftYawLeft: ['Q'], AircraftYawRight: ['E'],
   AircraftPitchForward: ['Shift'], AircraftPitchBack: ['Ctrl'], AircraftGear: ['G'], Focus: ['CapsLock', 'Mouse4'],
   RightStickMouse: ['Alt'], LookUp: ['I'], LookDown: ['K'], LookLeft: ['J'], LookRight: ['L'],
+  SettingsMenu: ['F10'], PerfOverlay: ['F9'], PerfAlerts: ['F11'], FirstPerson: ['F7'],
+  ForceOnFoot: ['F5'], CursorLock: ['F6'], VehicleAutoCenterKey: ['F8'],
+  AimSensitivityDown: ['0xDB'], AimSensitivityUp: ['0xDD'],
+}
+
+export const hotkeyActions = new Set([
+  'SettingsMenu', 'PerfOverlay', 'PerfAlerts', 'FirstPerson',
+  'ForceOnFoot', 'CursorLock', 'VehicleAutoCenterKey',
+  'AimSensitivityDown', 'AimSensitivityUp',
+])
+
+export const requiredActions = new Set(['SettingsMenu'])
+
+const mouseOrWheelTokens = new Set([
+  'Mouse1', 'Mouse2', 'Mouse3', 'Mouse4', 'Mouse5', 'WheelUp', 'WheelDown',
+  '0x01', '0x02', '0x03', '0x04', '0x05', '0x06', '0x0E', '0x0F',
+])
+
+const reservedMenuNavTokens = new Set([
+  'Esc', 'Enter', 'Left', 'Up', 'Right', 'Down',
+  '0x0D', '0x1B', '0x25', '0x26', '0x27', '0x28',
+])
+
+export function isMouseOrWheelToken(token: string): boolean {
+  return mouseOrWheelTokens.has(token)
+}
+
+export function isReservedMenuNavToken(token: string): boolean {
+  return reservedMenuNavTokens.has(token)
 }
 
 export function bindingChanged(b: Bindings, key: string): boolean {
@@ -50,6 +79,11 @@ export const actionContexts: Record<string, string[]> = {
   Horn: driving, Handbrake: ['vehicle'], AircraftYawLeft: ['aircraft'], AircraftYawRight: ['aircraft'],
   AircraftPitchForward: ['aircraft'], AircraftPitchBack: ['aircraft'], AircraftGear: ['aircraft'],
   Focus: gameplay, RightStickMouse: ['stick'], LookUp: ['stick'], LookDown: ['stick'], LookLeft: ['stick'], LookRight: ['stick'],
+  SettingsMenu: ['hotkey', ...navigation, 'stick'], PerfOverlay: ['hotkey', ...navigation, 'stick'],
+  PerfAlerts: ['hotkey', ...navigation, 'stick'], FirstPerson: ['hotkey', ...navigation, 'stick'],
+  ForceOnFoot: ['hotkey', ...navigation, 'stick'], CursorLock: ['hotkey', ...navigation, 'stick'],
+  VehicleAutoCenterKey: ['hotkey', ...navigation, 'stick'],
+  AimSensitivityDown: ['hotkey', ...navigation, 'stick'], AimSensitivityUp: ['hotkey', ...navigation, 'stick'],
 }
 
 // The backend canonicalizes spelling but preserves hexadecimal virtual keys.

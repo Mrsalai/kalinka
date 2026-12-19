@@ -37,12 +37,174 @@ pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 // Native actions poll virtual keys separately from GameInput's filtered list.
 pub(crate) static CLOSING_INPUTS: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
-    match vk {
-        0x79 => closing & crate::settings::TOGGLE != 0,
-        0x1b => closing & crate::settings::BACK != 0,
-        _ => false,
+/// Configurable VODKA layer and overlay hotkeys stored in `bindings.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Hotkey {
+    SettingsMenu = 0,
+    PerfOverlay = 1,
+    PerfAlerts = 2,
+    FirstPerson = 3,
+    ForceOnFoot = 4,
+    CursorLock = 5,
+    VehicleAutoCenter = 6,
+    AimSensitivityDown = 7,
+    AimSensitivityUp = 8,
+}
+
+impl Hotkey {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::SettingsMenu,
+        Self::PerfOverlay,
+        Self::PerfAlerts,
+        Self::FirstPerson,
+        Self::ForceOnFoot,
+        Self::CursorLock,
+        Self::VehicleAutoCenter,
+        Self::AimSensitivityDown,
+        Self::AimSensitivityUp,
+    ];
+
+    pub(crate) const fn default_vk(self) -> u8 {
+        match self {
+            Self::SettingsMenu => 0x79,      // F10
+            Self::PerfOverlay => 0x78,       // F9
+            Self::PerfAlerts => 0x7A,        // F11
+            Self::FirstPerson => 0x76,       // F7
+            Self::ForceOnFoot => 0x74,       // F5
+            Self::CursorLock => 0x75,        // F6
+            Self::VehicleAutoCenter => 0x77, // F8
+            Self::AimSensitivityDown => 0xDB, // [
+            Self::AimSensitivityUp => 0xDD,   // ]
+        }
     }
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::SettingsMenu => "SettingsMenu",
+            Self::PerfOverlay => "PerfOverlay",
+            Self::PerfAlerts => "PerfAlerts",
+            Self::FirstPerson => "FirstPerson",
+            Self::ForceOnFoot => "ForceOnFoot",
+            Self::CursorLock => "CursorLock",
+            Self::VehicleAutoCenter => "VehicleAutoCenterKey",
+            Self::AimSensitivityDown => "AimSensitivityDown",
+            Self::AimSensitivityUp => "AimSensitivityUp",
+        }
+    }
+
+    pub(crate) const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::SettingsMenu => &["settings_menu"],
+            Self::PerfOverlay => &["perf_overlay"],
+            Self::PerfAlerts => &["perf_alerts"],
+            Self::FirstPerson => &["first_person"],
+            Self::ForceOnFoot => &["force_on_foot"],
+            Self::CursorLock => &["cursor_lock"],
+            Self::VehicleAutoCenter => &["vehicle_auto_center_key"],
+            Self::AimSensitivityDown => &["aim_sensitivity_down"],
+            Self::AimSensitivityUp => &["aim_sensitivity_up"],
+        }
+    }
+
+    pub(crate) fn from_key(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|h| {
+            name.eq_ignore_ascii_case(h.key())
+                || h.aliases().iter().any(|alias| name.eq_ignore_ascii_case(alias))
+        })
+    }
+}
+
+/// Active virtual-key table for all VODKA layer and overlay hotkeys (`0` = unbound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hotkeys([u8; 9]);
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self(Hotkey::ALL.map(Hotkey::default_vk))
+    }
+}
+
+impl Hotkeys {
+    pub(crate) fn get(self, hotkey: Hotkey) -> u8 {
+        self.0[hotkey as usize]
+    }
+
+    pub(crate) fn set(&mut self, hotkey: Hotkey, vk: u8) {
+        self.0[hotkey as usize] = vk;
+    }
+
+    pub(crate) fn all(self) -> [u8; 9] {
+        self.0
+    }
+}
+
+static ACTIVE_HOTKEYS: [AtomicU8; 9] = [
+    AtomicU8::new(Hotkey::SettingsMenu.default_vk()),
+    AtomicU8::new(Hotkey::PerfOverlay.default_vk()),
+    AtomicU8::new(Hotkey::PerfAlerts.default_vk()),
+    AtomicU8::new(Hotkey::FirstPerson.default_vk()),
+    AtomicU8::new(Hotkey::ForceOnFoot.default_vk()),
+    AtomicU8::new(Hotkey::CursorLock.default_vk()),
+    AtomicU8::new(Hotkey::VehicleAutoCenter.default_vk()),
+    AtomicU8::new(Hotkey::AimSensitivityDown.default_vk()),
+    AtomicU8::new(Hotkey::AimSensitivityUp.default_vk()),
+];
+
+pub(crate) fn apply_hotkeys(hotkeys: Hotkeys) {
+    for h in Hotkey::ALL {
+        ACTIVE_HOTKEYS[h as usize].store(hotkeys.get(h), Release);
+    }
+    let settings = hotkey_label(Hotkey::SettingsMenu);
+    let alerts = hotkey_label(Hotkey::PerfAlerts);
+    larp_gpu::overlay::advisor::set_hotkey_labels(&settings, &alerts);
+}
+
+pub(crate) fn hotkey_vk(hotkey: Hotkey) -> u8 {
+    ACTIVE_HOTKEYS[hotkey as usize].load(Acquire)
+}
+
+pub(crate) fn hotkey_label(hotkey: Hotkey) -> String {
+    let vk = hotkey_vk(hotkey);
+    if vk == 0 { String::new() } else { vk_name(vk) }
+}
+
+pub(crate) fn is_hotkey_control(control_key: &str) -> bool {
+    Hotkey::from_key(control_key).is_some()
+}
+
+pub(crate) fn is_settings_menu_control(control_key: &str) -> bool {
+    Hotkey::from_key(control_key) == Some(Hotkey::SettingsMenu)
+}
+
+pub(crate) fn validate_hotkey_vk(control_key: &str, vk: Option<u8>) -> Result<(), &'static str> {
+    let Some(hotkey) = Hotkey::from_key(control_key) else {
+        return Ok(());
+    };
+    let Some(code) = vk.filter(|&v| v != 0) else {
+        return if hotkey == Hotkey::SettingsMenu {
+            Err("Settings menu key cannot be cleared.")
+        } else {
+            Ok(())
+        };
+    };
+    if matches!(code, 1..=6 | WHEEL_UP | WHEEL_DOWN) {
+        return Err("Hotkeys must be bound to a keyboard key.");
+    }
+    if hotkey == Hotkey::SettingsMenu && matches!(code, 0x0D | 0x1B | 0x25..=0x28) {
+        return Err("Settings menu cannot use Esc, Enter, or arrow keys.");
+    }
+    Ok(())
+}
+
+pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
+    if vk == 0 {
+        return false;
+    }
+    if vk == hotkey_vk(Hotkey::SettingsMenu) {
+        return closing & crate::settings::TOGGLE != 0;
+    }
+    vk == 0x1b && closing & crate::settings::BACK != 0
 }
 
 /// `F5` toggles Force On-Foot Mode live (disables vehicle/aircraft overrides).
@@ -594,6 +756,15 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "LookDown", aliases: &[], label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
     ControlMeta { key: "LookLeft", aliases: &[], label: "Right Stick Left (Minigame)", about: "Keyboard Right Stick left fallback (hotwiring/lockpicking).", default_text: "J" },
     ControlMeta { key: "LookRight", aliases: &[], label: "Right Stick Right (Minigame)", about: "Keyboard Right Stick right fallback (hotwiring/lockpicking).", default_text: "L" },
+    ControlMeta { key: "SettingsMenu", aliases: &["settings_menu"], label: "Settings menu", about: "Opens or closes this overlay menu. Cannot be cleared or bound to Esc, Enter, arrows, or mouse buttons.", default_text: "F10" },
+    ControlMeta { key: "PerfOverlay", aliases: &["perf_overlay"], label: "Performance overlay", about: "Cycles the performance overlay between Off, Simple, and Full.", default_text: "F9" },
+    ControlMeta { key: "PerfAlerts", aliases: &["perf_alerts"], label: "Performance alerts", about: "Dismisses performance alerts or hides and shows the limiter bar.", default_text: "F11" },
+    ControlMeta { key: "FirstPerson", aliases: &["first_person"], label: "First-person view", about: "Switches between first-person and third-person camera views.", default_text: "F7" },
+    ControlMeta { key: "ForceOnFoot", aliases: &["force_on_foot"], label: "Force on-foot controls", about: "Temporarily uses on-foot controls while inside vehicles or aircraft.", default_text: "F5" },
+    ControlMeta { key: "CursorLock", aliases: &["cursor_lock"], label: "Cursor lock", about: "Frees or recaptures the mouse cursor during gameplay.", default_text: "F6" },
+    ControlMeta { key: "VehicleAutoCenterKey", aliases: &["vehicle_auto_center_key"], label: "Cycle auto-center", about: "Cycles vehicle camera auto-center between Auto, Off, and On.", default_text: "F8" },
+    ControlMeta { key: "AimSensitivityDown", aliases: &["aim_sensitivity_down"], label: "Lower aim sensitivity", about: "Lowers native mouse aim sensitivity while playing.", default_text: "LBracket" },
+    ControlMeta { key: "AimSensitivityUp", aliases: &["aim_sensitivity_up"], label: "Raise aim sensitivity", about: "Raises native mouse aim sensitivity while playing.", default_text: "RBracket" },
 ];
 
 // Native look's default when a live edit removes AimSensitivity.
@@ -602,7 +773,16 @@ const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 const DEFAULT_BINDINGS_INI: &str = "\
 # Save to reload bindings while playing, or use F10 -> Key bindings.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
-# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
+# VODKA hotkeys (keyboard only; SettingsMenu cannot be cleared).
+SettingsMenu = F10
+PerfOverlay = F9
+PerfAlerts = F11
+FirstPerson = F7
+ForceOnFoot = F5
+CursorLock = F6
+VehicleAutoCenterKey = F8
+AimSensitivityDown = LBracket
+AimSensitivityUp = RBracket
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
@@ -732,6 +912,7 @@ struct Bindings {
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
+    hotkeys: Hotkeys,
 }
 
 /// Resolve collisions once per bindings revision. Keep the original lists for
@@ -749,9 +930,9 @@ impl FlightControls {
     fn resolve(b: &Bindings) -> Self {
         let overlaps = |a, b| key_sides(a).iter().any(|side| key_sides(b).contains(side));
         let occupied = |vk| {
-            // F5–F10 and the sensitivity brackets run before gameplay sampling
-            // or change modes. They cannot supply a reliable flight control.
-            if matches!(vk, 0x74..=0x79 | 0xDB | 0xDD) {
+            // VODKA layer/overlay hotkeys run before gameplay sampling or
+            // change modes. They cannot supply a reliable flight control.
+            if b.hotkeys.all().into_iter().any(|h| h != 0 && overlaps(vk, h)) {
                 return true;
             }
             [b.aircraft_yaw_left, b.aircraft_yaw_right, b.right_stick_mouse].into_iter()
@@ -1116,6 +1297,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
+        hotkeys: Hotkeys::default(),
     };
     let mut focus_explicit = false;
     let mut horn_explicit = false;
@@ -1256,6 +1438,15 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("RightStickMouse") || out.eq_ignore_ascii_case("right_stick_mouse") {
             b.right_stick_mouse = single()?;
+            continue;
+        }
+        if let Some(hotkey) = Hotkey::from_key(out) {
+            let value = primary_key(input).ok_or_else(err)?;
+            if input.contains(',') {
+                tracing::warn!(action = out, "bindings.ini: using the first key for a single-key action");
+            }
+            validate_hotkey_vk(hotkey.key(), (value != 0).then_some(value)).map_err(|msg| format!("{}: {msg}", err()))?;
+            b.hotkeys.set(hotkey, value);
             continue;
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
@@ -1421,6 +1612,13 @@ fn store() -> Option<&'static LiveStore> {
                 .and_then(|v| flag(&v))
                 == Some(false)
             {
+                let (path, exists) = configured_path();
+                if exists
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                    && let Ok(b) = parse(&text)
+                {
+                    apply_hotkeys(b.hotkeys);
+                }
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
@@ -1455,10 +1653,12 @@ fn store() -> Option<&'static LiveStore> {
             };
             match parse(&raw_text) {
                 Ok(b) if !b.enabled => {
+                    apply_hotkeys(b.hotkeys);
                     tracing::info!(file = %path.display(), "mouse and keyboard: off (Enabled = 0 in bindings.ini)");
                     None
                 }
                 Ok(b) => {
+                    apply_hotkeys(b.hotkeys);
                     tracing::info!(
                         file = %path.display(),
                         buttons = b.buttons.len(),
@@ -1519,6 +1719,7 @@ impl LiveStore {
         crate::mouselook::set_invert_y(b.aim.invert_y);
         crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
         crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
+        apply_hotkeys(b.hotkeys);
         *snapshot = Arc::new(b);
         CONFIG_REV.fetch_add(1, Release);
     }
@@ -1942,6 +2143,9 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("RightStickMouse") {
         return fmt_one(b.right_stick_mouse);
     }
+    if let Some(hotkey) = Hotkey::from_key(control_key) {
+        return fmt_one(b.hotkeys.get(hotkey));
+    }
     if let Some((_, bit)) = BUTTONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(control_key)) {
         let vks: Vec<u8> = b.buttons.iter().filter(|&&(_, bt)| bt == *bit).map(|&(vk, _)| vk).collect();
         return fmt_list(&vks);
@@ -1953,6 +2157,9 @@ pub(crate) fn format_binding(control_key: &str) -> String {
 }
 
 pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String> {
+    if is_hotkey_control(control_key) {
+        validate_hotkey_vk(control_key, vk).map_err(str::to_owned)?;
+    }
     let aliases = CONTROLS
         .iter()
         .find(|m| m.key.eq_ignore_ascii_case(control_key))
@@ -3342,35 +3549,46 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         return None;
     }
     match message {
-        wm::WM_KEYDOWN => {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if message == wm::WM_KEYDOWN || wparam == 0x79 => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !MENU_OPEN.load(Relaxed) {
-                match wparam {
-                    0x74 /* VK_F5 */ => {
+                let vk = u8::try_from(wparam).unwrap_or(0);
+                if vk != 0 {
+                    if vk == hotkey_vk(Hotkey::ForceOnFoot) {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                        tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
-                    }
-                    0x75 /* VK_F6 */ => {
+                        tracing::info!(active = next, key = %vk_name(vk), "mouse and keyboard: force on-foot mode toggled");
+                        if message == wm::WM_SYSKEYDOWN {
+                            return Some(0);
+                        }
+                    } else if vk == hotkey_vk(Hotkey::CursorLock) {
                         let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         if unlocked {
                             crate::mouselook::set_captured(hwnd, false);
                             // Show the arrow immediately without waiting for the next WM_SETCURSOR.
                             show_arrow();
                         }
-                        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
-                    }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                        tracing::info!(unlocked, key = %vk_name(vk), "mouse and keyboard: cursor lock toggled");
+                        if message == wm::WM_SYSKEYDOWN {
+                            return Some(0);
+                        }
+                    } else if vk == hotkey_vk(Hotkey::VehicleAutoCenter) && crate::vehicle::auto_center_hook_active() {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
-                    }
-                    0xDB | 0xDD if crate::mouselook::captured() => {
-                        let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
+                        if message == wm::WM_SYSKEYDOWN {
+                            return Some(0);
+                        }
+                    } else if (vk == hotkey_vk(Hotkey::AimSensitivityDown) || vk == hotkey_vk(Hotkey::AimSensitivityUp))
+                        && crate::mouselook::captured()
+                    {
+                        let factor = if vk == hotkey_vk(Hotkey::AimSensitivityDown) { 1.0 / 1.15 } else { 1.15 };
                         match step_aim_sensitivity(factor) {
                             Ok(_) => tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted"),
                             Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
                         }
+                        if message == wm::WM_SYSKEYDOWN {
+                            return Some(0);
+                        }
                     }
-                    _ => {}
                 }
             }
         }
@@ -5788,5 +6006,52 @@ mod tests {
             wm::DestroyWindow(parent_hwnd);
             MENU_CHILD.set(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn configurable_hotkeys_parse_validate_and_reserve_flight_keys() {
+        let defaults = parse_bindings(DEFAULT_BINDINGS_INI, true).unwrap();
+        assert_eq!(defaults.hotkeys, Hotkeys::default());
+
+        let custom = parse_bindings(
+            "SettingsMenu = Delete\nPerfOverlay = none\nperf_alerts = End\nFirstPerson = Home\n\
+             ForceOnFoot = PageUp\nCursorLock = PageDown\nVehicleAutoCenterKey = Insert\n\
+             AimSensitivityDown = Minus\nAimSensitivityUp = Equals\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(custom.hotkeys.get(Hotkey::SettingsMenu), 0x2E);
+        assert_eq!(custom.hotkeys.get(Hotkey::PerfOverlay), 0);
+        assert_eq!(custom.hotkeys.get(Hotkey::PerfAlerts), 0x23);
+        assert_eq!(custom.hotkeys.get(Hotkey::FirstPerson), 0x24);
+        assert_eq!(custom.hotkeys.get(Hotkey::ForceOnFoot), 0x21);
+        assert_eq!(custom.hotkeys.get(Hotkey::CursorLock), 0x22);
+        assert_eq!(custom.hotkeys.get(Hotkey::VehicleAutoCenter), 0x2D);
+        assert_eq!(custom.hotkeys.get(Hotkey::AimSensitivityDown), 0xBD);
+        assert_eq!(custom.hotkeys.get(Hotkey::AimSensitivityUp), 0xBB);
+        assert!(!custom.buttons.is_empty(), "hotkey-only file must keep default gameplay bindings");
+
+        // Live reload accepts valid hotkey overrides alongside action bindings.
+        let live = parse_bindings(&format!("{DEFAULT_BINDINGS_INI}\nSettingsMenu = Delete\n"), true).unwrap();
+        assert_eq!(live.hotkeys.get(Hotkey::SettingsMenu), 0x2E);
+
+        for bad in [
+            "SettingsMenu = none\n",
+            "SettingsMenu = Esc\n",
+            "SettingsMenu = Enter\n",
+            "SettingsMenu = Left\n",
+            "SettingsMenu = Mouse1\n",
+            "PerfOverlay = Mouse2\n",
+            "FirstPerson = WheelUp\n",
+        ] {
+            assert!(parse_bindings(&format!("{DEFAULT_BINDINGS_INI}\n{bad}"), true).is_err(), "expected error for: {bad}");
+        }
+
+        // Custom hotkey colliding with AircraftGear reserves that key away from flight controls.
+        let flight = parse_bindings("ForceOnFoot = G\n", false).unwrap();
+        assert_eq!(flight.flight.gear, 0);
+        // Freeing F5 allows it to be assigned to AircraftGear without conflict.
+        let free = parse_bindings("ForceOnFoot = none\nAircraftGear = F5\n", false).unwrap();
+        assert_eq!(free.flight.gear, 0x74);
     }
 }

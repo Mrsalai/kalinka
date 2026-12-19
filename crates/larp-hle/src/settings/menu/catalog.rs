@@ -123,6 +123,11 @@ const BINDINGS: &[Group] = &[
     group("Minigames", &[
         bind("RightStickMouse"), bind("LookUp"), bind("LookDown"), bind("LookLeft"), bind("LookRight"),
     ]),
+    group("VODKA hotkeys", &[
+        bind("SettingsMenu"), bind("PerfOverlay"), bind("PerfAlerts"),
+        bind("FirstPerson"), bind("ForceOnFoot"), bind("CursorLock"),
+        bind("VehicleAutoCenterKey"), bind("AimSensitivityDown"), bind("AimSensitivityUp"),
+    ]),
     group("Defaults", &[Item::Control(Id::ResetDefaults)]),
 ];
 

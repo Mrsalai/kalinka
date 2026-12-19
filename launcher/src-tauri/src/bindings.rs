@@ -50,6 +50,15 @@ pub const ACTION_KEYS: &[&str] = &[
     "LookDown",
     "LookLeft",
     "LookRight",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
 
 /// These actions have one runtime slot. Older lists use their first key in game.
@@ -65,7 +74,32 @@ pub const SINGLE_KEY_ACTIONS: &[&str] = &[
     "AircraftYawRight",
     "AircraftGear",
     "RightStickMouse",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
+
+/// VODKA layer and overlay hotkeys accept keyboard keys only (no mouse or wheel).
+pub const KEYBOARD_ONLY_ACTIONS: &[&str] = &[
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
+];
+
+/// Actions that cannot be cleared and reject navigation keys reserved by the menu.
+pub const REQUIRED_ACTIONS: &[&str] = &["SettingsMenu"];
 
 /// Newer native/vehicle/minigame action keys whose defaults are filled in when
 /// loading an older `bindings.ini` that didn't mention them at all.
@@ -84,6 +118,15 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "AircraftGear",
     "Focus",
     "RightStickMouse",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -166,6 +209,15 @@ impl Default for Bindings {
             ("LookDown", &["K"][..]),
             ("LookLeft", &["J"][..]),
             ("LookRight", &["L"][..]),
+            ("SettingsMenu", &["F10"][..]),
+            ("PerfOverlay", &["F9"][..]),
+            ("PerfAlerts", &["F11"][..]),
+            ("FirstPerson", &["F7"][..]),
+            ("ForceOnFoot", &["F5"][..]),
+            ("CursorLock", &["F6"][..]),
+            ("VehicleAutoCenterKey", &["F8"][..]),
+            ("AimSensitivityDown", &["0xDB"][..]),
+            ("AimSensitivityUp", &["0xDD"][..]),
         ] {
             keys.insert(
                 action.to_owned(),
@@ -273,6 +325,22 @@ fn is_unbound(input: &str) -> bool {
     matches!(
         input.trim().to_ascii_lowercase().as_str(),
         "" | "none" | "unbound" | "off"
+    )
+}
+
+fn is_mouse_or_wheel_token(token: &str) -> bool {
+    matches!(
+        token,
+        "Mouse1" | "Mouse2" | "Mouse3" | "Mouse4" | "Mouse5" | "WheelUp" | "WheelDown"
+            | "0x01" | "0x02" | "0x03" | "0x04" | "0x05" | "0x06" | "0x0E" | "0x0F"
+    )
+}
+
+fn is_reserved_menu_nav_token(token: &str) -> bool {
+    matches!(
+        token,
+        "Esc" | "Enter" | "Left" | "Up" | "Right" | "Down"
+            | "0x0D" | "0x1B" | "0x25" | "0x26" | "0x27" | "0x28"
     )
 }
 
@@ -407,6 +475,15 @@ const ACTION_ALIASES: &[(&str, &str)] = &[
     ("aircraft_gear", "AircraftGear"),
     ("LandingGear", "AircraftGear"),
     ("right_stick_mouse", "RightStickMouse"),
+    ("settings_menu", "SettingsMenu"),
+    ("perf_overlay", "PerfOverlay"),
+    ("perf_alerts", "PerfAlerts"),
+    ("first_person", "FirstPerson"),
+    ("force_on_foot", "ForceOnFoot"),
+    ("cursor_lock", "CursorLock"),
+    ("vehicle_auto_center_key", "VehicleAutoCenterKey"),
+    ("aim_sensitivity_down", "AimSensitivityDown"),
+    ("aim_sensitivity_up", "AimSensitivityUp"),
 ];
 
 fn canonical_action(name: &str) -> Option<&'static str> {
@@ -607,14 +684,25 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         }
     }
     // Match startup recovery without filling intentional gaps in custom maps.
-    if seen_actions.is_empty() && b.enabled {
+    let has_gameplay_actions = seen_actions
+        .iter()
+        .any(|action| !KEYBOARD_ONLY_ACTIONS.contains(action));
+    if !has_gameplay_actions && b.enabled {
         if !sensitivity_set {
             b.sensitivity = defaults.sensitivity;
         }
         if !sprint_mode_set {
             b.sprint_mode = defaults.sprint_mode;
         }
-        b.keys = defaults.keys;
+        let mut merged = defaults.keys;
+        for &action in KEYBOARD_ONLY_ACTIONS {
+            if seen_actions.contains(action)
+                && let Some(values) = b.keys.get(action)
+            {
+                merged.insert(action.to_owned(), values.clone());
+            }
+        }
+        b.keys = merged;
         return Ok(b);
     }
     // Backfill newly added native/vehicle/minigame action defaults when reading
@@ -708,6 +796,23 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
             out.len() <= 1 || !SINGLE_KEY_ACTIONS.contains(&canon),
             "{canon} accepts only one key. Remove extra bindings before saving."
         );
+        if KEYBOARD_ONLY_ACTIONS.contains(&canon) {
+            for token in &out {
+                ensure!(
+                    !is_mouse_or_wheel_token(token),
+                    "{canon} must be bound to a keyboard key."
+                );
+            }
+        }
+        if REQUIRED_ACTIONS.contains(&canon) {
+            ensure!(!out.is_empty(), "{canon} cannot be cleared.");
+            for token in &out {
+                ensure!(
+                    !is_reserved_menu_nav_token(token),
+                    "{canon} cannot use Esc, Enter, or arrow keys."
+                );
+            }
+        }
         normalized_keys.insert(canon.to_owned(), out);
     }
     b.keys = normalized_keys;
@@ -724,7 +829,8 @@ pub fn format_ini(b: &Bindings) -> String {
     ));
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
-    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Live hotkeys are configured via SettingsMenu, PerfOverlay, PerfAlerts, FirstPerson,\n");
+    out.push_str("# ForceOnFoot, CursorLock, VehicleAutoCenterKey, AimSensitivityDown, and AimSensitivityUp.\n");
     out.push_str("# Enabled = 0 disables VODKA's mouse and keyboard input.\n");
     out.push_str(&format!("Enabled = {}\n", u8::from(b.enabled)));
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
@@ -748,6 +854,10 @@ pub fn format_ini(b: &Bindings) -> String {
             out.push_str(&format!("{action} = none\n"));
         }
     };
+
+    for &action in KEYBOARD_ONLY_ACTIONS {
+        write_action(&mut out, action, true);
+    }
 
     for action in [
         "Headlights",
@@ -1142,8 +1252,13 @@ mod tests {
             assert_eq!(fixed.keys[action], ["Z"]);
             assert_eq!(fixed.keys["Focus"], ["CapsLock", "Mouse4"]);
             fixed.keys.get_mut(action).unwrap().clear();
-            save(&path, fixed).unwrap();
-            assert!(load(&path).unwrap().bindings.unwrap().keys[action].is_empty());
+            if REQUIRED_ACTIONS.contains(&action) {
+                assert!(save(&path, fixed).is_err(), "{action} should not allow clearing");
+                assert_eq!(load(&path).unwrap().bindings.unwrap().keys[action], ["Z"]);
+            } else {
+                save(&path, fixed).unwrap();
+                assert!(load(&path).unwrap().bindings.unwrap().keys[action].is_empty());
+            }
         }
     }
 
@@ -1446,5 +1561,46 @@ mod tests {
         assert_eq!(create_defaults(&path).unwrap_err().to_string(), CHANGED);
         assert_eq!(edit(&path, &missing.source, None).unwrap_err().to_string(), CHANGED);
         assert_eq!(fs::read_to_string(&path).unwrap(), "A = K\n");
+    }
+
+    #[test]
+    fn hotkeys_backfill_preserve_defaults_validate_and_round_trip_brackets() {
+        let legacy = parse("MoveUp = Z\n").unwrap();
+        assert_eq!(legacy.keys["SettingsMenu"], vec!["F10"]);
+        assert_eq!(legacy.keys["PerfOverlay"], vec!["F9"]);
+        assert_eq!(legacy.keys["PerfAlerts"], vec!["F11"]);
+        assert_eq!(legacy.keys["FirstPerson"], vec!["F7"]);
+        assert_eq!(legacy.keys["ForceOnFoot"], vec!["F5"]);
+        assert_eq!(legacy.keys["CursorLock"], vec!["F6"]);
+        assert_eq!(legacy.keys["VehicleAutoCenterKey"], vec!["F8"]);
+        assert_eq!(legacy.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(legacy.keys["AimSensitivityUp"], vec!["0xDD"]);
+
+        let hotkey_only = parse("SettingsMenu = Delete\nperf_overlay = none\n").unwrap();
+        assert_eq!(hotkey_only.keys["SettingsMenu"], vec!["Delete"]);
+        assert!(hotkey_only.keys["PerfOverlay"].is_empty());
+        assert_eq!(hotkey_only.keys["MoveUp"], vec!["W"]);
+
+        let brackets = parse("AimSensitivityDown = LBracket\nAimSensitivityUp = RBracket\n").unwrap();
+        assert_eq!(brackets.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(brackets.keys["AimSensitivityUp"], vec!["0xDD"]);
+        let saved = format_ini(&brackets);
+        let reparsed = parse(&saved).unwrap();
+        assert_eq!(reparsed.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(reparsed.keys["AimSensitivityUp"], vec!["0xDD"]);
+
+        let mut bad_menu = Bindings::default();
+        bad_menu.keys.insert("SettingsMenu".into(), vec![]);
+        assert!(validate_and_normalize(bad_menu).is_err());
+
+        for token in ["Esc", "Enter", "Left", "Up", "Right", "Down", "Mouse1", "WheelUp"] {
+            let mut bad = Bindings::default();
+            bad.keys.insert("SettingsMenu".into(), vec![token.into()]);
+            assert!(validate_and_normalize(bad).is_err(), "expected error for {token}");
+        }
+
+        let mut bad_mouse = Bindings::default();
+        bad_mouse.keys.insert("PerfOverlay".into(), vec!["Mouse4".into()]);
+        assert!(validate_and_normalize(bad_mouse).is_err());
     }
 }
