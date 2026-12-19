@@ -24,6 +24,7 @@ pub(crate) mod drops;
 pub(crate) mod needs;
 pub(crate) mod tally;
 pub mod texture;
+pub mod told;
 pub mod view;
 pub mod omm;
 pub mod rt;

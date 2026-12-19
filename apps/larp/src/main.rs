@@ -32,6 +32,7 @@ mod rain;
 mod record_room;
 mod run;
 mod scene;
+mod seam;
 mod shader;
 mod submit;
 mod subrender;

@@ -2224,6 +2224,7 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        crate::native::told::heard(|| crate::native::told::Told::Placed { unordered: false, resource, view: desc, slot: handle });
         if crate::native::frameviews::takes_shader(handle, &resource, &desc) {
             return;
         }
@@ -2320,6 +2321,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        crate::native::told::heard(|| crate::native::told::Told::Placed { unordered: true, resource, view: desc, slot: handle });
         placed_record(handle, &View::Placed(true, resource, normalize_placed_desc(true, &desc)));
     }
 }
@@ -2407,6 +2409,9 @@ fn copy_with_header(dst: u64, src: u64, step: u64) -> [u32; 3] {
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
+    if count == 1 {
+        crate::native::told::heard(|| crate::native::told::Told::Copied { to: dst, from: src, kind });
+    }
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
