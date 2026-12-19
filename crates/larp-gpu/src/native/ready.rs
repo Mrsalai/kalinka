@@ -111,9 +111,14 @@ fn place(of: Of, written: bool, reason: Reason, changed: bool) -> usize {
 /// A view was made ready: what of, and whether the list did not have it so.
 #[inline]
 pub(crate) fn note(of: impl FnOnce() -> Of, changed: bool) {
-    if on() {
+    if on() || super::writes::mode() == super::writes::Mode::Check {
         LAST.set(Some((of(), changed)));
     }
+}
+
+/// Whether what was last made ready changed something for its list.
+pub(crate) fn changed() -> bool {
+    LAST.get().is_some_and(|(_, changed)| changed)
 }
 
 /// The work for a view numbered in a list is done: `named` before it, and with

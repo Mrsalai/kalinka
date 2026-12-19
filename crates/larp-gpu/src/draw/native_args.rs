@@ -473,7 +473,9 @@ impl State {
         if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
             complete::checked(slotwords::entry_checked(host, index, handle, &e));
         }
-        if Self::nothing_to_tell(kind, &e) {
+        if self.nothing_to_tell(list, kind, &e, n) {
+            // (A write has to be looked at again at the next bind, as before.)
+            *steady &= group == 0;
             return Ok((e.word, bias));
         }
         let ready = |s: &mut Self| s.seen.named.test(n) && s.seen.ready(list, n, kind, e.texture).is_some();

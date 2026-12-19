@@ -3874,6 +3874,12 @@ struct Seen {
     /// object decides ([`Seen::object_closed`]).
     object_held: Bits,
     object_of: std::collections::HashMap<u32, Option<std::sync::Arc<crate::bufobj::Object>>>,
+    /// Views the list knows it may write (`crate::native::writes`): of buffers,
+    /// for as long as it stands; of textures, with the texture, until a texture
+    /// of the list goes to another use (`HostList::uses_key`, at `uses`).
+    told_buffers: Bits,
+    told_textures: std::collections::HashMap<u32, usize>,
+    uses: u64,
     /// How often the buffer views' bits (`read`, `write`), the texture
     /// views' (`texture`) and the buffer objects' (`object_read`) were
     /// emptied, each with `named` too: while one stands, every bit of its
@@ -3899,6 +3905,32 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+}
+
+/// A write a list knows of, and need not be told again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Told {
+    Buffer,
+    /// Of the engine's texture.
+    Texture(usize),
+}
+
+impl Told {
+    /// What [`readable`] just told of a write through `taken`, if it stands in
+    /// the list (`crate::native::writes`).
+    fn by(taken: &crate::descriptor::stage::Taken) -> Option<Told> {
+        if let Some(t) = taken.texture() {
+            let side = &t.side;
+            return match t.placed.as_ref().unwrap_or(taken.view()) {
+                View::Unordered(resource, ..) if side.twin.is_none() && side.copy.as_ref().is_some_and(|c| c.rest().is_none()) => {
+                    Some(Told::Texture(*resource))
+                }
+                _ => None,
+            };
+        }
+        let ((copy, ..), ..) = taken.answer()?;
+        (STORES.get() && copy.only_held() && !copy.has_uploaded()).then_some(Told::Buffer)
+    }
 }
 
 impl Steady {
@@ -3934,6 +3966,30 @@ impl Seen {
         object.as_ref().is_some_and(|o| o.in_class() && !o.lock_open())
     }
 
+    /// The list was told that it may write slot `n`'s view; `uses` as the list
+    /// counts them after that.
+    fn told(&mut self, n: usize, what: Told, uses: u64) {
+        match what {
+            Told::Buffer => self.told_buffers.set(n),
+            Told::Texture(resource) => {
+                if self.uses != uses {
+                    self.uses = uses;
+                    self.told_textures.clear();
+                }
+                self.told_textures.insert(n as u32, resource);
+            }
+        }
+    }
+
+    /// What the list still knows of a write through slot `n`'s view.
+    fn still_told(&self, n: usize, texture: bool, uses: impl FnOnce() -> u64) -> Option<Told> {
+        if !texture {
+            return self.told_buffers.test(n).then_some(Told::Buffer);
+        }
+        let resource = *self.told_textures.get(&(n as u32))?;
+        (self.uses == uses()).then_some(Told::Texture(resource))
+    }
+
     /// Every made-readable bit, at another host list or serial.
     fn empty_list_bits(&mut self) {
         self.read.clear();
@@ -3944,6 +4000,8 @@ impl Seen {
         self.object_read.clear();
         self.object_held.clear();
         self.object_of.clear();
+        self.told_buffers.clear();
+        self.told_textures.clear();
         self.buffers_emptied += 1;
         self.textures_emptied += 1;
         self.objects_emptied += 1;
@@ -11486,16 +11544,30 @@ impl State {
         Some(slot)
     }
 
-    /// Whether the list need not be told of a use of entry `e`: one to read that is
-    /// settled (`crate::native::complete`).
+    /// Whether the list need not be told of a use of entry `e`, staged slot `n`:
+    /// one to read that is settled (`crate::native::complete`), or one to write
+    /// it knows of (`crate::native::writes`).
     #[inline]
-    fn nothing_to_tell(kind: ResourceType, e: &crate::slotwords::Entry) -> bool {
-        use crate::native::complete;
-        let settled = kind == ResourceType::Srv && e.settled && e.group == 0 && complete::mode() == complete::Mode::On;
-        if settled {
-            complete::alone();
+    fn nothing_to_tell(&mut self, list: &HostList, kind: ResourceType, e: &crate::slotwords::Entry, n: usize) -> bool {
+        use crate::native::{complete, writes};
+        if kind == ResourceType::Srv {
+            let settled = e.settled && e.group == 0 && complete::mode() == complete::Mode::On;
+            if settled {
+                complete::alone();
+            }
+            return settled;
         }
-        settled
+        if kind != ResourceType::Uav || writes::mode() != writes::Mode::On {
+            return false;
+        }
+        let Some(told) = self.seen.still_told(n, e.texture, || list.uses_key().1) else { return false };
+        if let Told::Texture(resource) = told {
+            // (As `readable` does at each write: for this command's reads of it.)
+            CAST_USE_DIRTY.set(true);
+            CAST_USE.with_borrow_mut(|c| c.wrote(resource));
+        }
+        writes::known(e.texture);
+        true
     }
 
     /// The view of staged slot `n` (`word` in a list), whose record is at
@@ -11503,6 +11575,10 @@ impl State {
     /// list owes, as the old lists do it an entry ([`State::list_entry`]).
     fn make_ready(&mut self, list: &HostList, kind: ResourceType, word: u32, n: usize, handle: u64) -> bool {
         use crate::descriptor::stage;
+        use crate::native::writes;
+        let was_told = writes::mode() == writes::Mode::Check
+            && kind == ResourceType::Uav
+            && (self.seen.still_told(n, false, || 0).is_some() || self.seen.still_told(n, true, || list.uses_key().1).is_some());
         let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
             return false;
         };
@@ -11511,6 +11587,15 @@ impl State {
             return false;
         }
         let Ok(steady) = readable(list, kind, taken.view(), Some(&taken)) else { return false };
+        if kind == ResourceType::Uav && writes::mode() != writes::Mode::Off {
+            writes::told();
+            if was_told {
+                writes::checked(crate::native::ready::changed(), || format!("slot {word:#x} of {:x?}", taken.view()));
+            }
+            if let Some(what) = Told::by(&taken) {
+                self.seen.told(n, what, list.uses_key().1);
+            }
+        }
         crate::native::ready::asked(self.seen.named.test(n), steady.is_some(), kind == ResourceType::Uav);
         self.seen.named.set(n);
         if let Some(steady) = steady {
@@ -11652,7 +11737,7 @@ impl State {
                             return Ok(());
                         }
                         let named = state.seen.named.test(n);
-                        let ready = Self::nothing_to_tell(kind, &e)
+                        let ready = state.nothing_to_tell(list, kind, &e, n)
                             || named
                                 && (state.seen.ready(list, n, kind, e.texture).is_some()
                                     || e.group == 0 && !e.texture && state.seen.object_closed(n, handle));
@@ -15480,6 +15565,30 @@ mod tests {
         assert_eq!(read(&mut seen, 11), None);
         seen.empty_list_bits();
         assert_eq!(read(&mut seen, 12), None);
+    }
+
+    #[test]
+    fn a_write_is_known_to_its_list_until_a_texture_goes_to_another_use() {
+        let mut seen = Seen::default();
+        let no_ask = || -> u64 { panic!("a buffer's write stands with the list") };
+        assert_eq!(seen.still_told(3, false, no_ask), None);
+        assert_eq!(seen.still_told(4, true, || 0), None);
+        seen.told(3, Told::Buffer, 1);
+        seen.told(4, Told::Texture(0x40), 1);
+        seen.told(5, Told::Texture(0x50), 1);
+        assert_eq!(seen.still_told(3, false, no_ask), Some(Told::Buffer));
+        assert_eq!(seen.still_told(4, true, || 1), Some(Told::Texture(0x40)));
+        assert_eq!(seen.still_told(5, true, || 1), Some(Told::Texture(0x50)));
+        // Another use: every texture's last use may be another now.
+        assert_eq!(seen.still_told(4, true, || 2), None);
+        seen.told(5, Told::Texture(0x50), 2);
+        assert_eq!(seen.still_told(4, true, || 2), None, "told under the count before");
+        assert_eq!(seen.still_told(5, true, || 2), Some(Told::Texture(0x50)));
+        assert_eq!(seen.still_told(3, false, no_ask), Some(Told::Buffer));
+        // Another list knows nothing, whatever its count.
+        seen.empty_list_bits();
+        assert_eq!(seen.still_told(3, false, no_ask), None);
+        assert_eq!(seen.still_told(5, true, || 2), None);
     }
 
     fn transient_fixture() -> (Built, Seen, StagedScope) {
