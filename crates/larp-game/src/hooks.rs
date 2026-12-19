@@ -507,6 +507,8 @@ pub struct RecordRoom {
     /// record's index, to the caller) and `mov rax,rdi` (its address). With
     /// no record left rdi is null here, and the record is written next.
     pub taken: Function,
+    /// That allocator, `(where the index goes) -> record`, whole.
+    pub take: Function,
     /// The index (u32) of the record that stands for none: made first, what
     /// a set is created with, never given back.
     pub none: usize,
@@ -2043,6 +2045,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         record: 48,
         most: 40_000,
         taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        take: Function { rva: 0x4F3_FAD0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
         none: 0x6BA_7C30,
     }),
     rain_height_range: Some(RainHeightRange {
