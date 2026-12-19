@@ -209,6 +209,16 @@ extern "system" fn items<const AT: usize, const BYTES: usize>(_: usize, n: u32, 
 extern "system" fn item<const AT: usize, const BYTES: usize>(_: usize, at: *const u8) {
     say(AT, unsafe { words(at, if at.is_null() { 0 } else { BYTES }) });
 }
+extern "system" fn root<const AT: usize>(_: usize, slot: u32, address: u64) {
+    say(AT, vec![u64::from(slot), address]);
+}
+extern "system" fn constants(_: usize, slot: u32, n: u32, at: *const u32, _: u32) {
+    let values = (0..n as usize).map(|i| u64::from(unsafe { *at.add(i) }));
+    say(0x140, std::iter::once(u64::from(slot)).chain(values).collect());
+}
+extern "system" fn vertex_buffers(_: usize, _: u32, n: u32, at: *const [u64; 2]) {
+    say(0x180, unsafe { words(at, n as usize) });
+}
 extern "system" fn whole(_: usize, to: u64, from: u64, flags: u32) {
     say(0x2B0, vec![to, from, u64::from(flags)]);
 }
@@ -228,6 +238,14 @@ pub(crate) fn fake_list() -> Vec<u64> {
         (0xC0, plain::<0xC0, 1> as *const ()),
         (0xE0, query as *const ()),
         (0x100, items::<0x100, 8> as *const ()),
+        (0xC8, plain::<0xC8, 1> as *const ()),
+        (0x110, plain::<0x110, 1> as *const ()),
+        (0x120, root::<0x120> as *const ()),
+        (0x140, constants as *const ()),
+        (0x160, root::<0x160> as *const ()),
+        (0x170, root::<0x170> as *const ()),
+        (0x180, vertex_buffers as *const ()),
+        (0x258, plain::<0x258, 1> as *const ()),
         (0x178, item::<0x178, 16> as *const ()),
         (0x190, targets as *const ()),
         (0x198, clear_dsv as *const ()),
@@ -311,9 +329,18 @@ impl World {
     }
 }
 
+type Calls = Vec<(usize, Vec<u64>)>;
+
 /// Runs `theirs`, then `ours` from the same memory, and compares calls and
 /// memory. The calls.
-pub(crate) fn same(world: &mut World, what: &dyn std::fmt::Debug, theirs: impl FnOnce(), ours: impl FnOnce()) -> Vec<(usize, Vec<u64>)> {
+pub(crate) fn same(world: &mut World, what: &dyn std::fmt::Debug, theirs: impl FnOnce(), ours: impl FnOnce()) -> Calls {
+    let (calls, calls2) = both(world, what, theirs, ours);
+    assert!(calls == calls2, "{what:?}: theirs {calls:x?}\nours {calls2:x?}");
+    calls
+}
+
+/// [`same`], but the calls of each are for the caller to compare.
+pub(crate) fn both(world: &mut World, what: &dyn std::fmt::Debug, theirs: impl FnOnce(), ours: impl FnOnce()) -> (Calls, Calls) {
     let before = world.save();
     said();
     theirs();
@@ -321,10 +348,9 @@ pub(crate) fn same(world: &mut World, what: &dyn std::fmt::Debug, theirs: impl F
     world.restore(&before);
     ours();
     let (calls2, after2) = (said(), world.save());
-    assert!(calls == calls2, "{what:?}: theirs {calls:x?}\nours {calls2:x?}");
     let at: Vec<_> = (0..after.len()).filter(|&i| after[i] != after2[i]).map(|i| (i * 8, after[i], after2[i])).take(8).collect();
     assert!(at.is_empty(), "{what:?}: memory differs at {at:x?}");
-    calls
+    (calls, calls2)
 }
 
 /// Textures with a record of their layouts each, in lots of parts in

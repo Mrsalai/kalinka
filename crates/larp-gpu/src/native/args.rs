@@ -97,9 +97,11 @@ impl At {
         }
         let (slot, copy) = crate::pieces::large_of(address)?;
         let va = copy.gpu(address);
-        let len = u64::from(len).min(copy.left(address)) as u32;
         let constants = bound(va, copy.room(address));
-        (buffer || constants).then_some(Place::At(At { va, len, constants, buffer, piece: Some(slot) }))
+        // (Constants that cannot be bound are copied, all of them.)
+        let whole = u64::from(len) <= copy.left(address);
+        let len = u64::from(len).min(copy.left(address)) as u32;
+        (buffer || constants || whole).then_some(Place::At(At { va, len, constants, buffer, piece: Some(slot) }))
     }
 
     /// The bytes of a raw or structured view the engine placed at an address
@@ -140,6 +142,21 @@ impl At {
         }))
     }
 
+    /// The title's address of it.
+    pub(crate) fn address(self) -> Option<u64> {
+        let of = |copy: &crate::shadow::Shadow, start: u64| Some(start + self.va.checked_sub(copy.gpu(start))?);
+        match self.piece {
+            None => {
+                let start = crate::heapfeed::start()?;
+                of(crate::heapfeed::copy_holding(start, 16)?, start)
+            }
+            Some(piece) => {
+                let large = crate::pieces::large(piece)?;
+                of(&large, large.span().0)
+            }
+        }
+    }
+
     /// As a root constant buffer view.
     pub(crate) fn as_constants(self) -> Option<u64> {
         self.constants.then_some(self.va)
@@ -171,10 +188,20 @@ impl Place {
         }
     }
 
-    pub(crate) fn piece(self) -> Option<u16> {
+    /// A buffer's bytes in the graphics heap, by the title's address: for one
+    /// too short to be bound where it is.
+    pub(crate) fn short_bytes(self) -> Option<(u64, u32)> {
         match self {
-            Place::Nothing => None,
-            Place::At(at) => at.piece,
+            Place::At(at) if at.buffer && at.piece.is_none() => Some((at.address()?, at.len)),
+            _ => None,
+        }
+    }
+
+    /// Constants that cannot be bound where they are, by the title's address.
+    pub(crate) fn copied_constants(self) -> Option<(u64, u32)> {
+        match self {
+            Place::At(at) if !at.buffer && !at.constants => Some((at.address()?, at.len)),
+            _ => None,
         }
     }
 }
@@ -186,15 +213,92 @@ pub(crate) enum Kind {
     Bytes,
     View,
     Unordered,
+    Bundles,
+    /// The tables of a stage, by their lists of numbers (`crate::slotwords`).
+    Lists,
 }
-const NAMES: [&str; 4] = ["constants", "buffers by address", "views", "unordered views"];
+pub(crate) const KINDS: usize = 6;
+const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles", "table lists"];
 /// By kind: the same, others, without a native source.
-static COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static COUNTS: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 /// An argument bound natively, or not for want of a source.
 pub(crate) fn took(kind: Kind, native: bool) {
     COUNTS[kind as usize][if native { 0 } else { 2 }].fetch_add(1, Relaxed);
+}
+
+/// Why an entry's view has no native source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub(crate) enum Lack {
+    Number,
+    Made,
+    Nothing,
+    Constants,
+    Bytes,
+    Framed,
+    Array,
+    Typed,
+    Ready,
+}
+const LACKS: [&str; 9] = [
+    "no number",
+    "view not made",
+    "a view of nothing",
+    "constants read as a view",
+    "bytes of the graphics heap by another than a raw view",
+    "per-frame bytes read raw",
+    "a texture where an array is declared",
+    "a typed buffer read raw",
+    "not made ready",
+];
+/// By single views and entries of bundles.
+static LACKING: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+/// Entries of bundles, and those found the old way.
+static ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn lacks(in_bundle: bool, why: Lack) {
+    LACKING[usize::from(in_bundle)][why as usize].fetch_add(1, Relaxed);
+}
+
+/// A bundle of `all` entries was bound, `old` of them from their records.
+pub(crate) fn entries(all: u64, old: u64) {
+    ENTRIES[0].fetch_add(all, Relaxed);
+    ENTRIES[1].fetch_add(old, Relaxed);
+}
+
+/// What the views without a source lack, as one line; none: nothing.
+fn lacking() -> Option<String> {
+    let mut line = String::new();
+    for (all, of) in LACKING.iter().zip(["single views", "entries of bundles"]) {
+        let counts = all.each_ref().map(|n| n.swap(0, Relaxed));
+        if counts.iter().any(|&n| n != 0) {
+            let whys: String = counts.iter().zip(LACKS).filter(|(n, _)| **n != 0).map(|(n, why)| format!(" [{why}: {n}]")).collect();
+            line += &format!(" {of}:{whys};");
+        }
+    }
+    let [all, old] = ENTRIES.each_ref().map(|n| n.swap(0, Relaxed));
+    if old != 0 {
+        line += &format!(" of {all} entries bound in bundles {old} were read from their records");
+    }
+    (!line.is_empty()).then_some(line)
+}
+
+/// Arguments of the kind numbered `kind`: bound natively, and for want of a
+/// source not.
+pub(crate) fn took_many(kind: usize, [native, not]: [u64; 2]) {
+    for (count, n) in [(0, native), (2, not)] {
+        if n != 0 {
+            COUNTS[kind][count].fetch_add(n, Relaxed);
+        }
+    }
+}
+
+/// One counted as the same is not.
+pub(crate) fn wrong(kind: Kind) {
+    _ = COUNTS[kind as usize][0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
 }
 
 /// Where entries without a native source lie, by kind and memory (with the
@@ -222,7 +326,15 @@ pub(crate) fn elsewhere(kind: Kind, record: [u64; 4]) {
             if crate::heapfeed::holds(at, len) {
                 "the graphics heap, but too short or off 256 bytes"
             } else if crate::pieces::holds(at, len) {
-                "a piece"
+                if At::of(record).is_some() {
+                    "a piece, of which its fill kept nothing"
+                } else if !at.is_multiple_of(4) {
+                    "a piece, off 4 bytes"
+                } else if crate::pieces::large_of(at).is_none() {
+                    "a piece with no large buffer"
+                } else {
+                    "a piece, past the end of its large buffer"
+                }
             } else if crate::regions::owned(a, l) {
                 "memory the card owns"
             } else if crate::regions::in_wc_heap(a, l) {
@@ -270,6 +382,17 @@ pub(crate) fn report() {
         })
         .collect();
     tracing::info!("native arguments ({:?}):{line}", mode());
+    crate::draw::whole::report();
+    if let Some(line) = lacking() {
+        tracing::info!("native arguments, views without a source, by what they lack:{line}");
+    }
+    if let Some(own) = crate::slotwords::own_lists() {
+        tracing::info!("native arguments, table lists with entries read from their records: {own}");
+    }
+    let refused = crate::slotwords::refused();
+    if !refused.is_empty() {
+        tracing::info!("native arguments, stages whose table lists are made as before:{refused}");
+    }
     let left = std::mem::take(&mut *ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()));
     if !left.is_empty() {
         let line: String = left.iter().map(|((kind, of), n)| format!(" [{} in {of}: {n}]", NAMES[*kind])).collect();
@@ -280,6 +403,19 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_views_lack_is_said_once() {
+        lacks(true, Lack::Array);
+        lacks(true, Lack::Array);
+        lacks(false, Lack::Made);
+        entries(39, 2);
+        let line = lacking().unwrap();
+        assert!(line.contains("single views: [view not made: 1];"), "{line}");
+        assert!(line.contains("entries of bundles: [a texture where an array is declared: 2];"), "{line}");
+        assert!(line.contains("of 39 entries bound in bundles 2 were"), "{line}");
+        assert_eq!(lacking(), None);
+    }
 
     #[test]
     fn an_address_is_kept_whole_and_bound_where_it_may_be() {
@@ -299,5 +435,12 @@ mod tests {
         assert_eq!(buffer.as_constants(), None, "a buffer's view is not taken for constants");
         assert_eq!(buffer.as_bytes(64), Some((0x2_eb20_0110, 4)));
         assert_eq!(buffer.as_bytes(65), None, "more is read than is there");
+        // What is copied is never what can be bound, nor one kind for the other.
+        for place in [constants, buffer, streamed].map(Place::At).into_iter().chain([Place::Nothing]) {
+            assert_eq!(place.copied_constants(), None, "{place:?}");
+        }
+        for place in [constants, off, At { piece: Some(1), ..buffer }].map(Place::At).into_iter().chain([Place::Nothing]) {
+            assert_eq!(place.short_bytes(), None, "{place:?}");
+        }
     }
 }

@@ -2782,13 +2782,21 @@ fn host_texture(
 }
 
 /// A texture's console memory and description; `None` for buffers and for
-/// an object at a loaded handle, which has no memory.
+/// an object at a loaded handle or at a name (`crate::native::texture`),
+/// which have no memory.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
+    let desc = texture_desc(this)?;
+    let data = resource(this).data();
+    (!crate::native::texture::bare(data as u64)).then(|| (data.cast_const(), desc))
+}
+
+/// The description of a texture object that is not at a loaded handle.
+pub(crate) fn texture_desc(this: This) -> Option<ResourceDesc> {
     if this.is_null() {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
+    (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then_some(r.desc)
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -3123,6 +3131,9 @@ pub(crate) extern "system" fn create_at_address(
         return at_handle(address, desc, layout, clear, iid, out);
     }
     entered("placed", address, &desc);
+    if desc.dimension == BUFFER {
+        crate::native::texture::buffer_at(address, desc.width);
+    }
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
@@ -3171,6 +3182,22 @@ pub(crate) extern "system" fn create_at_address(
         evented_from_creation(object as This, Creation::Address);
     }
     made
+}
+
+/// A texture of the engine's at `address`, a name with no memory behind it
+/// (`crate::native::texture`): its object, with the host texture made.
+pub(crate) fn create_native(address: u64, desc: &[u32; 14], layout: u32, clear: Option<&[u32; 5]>, iid: *const Iid) -> Option<This> {
+    let clear = clear.map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
+    let mut out = std::ptr::null();
+    let made = create_at_address(crate::device::device(), address, desc.as_ptr().cast(), layout, clear, iid, &mut out);
+    if made != S_OK || out.is_null() {
+        return None;
+    }
+    if hosted(out, true).is_none() {
+        resource_release(out);
+        return None;
+    }
+    Some(out)
 }
 
 fn new_address_resource(address: u64, desc: ResourceDesc, layout: u32, clear: *const c_void) -> Box<Resource> {
@@ -3902,6 +3929,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         unsafe { out.write(data) };
         // A texture's map opens (its Unmap is the event, `crate::texevents`).
         if resource(this).desc.dimension != BUFFER {
+            crate::native::texture::locked(this, resource(this).data() as u64);
             crate::texevents::object_mapped(this);
         }
         // A read lock of a texture the GPU writes: answered with its

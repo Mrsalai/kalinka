@@ -4518,6 +4518,12 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     }
 }
 
+/// The engine's texture object at `address` was made with its bytes there
+/// (`crate::native::texture`): they go up as an event's. Whether they did.
+pub(crate) fn filled_at_creation(address: u64) -> bool {
+    crate::resource::with_textures_at(address, |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0)) != 0
+}
+
 /// The last Unmap of texture `resource` after a lock whose mode may write
 /// (`mode`, the closing one's), of a texture whose contents are the host's
 /// by its flags (`flagged`: target or unordered access) or because a host

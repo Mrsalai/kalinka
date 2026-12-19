@@ -273,6 +273,36 @@ fn table(bits: u64, given: u64, bound: u64, again: bool) -> Option<Table> {
 
 use larp_hle::native::compute::{Packet, Run};
 
+/// States `binds` in `packet`, as [`state`] does on a list.
+pub(crate) unsafe fn state_packet(side: &Side, context: usize, program: usize, binds: &Binds, packet: &mut Packet) {
+    // SAFETY: as in `state`.
+    unsafe {
+        for (i, t) in binds.tables.iter().enumerate() {
+            let Some((slot, t)) = *t else { continue };
+            let handle = match t {
+                Table::At { handle, .. } => handle,
+                Table::Filled => fill_table(side, context, program, i),
+            };
+            put(context + side.bound + 8 * i, handle);
+            packet.table(u32::from(slot), handle);
+        }
+        for (bit, unordered, from, views) in [(SRVS, false, side.srv_slots, side.srvs), (UAVS, true, side.uav_slots, side.uavs)] {
+            if binds.bits & bit == 0 {
+                continue;
+            }
+            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
+            for k in 0..usize::from(count) {
+                packet.view(unordered, u32::from(first) + k as u32, get(context + views + 8 * k));
+            }
+        }
+        let (slot, count) = (get::<u8>(program + side.constant_slot), get::<u8>(program + side.constant_slot + 1));
+        if binds.bits & CONSTANTS != 0 && count != 0 {
+            let values = std::slice::from_raw_parts((context + side.constants) as *const u32, usize::from(count));
+            packet.constants(u32::from(slot), values);
+        }
+    }
+}
+
 /// What [`flush_native`] states, into a packet. `list` gets only the barriers
 /// collected so far.
 unsafe fn flush_packet(context: usize, list: usize, packet: &mut Packet) {
@@ -292,30 +322,7 @@ unsafe fn flush_packet(context: usize, list: usize, packet: &mut Packet) {
         }
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
         barriers(context + 0x1_2780);
-        let side = &COMPUTE;
-        for (i, t) in plan.binds.tables.iter().enumerate() {
-            let Some((slot, t)) = *t else { continue };
-            let handle = match t {
-                Table::At { handle, .. } => handle,
-                Table::Filled => fill_table(side, context, program, i),
-            };
-            put(context + side.bound + 8 * i, handle);
-            packet.table(u32::from(slot), handle);
-        }
-        for (bit, unordered, from, views) in [(SRVS, false, side.srv_slots, side.srvs), (UAVS, true, side.uav_slots, side.uavs)] {
-            if plan.binds.bits & bit == 0 {
-                continue;
-            }
-            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
-            for k in 0..usize::from(count) {
-                packet.view(unordered, u32::from(first) + k as u32, get(context + views + 8 * k));
-            }
-        }
-        let (slot, count) = (get::<u8>(program + side.constant_slot), get::<u8>(program + side.constant_slot + 1));
-        if plan.binds.bits & CONSTANTS != 0 && count != 0 {
-            let values = std::slice::from_raw_parts((context + side.constants) as *const u32, usize::from(count));
-            packet.constants(u32::from(slot), values);
-        }
+        state_packet(&COMPUTE, context, program, &plan.binds, packet);
         put(context + 0x1_2528, 0u64);
     }
 }

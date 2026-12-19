@@ -290,7 +290,12 @@ impl At {
         // SAFETY: the title's description at `desc`; `out` 56 bytes.
         unsafe { self.call4(self.m.calls.d3d_desc, out.at_mut() as u64, desc as u64, u64::from(bind), 1) };
     }
+    /// Whether the texture's views are of its resource object: it has its
+    /// layouts kept, or is native (`larp_gpu::native::texture`).
     fn tracked(&self, texture: usize) -> bool {
+        if larp_hle::native::texture::holds(texture_address(texture)) {
+            return true;
+        }
         // SAFETY: the title's texture and its global.
         unsafe { get::<u16>(texture + 0x12).wrapping_sub(1) < get::<u16>(self.g(self.m.globals.tracked)) }
     }
@@ -1827,7 +1832,9 @@ extern "system" fn release(texture: u64) -> u64 {
                 private
             };
             // 0x144FB04E2
-            if private && get::<u8>(tex + 0x45) & 4 != 0 {
+            // (A native one's address is a name of ours, given back with the
+            // parts below.)
+            if private && get::<u8>(tex + 0x45) & 4 != 0 && !larp_hle::native::texture::holds(address) {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
                 let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));

@@ -309,7 +309,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     if !crate::resource::is_resource(this) {
         return Err("the texture's resource object is not one of the layer's");
     }
-    let Some((_, desc)) = crate::resource::texture_memory(this) else {
+    let Some(desc) = crate::resource::texture_desc(this) else {
         return Err("the resource object is no texture, or one at a handle");
     };
     const DEPTH: u32 = 0x2;
@@ -552,7 +552,7 @@ pub fn card_written(resource: usize) -> bool {
     if !crate::resource::is_resource(this) {
         return false;
     }
-    let Some((_, desc)) = crate::resource::texture_memory(this) else {
+    let Some(desc) = crate::resource::texture_desc(this) else {
         return false;
     };
     const DEPTH: u32 = 0x2;

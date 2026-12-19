@@ -267,6 +267,18 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// The host heap and slot that mirror the view slot at `handle`, if the host
+/// heap is made (`crate::native::view`).
+pub(crate) fn mirror_of<'a>(handle: u64) -> Option<(&'a host::HostHeap, u32)> {
+    let (heap, index) = shader_slot(handle)?;
+    Some((heap.host.get()?.as_deref()?, index))
+}
+
+/// Whether the view `r` names has not ended.
+pub(crate) fn names_a_view(r: &Record) -> bool {
+    view_alive(r.i, r.generation) || view_of_record(r).is_some()
+}
+
 /// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
 /// in `pending` for replay on first bind when `heap.host` is not yet created.
 fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
@@ -1861,6 +1873,7 @@ impl Views {
 /// The title released `resource`: the views naming it go stale.
 /// Run after `poolheap::gone`, which still needs the resource's view keys.
 pub(crate) fn forget(resource: usize) {
+    crate::native::view::forget(resource);
     WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())

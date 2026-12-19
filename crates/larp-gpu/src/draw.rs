@@ -9,6 +9,7 @@
 //! title sets it.
 
 mod native_args;
+pub(crate) mod whole;
 use crate::native::args;
 use std::collections::hash_map::Entry as HashEntry;
 use std::sync::Arc;
@@ -754,6 +755,11 @@ pub(crate) struct State {
     /// The large buffers of streamed memory the list of that number holds
     /// (`native_args`).
     native_pieces: (u64, smallvec::SmallVec<[u16; 8]>),
+    /// Of stages' own lists of numbers: their words, their copied constants.
+    own_words: Vec<u32>,
+    own_constants: native_args::Copied,
+    /// Of a packet's dispatch set at once.
+    whole: whole::Whole,
     /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
     /// Raw COM pointers already kept on `kept_list`.
@@ -5995,6 +6001,9 @@ impl State {
             rect_indirect_cache,
             fed_held,
             native_pieces,
+            own_words: _,
+            own_constants,
+            whole,
             kept_list,
             kept_ptrs,
             noted_pipelines,
@@ -6111,6 +6120,8 @@ impl State {
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *native_pieces = Default::default();
+        *own_constants = Default::default();
+        *whole = Default::default();
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
@@ -6996,11 +7007,13 @@ impl State {
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
+            crate::native::drops::why("an argument of its program could not be bound");
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
+            crate::native::drops::why("a vertex or index buffer has no copy on the card");
             return false;
         }
         self.targets_used(list);
@@ -7369,6 +7382,10 @@ impl State {
             self.native_ready(compute);
         }
         lap.to(crate::flushlog::SETUP);
+        if compute && self.whole_dispatch(list, p, list_ctx) {
+            lap.to(crate::flushlog::FINISH);
+            return true;
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -7501,9 +7518,8 @@ impl State {
             }
             if cached_promoted_slot.is_none() {
                 const PROMOTED_BATCH: usize = 24;
-                if !stage.promoted_srvs.is_empty()
-                    && !self.native_bytes(list, stage, compute, &mut promoted_srv_shifts, &mut pending_cache)
-                {
+                let native = self.native_bytes(list, stage, compute, &mut promoted_srv_shifts, &mut pending_cache);
+                if (native.count_ones() as usize) < stage.promoted_srvs.len() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                     let (srv_records, srv_valid) = if stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
@@ -7514,6 +7530,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(_, table_slot, entry, _, _)) in stage.promoted_srvs.iter().enumerate() {
+                            if native_args::has(native, i) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -7535,6 +7554,9 @@ impl State {
                         (&[][..], 0u32)
                     };
                     for (idx, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
+                        if native_args::has(native, idx) {
+                            continue;
+                        }
                         let mut steady = true;
                         let pre_read = (idx < 32 && srv_valid & (1u32 << idx) != 0).then(|| srv_records[idx]);
                         let Ok((gpu, bias)) = self.promoted_srv_gpu_with(
@@ -7545,16 +7567,7 @@ impl State {
                         };
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                         if args::mode() == args::Mode::Check {
-                            let native = self.native_place(compute, table_slot, entry);
-                            if native.and_then(|at| at.as_bytes(max_bytes.max(16))).is_none() {
-                                self.native_missing(args::Kind::Bytes, compute, table_slot, entry);
-                            }
-                            args::compared(
-                                args::Kind::Bytes,
-                                native.and_then(|at| at.as_bytes(max_bytes.max(16))).map(|n| n.0 + u64::from(n.1)),
-                                gpu + u64::from(bias),
-                                || format!("table {table_slot} entry {entry}, {max_bytes} bytes, {native:x?}"),
-                            );
+                            self.check_bytes(compute, table_slot, entry, max_bytes, gpu + u64::from(bias));
                         }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
@@ -7954,9 +7967,11 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
-            if !stage.promoted_cbvs.is_empty()
-                && (cached_promoted_slot.is_some() || !self.native_constants(list, stage, compute, &mut pending_cache))
-            {
+            let native = match cached_promoted_slot {
+                Some(_) => 0,
+                None => self.native_constants(list, stage, compute, &mut pending_cache),
+            };
+            if (native.count_ones() as usize) < stage.promoted_cbvs.len() {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
@@ -7978,6 +7993,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(table_slot, entry, _)) in stage.promoted_cbvs.iter().enumerate() {
+                            if native_args::has(native, i) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -7999,6 +8017,9 @@ impl State {
                         (&[][..], 0u32)
                     };
                     for (idx, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
+                        if native_args::has(native, idx) {
+                            continue;
+                        }
                         let mut steady = true;
                         let pre_read = (idx < 32 && cbv_valid & (1u32 << idx) != 0).then(|| cbv_records[idx]);
                         let Ok(gpu) =
@@ -8007,13 +8028,7 @@ impl State {
                             return false;
                         };
                         if args::mode() == args::Mode::Check {
-                            let native = self.native_place(compute, table_slot, entry);
-                            if native.and_then(args::Place::as_constants).is_none() {
-                                self.native_missing(args::Kind::Constants, compute, table_slot, entry);
-                            }
-                            args::compared(args::Kind::Constants, native.and_then(args::Place::as_constants), gpu, || {
-                                format!("table {table_slot} entry {entry}, {native:x?}")
-                            });
+                            self.check_constants(compute, table_slot, entry, gpu);
                         }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
@@ -8086,6 +8101,7 @@ impl State {
         }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
+        self.whole_compared(p);
         lap.to(crate::flushlog::FINISH);
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
@@ -10144,6 +10160,12 @@ impl State {
         if address == 0 || size == 0 {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
+        self.constants_at(list, address, size, steady_out)
+    }
+
+    /// [`Self::promoted_cbv_gpu_tracked`] of the `size` bytes of constants at
+    /// `address`, neither of them 0.
+    fn constants_at(&mut self, list: &HostList, address: u64, size: u32, steady_out: &mut bool) -> Result<u64, UploadUnavailable> {
         let range = (address, size);
         let len = u64::from(size);
         // Use the fed heap directly when aligned. Only CPU-written ranges can
@@ -10377,38 +10399,10 @@ impl State {
                 }
             }
             if crate::heapfeed::holds(at, view_len) {
-                let copy_len = view_len.min(need);
-                let pad_key = (at, len, max_bytes);
-                if !crate::heapfeed::touches_cards_own(at, copy_len) {
-                    if let Some(&sg) = self.fed_srv_pad_cache.get(&pad_key) {
-                        inc_promoted_srv(2);
-                        return Ok((sg, 0));
-                    }
-                    if let Some((_, _, sg, to)) = list.scratch_view(need) {
-                        let copy_len = copy_len as usize;
-                        // SAFETY: scratch is mapped for `need` bytes and copy_len <= need.
-                        unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
-                        list.defer_fill(to, at as *const u8, copy_len, crate::host::StepFrom::FillTable);
-                        self.fed_srv_pad_cache.insert(pad_key, sg);
-                        inc_promoted_srv(1);
-                        return Ok((sg, 0));
-                    }
-                    return Ok(zeros(PromotedNull::Missed));
-                }
-                if let Some(&sg) = self.fed_pad_gpu_cache.get(&pad_key) {
-                    inc_promoted_srv(2);
-                    return Ok((sg, 0));
-                }
-                if let Some(copy) = crate::heapfeed::copy_holding(at, copy_len) {
-                    hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
-                    inc_promoted_srv(11);
-                    let Some(va) = list.card_srv_padded(copy, at, copy_len, need).filter(|&va| va != 0) else {
-                        return Ok(zeros(PromotedNull::Missed));
-                    };
-                    self.fed_pad_gpu_cache.insert(pad_key, va);
-                    return Ok((va, 0));
-                }
-                return Ok(zeros(PromotedNull::Missed));
+                return Ok(match self.short_fed_srv(list, at, len, max_bytes) {
+                    Some(gpu) => (gpu, 0),
+                    None => zeros(PromotedNull::Missed),
+                });
             }
         }
         // Fast path 2: per-list cache keyed by immutable descriptor `(i, generation, max_bytes)`.
@@ -10717,6 +10711,15 @@ impl State {
         seen_synced: &mut bool,
         steady_out: &mut bool,
     ) -> Option<u32> {
+        match args::mode() {
+            args::Mode::Off => {}
+            args::Mode::On => {
+                if let Some(first) = self.native_bundle(list, host, heap, staged_here, compute, bundle, kind, shifts_out, steady_out) {
+                    return Some(first);
+                }
+            }
+            args::Mode::Check => self.check_bundle(list, host, heap, heap_key, staged_here, compute, bundle, kind),
+        }
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
         let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
         let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
@@ -10760,6 +10763,21 @@ impl State {
             return None;
         }
         *shifts_out |= shifts;
+        let first = self.bundle_of(host, heap_key, kind, slots)?;
+        if *steady_out && let Some((scope, idx)) = pending && self.bundle_scope(list, heap_key) == Some(scope) {
+            self.bundle_records.insert(idx, bundle, records, first, shifts);
+        }
+        Some(first)
+    }
+
+    /// The first of consecutive slots that show what `slots` do.
+    fn bundle_of(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        kind: ResourceType,
+        slots: &mut [u32],
+    ) -> Option<u32> {
         // A register of the range the shader does not declare: a null view.
         if slots.contains(&u32::MAX) {
             let null = if kind == ResourceType::Uav {
@@ -10780,22 +10798,17 @@ impl State {
         }
         // Each slot already has the same list lifetime as an individual
         // promoted table. All readability/ownership work above still runs.
-        let first = if self.flags.bundle_runs
+        if self.flags.bundle_runs
             && let Some(first) = contiguous_bundle(slots)
         {
             inc_promoted_more(BUNDLE_HIT, 1);
-            first
-        } else {
-            self.finish_bundle(slots, heap_key, kind, |state, sources| {
-                let first = state.bundle_run(heap_key, host, sources.len() as u32)?;
-                host.copy_bundle(first, sources);
-                Some(first)
-            })?
-        };
-        if *steady_out && let Some((scope, idx)) = pending && self.bundle_scope(list, heap_key) == Some(scope) {
-            self.bundle_records.insert(idx, bundle, records, first, shifts);
+            return Some(first);
         }
-        Some(first)
+        self.finish_bundle(slots, heap_key, kind, |state, sources| {
+            let first = state.bundle_run(heap_key, host, sources.len() as u32)?;
+            host.copy_bundle(first, sources);
+            Some(first)
+        })
     }
 
     fn finish_bundle(
@@ -11486,10 +11499,14 @@ impl State {
         (base, slots): (u32, u32),
         moved: u64,
         made: &mut Vec<(u8, u32)>,
-    ) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, crate::slotwords::Why> {
+    ) -> Result<(D3D12_GPU_DESCRIPTOR_HANDLE, bool), crate::slotwords::Why> {
         use crate::slotwords::{self, Why};
         let view = slotwords::view(host, t.host.packed_shifts);
         let (mut fed, mut samplers) = (false, false);
+        // Entries with no number to be read here: the stage gets a list of its own
+        // ([`State::own_lists`]).
+        let mut own = native_args::OwnLists::default();
+        let from = made.len();
         for table_plan in &plan.tables {
             let slot = usize::from(table_plan.slot);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else {
@@ -11510,22 +11527,39 @@ impl State {
                 Described::Persistent(i) => (first, crate::tablefill::persistent_slots(i).ok_or(Why::Persistent)?),
                 _ => return Err(Why::Persistent),
             };
-            if !table_plan.halves.is_empty() {
+            if !table_plan.halves.is_empty()
+                && (matches!(described, Described::Persistent(_)) || !self.shown_as_they_are(table, count, &table_plan.half_dwords))
+            {
                 return Err(Why::Halves);
             }
             if table_plan.named.len() as u32 > count {
                 return Err(Why::Reach);
             }
             let global = if let Described::Persistent(i) = described { Some(i) } else { None };
+            let stands = match global {
+                Some(i) => 1 << 63 | crate::tablefill::writes(i),
+                None => self.promoted_stage_cache.transient_fill_gen & !(1 << 63),
+            };
+            own.table(table_plan.slot, first, table_plan.named.len() as u32);
             let mut one = |state: &mut Self, k: u32| {
                 let handle = table + u64::from(k) * 32;
                 let e = slotwords::entry(host, first + k, handle, moved, &state.live).ok_or(Why::NoEntry)?;
+                let takes_slot =
+                    || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                own.reads(k);
+                let mut without = |why: Why| {
+                    if slotwords::checks() || args::mode() != args::Mode::On {
+                        return Err(why);
+                    }
+                    own.without(k, handle, e.group, e.kind, takes_slot(), stands);
+                    Ok(())
+                };
                 match e.kind {
                     slotwords::NULL | slotwords::NULL_CONSTANTS => {}
                     slotwords::CONSTANTS => fed = true,
                     slotwords::BYTES => {
-                        if table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                            return Err(Why::OwnBytes);
+                        if takes_slot() {
+                            return without(Why::OwnBytes);
                         }
                         fed = true;
                     }
@@ -11539,7 +11573,9 @@ impl State {
                             slotwords::held(why, e.group, e.texture, handle);
                             why
                         };
-                        let n = crate::descriptor::stage::numbered_in(base, slots, e.word).ok_or_else(|| held(Why::Outside))?;
+                        let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.word) else {
+                            return without(held(Why::Outside));
+                        };
                         // Per-frame memory: the card's buffer is the only copy, for any use.
                         if e.framed {
                             fed = true;
@@ -11549,15 +11585,18 @@ impl State {
                         let ready = named
                             && (state.seen.ready(list, n, kind, e.texture).is_some()
                                 || e.group == 0 && !e.texture && state.seen.object_closed(n, handle));
-                        if !ready && !state.make_ready(list, kind, e.word, n, handle) {
-                            return Err(held(if named { Why::NotReady } else { Why::FirstUse }));
+                        if !ready
+                            && !state.make_ready(list, kind, e.word, n, handle)
+                            && !state.moved_and_ready(list, host, (base, slots), first + k, handle, moved, &e, kind)
+                        {
+                            return without(held(if named { Why::NotReady } else { Why::FirstUse }));
                         }
                     }
                     slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => slotwords::put(first + k, word),
                     kind => {
                         slotwords::held(Why::NotMade, e.group, false, handle);
                         slotwords::without(global, k, kind, handle);
-                        return Err(Why::NotMade);
+                        return without(Why::NotMade);
                     }
                 }
                 Ok(())
@@ -11578,6 +11617,10 @@ impl State {
                 }
                 one(self, k)?;
             }
+            // (Of a range of several views the stage names the first alone.)
+            for &k in &table_plan.halves {
+                one(self, k)?;
+            }
             made.push((table_plan.slot, first * 32));
         }
         let view = view.ok_or(Why::NoTwin)?;
@@ -11595,7 +11638,12 @@ impl State {
             let copy = crate::heapfeed::copy_holding(start, 16).ok_or(Why::NoHold)?;
             hold_fed_once(&mut self.fed_held, list, copy, start, 16, Who::TableSrv);
         }
-        Ok(host.gpu_handle(view))
+        if own.needed() {
+            made.truncate(from);
+            let lists = self.own_lists(list, host, (base, slots), t.host.packed_shifts, &own, made);
+            return lists.map(|view| (view, true)).ok_or(Why::NotMade);
+        }
+        Ok((host.gpu_handle(view), false))
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -11654,7 +11702,7 @@ impl State {
         {
             let from = made.len();
             match self.native_lists(list, t, plan, compute, (heap, host), region, now.moved, made) {
-                Ok(view) => {
+                Ok((view, _)) => {
                     crate::slotwords::took(None);
                     if !crate::slotwords::checks() {
                         return Some(view);
@@ -13776,9 +13824,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::native::drops::why("its pipeline is left out on request");
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::native::drops::why("a stage of the console's structure builder, which never runs");
             return false;
         }
         const DRAW: u32 = 0;
@@ -13792,7 +13842,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = crate::native::drops::why;
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
@@ -13804,6 +13854,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
+            crate::native::drops::why(crate::pipeline::missing(self.pipeline as This));
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -13896,7 +13947,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = crate::native::drops::why;
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);

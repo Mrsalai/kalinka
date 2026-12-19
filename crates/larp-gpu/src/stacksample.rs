@@ -1,7 +1,9 @@
 //! Stack sampler (`LARP_SAMPLE=<folder>`): where the translation threads
 //! and the submitting thread are, a thousand times a second, each with its
 //! callers. Every ten seconds the stacks go to `stacks-<n>.txt` with their
-//! counts, as offsets in their modules (`stacks.py` names them).
+//! counts, as offsets in their modules (`stacks.py` names them). The files
+//! name the modules with their full paths, so look at them before passing
+//! them on, and those of an earlier run in the same folder are written over.
 //!
 //! A thread is stopped only while its registers and the used part of its
 //! stack are copied. Nothing is allocated and no lock is taken in that

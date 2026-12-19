@@ -110,6 +110,7 @@ use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
+use crate::native::rt::{Index, Transform, Triangles};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -1028,7 +1029,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",
@@ -3685,7 +3685,7 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// Reads a `T` of title memory (VEH-guarded in-place copy first to avoid
 /// `ReadProcessMemory` kernel transitions in hot RT build jobs).
 #[inline]
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
@@ -3720,6 +3720,9 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level from the engine's rows: the instances, put in the list's upload memory when
+    /// the build is recorded ([`place_instances`]).
+    typed: Option<Arc<crate::native::rt::Structure>>,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -3738,6 +3741,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Those are where the title's CPU reads it, not the staging buffer it would copy it from.
+    read_back: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -3761,21 +3766,60 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         answer_off(list, count, descs as u64);
         return;
     }
+    if ready().is_none() {
+        return;
+    }
+    let order = |i| {
+        let d = descs as u64 + i * 80;
+        let dest = read::<u64>(d).unwrap_or(0);
+        let posts = if dest == 0 { Vec::new() } else { post_asks(d) };
+        Order { dest, scratch: read::<u64>(d + 0x28).unwrap_or(0), posts, read_back: false, inputs: Inputs::Console(d + 8), update: false }
+    };
+    build(list, (0..count).map(order).collect());
+}
+
+/// A structure to build: its description the console's, at an address, or the
+/// engine's own (`crate::native::rt`).
+pub(crate) enum Inputs {
+    Console(u64),
+    Typed(Arc<crate::native::rt::Structure>),
+}
+
+pub(crate) struct Order {
+    /// 0: nothing to build, but its scratch still ends the range before.
+    pub(crate) dest: u64,
+    pub(crate) scratch: u64,
+    pub(crate) posts: Vec<u64>,
+    /// `posts` are where the CPU reads the size.
+    pub(crate) read_back: bool,
+    pub(crate) inputs: Inputs,
+    /// An update, if the description does not say so itself.
+    pub(crate) update: bool,
+}
+
+/// Whether structures are built here at all.
+pub(crate) fn builds() -> bool {
+    !off() && ready().is_some()
+}
+
+/// Builds `orders` on the title's list `list`, as [`built`] says.
+pub(crate) fn build(list: usize, orders: Vec<Order>) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    // Every description's scratch address (+0x28): each build's range ends where the next of
-    // the call begins.
-    let scratches: smallvec::SmallVec<[u64; 16]> =
-        (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    // Each build's range of scratch ends where the next of the call begins.
+    let scratches: smallvec::SmallVec<[u64; 16]> = orders.iter().map(|o| o.scratch).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let keep_compaction = crate::vendor::policy().keep_blas_compaction;
     let mut jobs = Vec::new();
-    for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
-            job.posts = posts;
+    for (i, Order { dest, posts, read_back, inputs, update, .. }) in orders.into_iter().enumerate() {
+        if dest == 0 {
+            continue;
+        }
+        if let Some(mut job) = job(dest, &inputs) {
+            if update {
+                job.flags |= PERFORM_UPDATE;
+            }
+            (job.posts, job.read_back) = (posts, read_back);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3802,7 +3846,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
+            let Some(scratch) = title_scratch(scratches[i], &ordered_scratches, scratch_need) else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
@@ -3954,34 +3998,43 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         ready();
         return;
     }
+    // (the destination, its inputs)
+    let dests = (0..u64::from(count.min(4096))).filter_map(|i| {
+        let d = descs as u64 + i * 48;
+        read::<u64>(d).filter(|&a| a != 0).map(|dest| ((dest, Inputs::Console(d + 8)), (i, d)))
+    });
+    let (dests, at): (Vec<_>, Vec<_>) = dests.unzip();
+    rehydrate(list, dests, |job, k| {
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(job, at[k].1, cpu as u64, at[k].0);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (job, cpu, at[k]);
+    });
+}
+
+/// Full builds at `dests`, each shown to `seen` with its place in the call.
+fn rehydrate(list: usize, dests: Vec<(u64, Inputs)>, seen: impl Fn(&Job, usize)) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = cpu;
     let mut jobs = Vec::new();
-    // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
-        .filter_map(|i| {
-            let d = descs as u64 + i * 48;
-            read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
-        })
-        .collect();
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
-    let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
+    let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.0)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+    for (k, (dest, inputs)) in dests.iter().enumerate() {
+        if let Some(mut job) = job(*dest, inputs) {
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
-            #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
+            seen(&job, k);
             jobs.push(job);
         }
     }
     record(list, jobs, true);
+}
+
+/// Structures the engine has prebuilt ones for, built from its own records.
+pub(crate) fn rehydrate_typed(list: usize, dests: Vec<(u64, Inputs)>) {
+    rehydrate(list, dests, |_, _| {});
 }
 
 // Prebuilt compaction adapted from ka1qux's Clancy (0d66ded8f507).
@@ -4553,15 +4606,23 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
 }
 
-/// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
+/// The host form of `inputs` (the console's: D3D12's type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(dest: u64, inputs: &Inputs) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let typed = match inputs {
+        Inputs::Console(_) => None,
+        Inputs::Typed(s) => Some(s),
+    };
+    let head = match inputs {
+        Inputs::Console(at) => header(*at),
+        Inputs::Typed(s) => Ok(Header { top: s.top(), flags: s.flags, count: s.count(), descs: 0 }),
+    };
+    let Header { top, flags, count, descs: at } = match head {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -4575,6 +4636,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        typed: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         geom_sig: 0,
@@ -4582,12 +4644,23 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         reuse_slab: false,
         scratch: None,
         posts: Vec::new(),
+        read_back: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
         sources: Vec::new(),
     };
     if count == 0 {
+        return Some(job);
+    }
+    if let Some(s) = typed.filter(|_| top) {
+        // (the address is set when they are placed)
+        job.instances = Some((0, 0));
+        job.typed = Some(s.clone());
+        #[cfg(feature = "diagnostics")]
+        {
+            job.described = s.instance_words().to_vec();
+        }
         return Some(job);
     }
     if top {
@@ -4620,7 +4693,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     // local until all geometries pass validation.
     let mut copies = GeometryCopies::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        let of = match typed {
+            Some(s) => s.geometry(i as usize).ok_or(Refusal::Procedural).and_then(|t| described(t, 0)),
+            None => describe(at + i * 56, 0),
+        };
+        match of.and_then(|d| geometry(d, &mut copies)) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -4743,18 +4820,9 @@ fn header(at: u64) -> Result<Header, Refusal> {
 /// the title's side of it that the build reads buffers by.
 struct Described {
     desc: D3D12_RAYTRACING_GEOMETRY_DESC,
-    /// The title's index and vertex formats, the description's transform field (an address, or
-    /// at a prebuild a marker: 0 none, else one), index and vertex counts, index and vertex
-    /// buffers (title addresses), stride (the low 15 bits), corner swap (stride bit 15).
-    index_format: u32,
-    vertex_format: u32,
-    transform: u64,
-    indices: u32,
-    vertices: u32,
-    ib: u64,
-    vb: u64,
-    stride: u64,
-    swap: bool,
+    /// The title's side: its buffers (title addresses), formats and counts. At a prebuild the
+    /// transform is a marker: none, or one.
+    of: Triangles,
 }
 
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
@@ -4768,6 +4836,11 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    described(triangles(g)?, stand_in)
+}
+
+/// The console's geometry description at `g`, read.
+fn triangles(g: u64) -> Result<Triangles, Refusal> {
     // A procedural description need only expose the type. Once we
     // know this is a triangle, all 52 remaining bytes are required.
     if read::<u32>(g).ok_or(Refusal::Unreadable)? != 0 {
@@ -4780,10 +4853,26 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let ib = pair(ib_lo, ib_hi);
     let vb = pair(vb_lo, vb_hi);
     let stride_word = pair(stride_lo, stride_hi);
-    // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
-    // index buffer's triangles.
-    let stride = stride_word & 0x7FFF;
-    let swap = stride_word & 0x8000 != 0;
+    Ok(Triangles {
+        flags: flags & 3,
+        transform: if transform == 0 { Transform::None } else { Transform::At(transform) },
+        index: Index::of(index_format),
+        vertex_format,
+        indices,
+        vertices,
+        index_buffer: ib,
+        vertex_buffer: vb,
+        // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
+        // index buffer's triangles.
+        stride: stride_word as u32 & 0x7FFF,
+        swapped: stride_word & 0x8000 != 0,
+    })
+}
+
+/// [`describe`] of a geometry read, or made from the engine's row.
+fn described(of: Triangles, stand_in: u64) -> Result<Described, Refusal> {
+    let Triangles { flags, transform, index, vertex_format, indices, vertices, .. } = of;
+    let stride = u64::from(of.stride);
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     if vertices > 0 && stride % comp != 0 {
         return Err(Refusal::Alignment);
@@ -4791,24 +4880,25 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     // What the build reads: the decoded positions of format 16, else the title's vertices.
     let (vertex_host, stride_host) =
         if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
-    let (index_host, count_host) = match index_format {
-        0 => (DXGI_FORMAT_UNKNOWN, indices),
-        57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
-        53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
-        _ => return Err(Refusal::IndexFormat),
+    let (index_host, count_host) = match index {
+        Index::None => (DXGI_FORMAT_UNKNOWN, indices),
+        Index::Short => (DXGI_FORMAT_R16_UINT, indices),
+        Index::Long => (DXGI_FORMAT_R32_UINT, indices),
+        Index::Packed => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
+        Index::Other(_) => return Err(Refusal::IndexFormat),
     };
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: present(transform != 0),
+                Transform3x4: present(transform != Transform::None),
                 IndexFormat: index_host,
                 VertexFormat: vertex_host,
                 IndexCount: count_host,
                 VertexCount: vertices,
-                IndexBuffer: present(index_format != 0),
+                IndexBuffer: present(index != Index::None),
                 VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                     StartAddress: present(vertices > 0),
                     StrideInBytes: stride_host,
@@ -4816,7 +4906,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
             },
         },
     };
-    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+    Ok(Described { desc, of })
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
@@ -5134,18 +5224,31 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             );
         });
     }
+    let described = header(inputs).and_then(|h| {
+        let geometries = if h.top { 0 } else { u64::from(h.count.min(MOST_GEOMETRIES)) };
+        let of = (0..geometries).map(|i| describe(h.descs + i * 56, ready.empty_gpu).map(|d| d.desc));
+        Ok((of.collect::<Result<Vec<_>, _>>()?, h))
+    });
+    Some(sizes(ready, described))
+}
+
+/// [`prebuild`] of a structure described by the engine's rows.
+pub(crate) fn sizes_typed(s: &crate::native::rt::Structure) -> Option<[u64; 3]> {
+    let ready = ready().filter(|_| !off())?;
+    let geometries = if s.top() { 0 } else { s.count().min(MOST_GEOMETRIES) };
+    let of = (0..geometries as usize)
+        .map(|i| s.geometry(i).ok_or(Refusal::Procedural).and_then(|t| described(t, ready.empty_gpu)).map(|d| d.desc));
+    let head = Header { top: s.top(), flags: s.flags, count: s.count(), descs: 0 };
+    Some(sizes(ready, of.collect::<Result<Vec<_>, _>>().map(|of| (of, head))))
+}
+
+fn sizes(ready: &Ready, described: Result<(Vec<D3D12_RAYTRACING_GEOMETRY_DESC>, Header), Refusal>) -> [u64; 3] {
     let stand_in = ready.empty_gpu;
-    let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
-        }
+    let sized = described.map(|(geometries, h)| {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
-        Ok((h.top, h.top.then_some(h.count), info))
+        (h.top, h.top.then_some(h.count), info)
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -5160,25 +5263,25 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            [result, scratch, info.UpdateScratchDataSizeInBytes]
         }
         Err(r) => {
             r.zero();
-            Some([0; 3])
+            [0; 3]
         }
     }
 }
 
 type GeometryCopies = smallvec::SmallVec<[(Arc<crate::shadow::Shadow>, u64, u64); 4]>;
 
-/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
+/// A geometry in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
-    g: u64,
+    described: Described,
     copies: &mut GeometryCopies,
 ) -> Result<
     (
@@ -5190,8 +5293,9 @@ fn geometry(
     ),
     Refusal,
 > {
-    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+    let Described { mut desc, of } = described;
+    let Triangles { transform, index, vertex_format, indices, vertices, index_buffer: ib, vertex_buffer: vb, swapped: swap, .. } = of;
+    let stride = u64::from(of.stride);
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -5204,10 +5308,11 @@ fn geometry(
     };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
-    let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
-    } else {
-        None
+    let transform_bytes = match transform {
+        Transform::None => None,
+        Transform::At(at) => Some((at, read::<[u32; 12]>(at).ok_or(Refusal::Unreadable)?)),
+        // (no address of the title's to look at again)
+        Transform::Rows(rows) => Some((0, rows)),
     };
     // Vertex format 16, the console's quantised position ([`POSITIONS`]): its header, before
     // the vertex buffer, is read with the vertices from the same host copy.
@@ -5241,17 +5346,17 @@ fn geometry(
     } else {
         0
     };
-    let (index_gpu, decode) = match index_format {
-        0 => (0, None),
-        57 | 42 => {
-            let size = if index_format == 57 { 2 } else { 4 };
+    let (index_gpu, decode) = match index {
+        Index::None => (0, None),
+        Index::Short | Index::Long => {
+            let size = if index == Index::Short { 2 } else { 4 };
             let gpu = copy_of(ib, u64::from(indices) * size)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
             (gpu, None)
         }
-        // 53 ([`describe`] takes no other)
+        // Packed ([`describe`] takes no other)
         _ => {
             let len = crate::bvh::packed_indices(ib);
             if len == 0 {
@@ -5280,10 +5385,10 @@ fn geometry(
     let seen = Source {
         vertices_at: vb,
         indices_at: ib,
-        transform_at: transform,
+        transform_at: if let Transform::At(at) = transform { at } else { 0 },
         stride,
         vertex_format,
-        index_format,
+        index_format: index.format(),
         swap,
         vertices,
         indices,
@@ -5328,9 +5433,90 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
     #[cfg(feature = "diagnostics")]
     {
         let kept: Vec<(u64, [u32; 12])> =
-            jobs.iter().flat_map(|j| j.transforms.iter().map(|&(_, at, bytes)| (at, bytes))).collect();
+            jobs.iter().flat_map(|j| j.transforms.iter().map(|&(_, at, bytes)| (at, bytes))).filter(|t| t.0 != 0).collect();
         l.defer_host(move || transforms_checked(&kept));
     }
+}
+
+/// Puts the instances of the top levels made from the engine's rows ([`Job::typed`]) in `l`'s
+/// upload memory, where the pass that names their structures reads them. A job without such
+/// memory is taken out, as by [`place_transforms`].
+fn place_instances(l: &HostList, jobs: &mut Vec<Job>) {
+    jobs.retain_mut(|j| {
+        let Some(s) = j.typed.take() else { return true };
+        let words = s.instance_words();
+        let bytes = size_of_val(words);
+        let Some((gpu, data)) = l.scratch(bytes as u64) else {
+            C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+            discard(j.dest);
+            return false;
+        };
+        // SAFETY: `data` maps `bytes` of upload memory the list holds until it is reset.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data, bytes) };
+        j.instances = Some((gpu, 0));
+        true
+    });
+}
+
+/// Why [`console_structure`] has no answer: what it is, and where, and whether the build from
+/// the console's description goes wrong for it too.
+pub(crate) struct Unread {
+    pub(crate) what: &'static str,
+    pub(crate) at: u64,
+    pub(crate) why: &'static str,
+    pub(crate) not_built: bool,
+}
+
+/// Title memory at `at` where the CPU has it: a buffer's on the card may be given by the card's
+/// address.
+fn cpu_bytes(at: u64, to: &mut [u8]) -> bool {
+    let from = crate::pieces::cpu_side(at).map_or_else(|| crate::pieces::system(at).unwrap_or(at), |cpu| cpu as u64);
+    // (Memory that is the card's alone has the card's address for the CPU's, with nothing
+    // behind it.)
+    (from != at || !crate::pieces::holds(at, 1)) && crate::host::read_title(from as *const u8, to)
+}
+
+/// What the console's inputs at `inputs` say, as the engine's records are kept, for the
+/// comparison of the two (`LARP_NATIVE_RT=check`). `instances`: whether a top level's are read
+/// as well, which may lie in card memory the CPU reads slowly; else it has none.
+pub(crate) fn console_structure(inputs: u64, instances: bool) -> Result<crate::native::rt::Structure, Unread> {
+    use crate::native::rt::{Geometry, Structure};
+    let refused = |what, at, r: Refusal| Unread { what, at, why: r.name(), not_built: true };
+    let h = header(inputs).map_err(|r| refused("its head", inputs, r))?;
+    if h.top && !instances {
+        return Ok(Structure::of_instances(h.flags, Vec::new()));
+    }
+    if h.top {
+        let mut words = vec![[0u32; 16]; h.count as usize];
+        // SAFETY: plain data of that many bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 64) };
+        if !bytes.is_empty() && !cpu_bytes(h.descs, bytes) {
+            // The build has them from the buffer's copy on the card ([`job`]).
+            let len = bytes.len() as u64;
+            let not_built = crate::shadow::find(h.descs, len).is_none_or(|c| c.left(h.descs) < len);
+            return Err(Unread { what: "its instances", at: h.descs, why: "not readable by the CPU", not_built });
+        }
+        return Ok(Structure::of_instances(h.flags, words));
+    }
+    let geometries = (0..u64::from(h.count.min(MOST_GEOMETRIES))).map(|i| match triangles(h.descs + i * 56) {
+        Ok(mut t) => {
+            if let Transform::At(at) = t.transform {
+                let mut rows = [0u8; 48];
+                // The build reads it where it is ([`geometry`]), so it refuses one at the
+                // card's address, even if the CPU has it elsewhere.
+                if read::<[u32; 12]>(at).is_none() || !cpu_bytes(at, &mut rows) {
+                    return Err(refused("a transform", at, Refusal::Unreadable));
+                }
+                t.transform = Transform::Rows(std::array::from_fn(|i| {
+                    u32::from_le_bytes([rows[4 * i], rows[4 * i + 1], rows[4 * i + 2], rows[4 * i + 3]])
+                }));
+            }
+            Ok(Geometry::Triangles(t))
+        }
+        Err(Refusal::Procedural) => Ok(Geometry::Boxes),
+        Err(r) => Err(refused("a geometry", h.descs + i * 56, r)),
+    });
+    Ok(Structure::of_geometries(h.flags, geometries.collect::<Result<_, _>>()?))
 }
 
 /// The transforms' check (diagnostics builds), at the
@@ -5649,6 +5835,7 @@ fn record_jobs(
         compact_prebuilt(l, &l4);
     }
     place_transforms(l, &mut jobs);
+    place_instances(l, &mut jobs);
     if jobs.is_empty() {
         return false;
     }
@@ -6486,6 +6673,14 @@ fn give_sizes(
             continue;
         };
         for &dest in &job.posts {
+            // As [`size_copied`] puts it there.
+            if job.read_back {
+                let from = post.data as usize + 8 * slot.index as usize;
+                l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
+                l.hold(Box::new(post.clone()));
+                C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // In the card's own memory (`crate::pieces::make_card`): the card
             // puts it there, and the title's copy of it finds it there.
             if crate::pieces::holds(dest, 8) {
@@ -9472,7 +9667,7 @@ mod cpu_overhaul_tests {
 
     #[test]
     fn guarded_rt_inputs_preserve_unaligned_fields_and_refusals() {
-        use super::{Refusal, describe, header};
+        use super::{Index, Refusal, Transform, describe, header};
 
         let mut bytes = [0u8; 57];
         let at = bytes[1..].as_ptr() as u64;
@@ -9491,9 +9686,10 @@ mod cpu_overhaul_tests {
         assert!(matches!(describe(at, 0), Err(Refusal::Procedural)));
         store(&[0, 7, 0x11, 0x12, 53, 16, 11, 17, 0x21, 0x22, 0x31, 0x32, 0x800c, 0xff]);
         let g = describe(at, 256).unwrap();
-        assert_eq!((g.transform, g.ib, g.vb), (0x12_0000_0011, 0x22_0000_0021, 0x32_0000_0031));
-        assert_eq!((g.index_format, g.vertex_format, g.indices, g.vertices), (53, 16, 11, 17));
-        assert_eq!((g.stride, g.swap), (12, true));
+        let of = g.of;
+        assert_eq!((of.transform, of.index_buffer, of.vertex_buffer), (Transform::At(0x12_0000_0011), 0x22_0000_0021, 0x32_0000_0031));
+        assert_eq!((of.index, of.vertex_format, of.indices, of.vertices), (Index::Packed, 16, 11, 17));
+        assert_eq!((of.stride, of.swapped), (12, true));
         assert_eq!(g.desc.Flags.0, 3);
         // SAFETY: describe returned a triangle description.
         let t = unsafe { g.desc.Anonymous.Triangles };

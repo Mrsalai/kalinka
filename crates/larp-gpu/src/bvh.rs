@@ -189,6 +189,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    crate::native::rt::compare(descs as u64, count, 80);
     crate::rt::built(list, count, descs);
 }
 
@@ -198,6 +199,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    crate::native::rt::compare(descs as u64, count, 48);
     crate::rt::rehydrated(list, count, descs, cpu);
     0
 }
@@ -207,6 +209,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    crate::native::rt::compare_copy(dest, source, mode);
     crate::rt::copied(list, dest, source, mode);
 }
 

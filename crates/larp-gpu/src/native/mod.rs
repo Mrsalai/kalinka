@@ -20,11 +20,21 @@
 pub(crate) mod address;
 pub(crate) mod args;
 pub mod frameviews;
+pub(crate) mod drops;
 pub(crate) mod needs;
+pub mod texture;
+pub mod view;
+pub mod omm;
+pub mod rt;
 
 /// What the engine's dispatches become.
 pub mod compute {
     pub use crate::list::thin::packet::{Packet, Run};
+}
+
+/// What the engine's draws become.
+pub mod graphics {
+    pub use crate::list::thin::packet::{Draw, Fixed, Packet};
 }
 
 use std::collections::BTreeMap;
@@ -125,9 +135,13 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 
 /// Called with the frame line, says it every thirty seconds.
 pub(crate) fn report() {
+    drops::report();
     needs::report();
     args::report();
     frameviews::report();
+    view::report();
+    texture::report();
+    rt::report();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if level() == 0 {
         return;

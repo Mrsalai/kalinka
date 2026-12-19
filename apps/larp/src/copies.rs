@@ -242,7 +242,7 @@ fn rows(row: u32, height: u32, depth: u32) -> (u64, u64) {
     (pitch, u64::from(depth).wrapping_mul(pitch).wrapping_mul(u64::from(height)))
 }
 
-impl Out {
+impl Out<'_> {
     unsafe fn buffer(&mut self, to: usize, at: u64, from: usize, first: u64, bytes: u64) {
         match &mut self.noted {
             Some(n) => n.push(Call::Other("copy_buffer_region", vec![to as u64, at, from as u64, first, bytes])),
@@ -387,7 +387,7 @@ unsafe fn copy(holder: usize, to: End, from: End, out: &mut Out) {
     }
 }
 
-impl Out {
+impl Out<'_> {
     unsafe fn resource(&mut self, to: usize, from: usize) {
         match &mut self.noted {
             Some(n) => n.push(Call::Other("copy_resource_x", vec![to as u64, from as u64, 0])),
@@ -461,8 +461,8 @@ pub(crate) fn as_planned(planned: &[Call], made: &[Call]) -> bool {
 
 /// Ours with `ours`, or the engine's with `original` and compared.
 unsafe fn either(which: usize, ours: impl FnOnce(&mut Out), original: impl FnOnce(usize)) {
-    let mut out = Out { list: 0, noted: None };
-    if WAY.load(Relaxed) == 1 {
+    let mut out = Out::to(0);
+    if WAY.load(Relaxed) != 2 {
         return ours(&mut out);
     }
     out.noted = Some(Vec::new());
@@ -550,7 +550,7 @@ extern "system" fn on_bind_heaps(holder: usize) {
 }
 
 /// Replaces them in the image at `base`, the build `crate::graphics` knows:
-/// for real (1) or compared. Call before the title runs.
+/// compared (2) or for real. Call before the title runs.
 pub fn install(base: usize, way: u8) {
     WAY.store(way, Relaxed);
     /// push r15, r14, r13, r12
@@ -596,10 +596,10 @@ mod tests {
                 }
                 let (mask, depth, stencil) = (dice.roll(32), dice.roll(2) as u8, dice.roll(2) as u8);
                 let theirs: extern "system" fn(usize, u32, u8, u8) = std::mem::transmute(BASE + 0x50A_5EB0);
-                let mut planned = Out { list: 0, noted: Some(Vec::new()) };
+                let mut planned = Out::noting();
                 clear(c, mask, depth, stencil, &mut planned);
                 let calls = same(&mut w, &(case, mask, depth, stencil), || theirs(c, mask, depth, stencil), || {
-                    clear(c, mask, depth, stencil, &mut Out { list: 0, noted: None });
+                    clear(c, mask, depth, stencil, &mut Out::to(0));
                 });
                 let clears: Vec<_> = calls.iter().filter(|c| matches!(c.0, 0x198 | 0x1A0)).map(|c| c.1.clone()).collect();
                 let noted: Vec<_> = planned.noted.unwrap().into_iter().map(|c| if let Call::Other(_, w) = c { w } else { vec![] }).collect();
@@ -689,10 +689,10 @@ mod tests {
                     put(from + 0x10, 16 * u64::from(1 + dice.roll(64)));
                 }
                 let theirs: extern "system" fn(usize, usize, usize) = std::mem::transmute(BASE + 0x4F_4210);
-                let mut planned = Out { list: 0, noted: Some(Vec::new()) };
+                let mut planned = Out::noting();
                 copy(holder, End(to), End(from), &mut planned);
                 let calls = same(&mut w, &(case, kind), || theirs(holder, to, from), || {
-                    copy(holder, End(to), End(from), &mut Out { list: 0, noted: None });
+                    copy(holder, End(to), End(from), &mut Out::to(0));
                 });
                 let calls: Vec<_> = calls.into_iter().filter(|c| c.0 != 0x490).collect();
                 let made: Vec<_> = calls.iter().map(|c| {
@@ -738,7 +738,7 @@ mod tests {
                 let index = dice.roll(32);
                 let theirs: extern "system" fn(usize, usize, u32) = std::mem::transmute(BASE + 0x4F5_5040);
                 let calls = same(&mut w, &case, || theirs(c, queries, index), || {
-                    begin_query(c, queries, index, &mut Out { list: 0, noted: None });
+                    begin_query(c, queries, index, &mut Out::to(0));
                 });
                 seen[0] += calls.len();
 
@@ -756,7 +756,7 @@ mod tests {
                 }
                 let theirs: extern "system" fn(usize) = std::mem::transmute(BASE + 0x4E4_CA80);
                 let calls = same(&mut w, &case, || theirs(c + HOLDER), || {
-                    bind_heaps(c + HOLDER, &mut Out { list: 0, noted: None });
+                    bind_heaps(c + HOLDER, &mut Out::to(0));
                 });
                 seen[1] += calls.len();
             }

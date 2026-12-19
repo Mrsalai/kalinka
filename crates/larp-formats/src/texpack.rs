@@ -16,6 +16,9 @@ const MAGIC: [u8; 8] = *b"VODKATXP";
 pub const FORMAT: u32 = 1;
 pub const HEADER: usize = 128;
 const TEXTURE: usize = 24;
+/// A unit's most unpacked bytes: what DirectStorage unpacks in one request
+/// with the loader's staging memory. (The largest made is 16 MiB.)
+pub const MOST: u32 = 128 << 20;
 const UNIT: usize = 24;
 
 /// One level's place in a unit.
@@ -195,10 +198,10 @@ impl Pack {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        // Every unit lies between the header and the index, and every
-        // texture's units among them.
+        // Every unit lies between the header and the index and is no larger
+        // than a loader takes, and every texture's units are among them.
         let end = u64_at(h, 72)?;
-        let inside = |u: &Unit| u.at >= HEADER as u64 && u.at.checked_add(u64::from(u.packed)).is_some_and(|e| e <= end);
+        let inside = |u: &Unit| u.size <= MOST && u.at >= HEADER as u64 && u.at.checked_add(u64::from(u.packed)).is_some_and(|e| e <= end);
         let among = |t: &Texture| t.first.checked_add(t.units).is_some_and(|e| e as usize <= units.len());
         if !units.iter().all(inside) || !textures.iter().all(among) {
             return None;
@@ -250,13 +253,15 @@ mod tests {
         assert_eq!(back.units_of(back.texture_at(0x5000).unwrap()), &pack.units[1..]);
         index[30] ^= 1;
         assert!(Pack::decode(&h, &index, crc).is_none());
-        // A unit outside the data, or a texture's units past the last one.
-        for wrong in 0..4 {
+        // A unit outside the data or too large, or a texture's units past the
+        // last one.
+        for wrong in 0..5 {
             let mut pack = Pack { source: pack.source, textures: pack.textures.clone(), units: pack.units.clone() };
             match wrong {
                 0 => pack.units[0].at = 64,
                 1 => pack.units[1].packed = 12,
                 2 => pack.units[1].at = u64::MAX - 3,
+                3 => pack.units[0].size = MOST + 1,
                 _ => pack.textures[1].units = 2,
             }
             let (index, h) = pack.encode(149, crc);

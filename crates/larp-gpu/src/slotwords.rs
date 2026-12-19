@@ -12,19 +12,21 @@
 //! never changes, and in the PC's memory with what each number is.
 //! `LARP_NATIVE_BIND=compute|all` binds from it where every entry a stage
 //! reads has a number and nothing left to do ([`Why`] counts the others,
-//! which go the old way). `LARP_NATIVE_CHECK=1` makes the old lists too,
+//! which go the old way); so does `LARP_NATIVE_ARGS` where it is not given.
+//! `LARP_NATIVE_CHECK=1` makes the old lists too,
 //! binds those and compares. [`compare`] holds each list `crate::draw`
 //! makes of a transient table against the twin, by kind.
 
 use std::fmt::Write;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst, fence};
 use std::time::Instant;
 
 use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
 
 use crate::descriptor::DecodedRecord;
 use crate::descriptor::host::HostHeap;
+use crate::native::args;
 
 /// What a number is, in both lists; the last four only natively.
 const KINDS: [&str; 9] =
@@ -65,11 +67,17 @@ pub fn on() -> bool {
 /// Which binds go by the twin: `[compute, graphics]`.
 fn switches() -> [bool; 2] {
     static ON: OnceLock<[bool; 2]> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_NATIVE_BIND").as_deref().map(str::trim) {
-        Ok("compute") => [true, false],
-        Ok("all") => [true, true],
-        _ => [false, false],
-    })
+    *ON.get_or_init(|| switched(std::env::var("LARP_NATIVE_BIND").ok().as_deref(), args::mode() != args::Mode::Off))
+}
+
+/// By `LARP_NATIVE_BIND` where it is given, else with the native arguments.
+fn switched(asked: Option<&str>, with: bool) -> [bool; 2] {
+    match asked.map(str::trim) {
+        Some("compute") => [true, false],
+        Some("all") => [true, true],
+        None | Some("") => [with; 2],
+        _ => [false; 2],
+    }
 }
 
 #[inline]
@@ -118,11 +126,12 @@ pub(crate) fn constants_slot(host: &HostHeap, buffer: &windows::Win32::Graphics:
 const CONSTANT_SLOTS: usize = 4096;
 static CONSTANTS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the old lists are made beside and compared (`LARP_NATIVE_CHECK=1`).
+/// Whether the old lists are made beside and compared (`LARP_NATIVE_CHECK=1`,
+/// or the check of the native arguments).
 #[inline]
 pub(crate) fn checks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_NATIVE_CHECK").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| args::mode() == args::Mode::Check || std::env::var("LARP_NATIVE_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether the title's fills are to tell ([`filled`], [`global_filled`]).
@@ -159,11 +168,36 @@ static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// A stage bound from the twin with the rest of its dispatch.
+pub(crate) fn took_whole() {
+    count_here(1, 0, 0);
+}
+
+/// The same for the report of the native arguments, by [`Why`].
+static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
 pub(crate) fn took(left: Option<Why>) {
+    if args::mode() != args::Mode::Off {
+        args::took(args::Kind::Lists, left.is_none());
+        if let Some(why) = left {
+            REFUSED[why as usize].fetch_add(1, Relaxed);
+        }
+    }
     match left {
         None => count_here(1, 0, 0),
         Some(why) => _ = LEFT[why as usize].fetch_add(1, Relaxed),
     }
+}
+
+/// Stages refused since it was last asked, by why.
+pub(crate) fn refused() -> String {
+    REFUSED.iter().zip(WHYS).fold(String::new(), |mut line, (n, why)| {
+        match n.swap(0, Relaxed) {
+            0 => {}
+            n => _ = write!(line, " [{why}: {n}]"),
+        }
+        line
+    })
 }
 
 /// The twin in the card's memory: its mapping, the slot of the view over it
@@ -346,25 +380,82 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
             flags = if taken.is_texture() { TEXTURE } else { 0 } | if framed { FRAMED } else { 0 };
         }
         let now = pack(kind, word, flags, (slot >> 37 & 3) as usize, moved);
-        if word != slot as u32 || kind != kind_of(slot) {
-            AGAIN.fetch_add(1, Relaxed);
-            let card = CARD.get()?.as_ref()?;
-            // SAFETY: an entry of the mapped twin and of its second half.
-            unsafe {
-                (card.data as *mut u32).add(index as usize).write_volatile(word);
-                (card.data as *mut u32).add(card.slots + index as usize).write_volatile(packed(host, kind, word));
+        // (A fill, or another bind, that stored a number meanwhile knew a record as new or newer.)
+        match at.compare_exchange(slot, now, AcqRel, Acquire) {
+            Err(theirs) => slot = theirs,
+            Ok(_) => {
+                if word != slot as u32 || kind != kind_of(slot) {
+                    AGAIN.fetch_add(1, Relaxed);
+                    let card = CARD.get()?.as_ref()?;
+                    follow(now, |n| {
+                        let word = n as u32;
+                        // SAFETY: an entry of the mapped twin and of its second half.
+                        unsafe {
+                            (card.data as *mut u32).add(index as usize).write_volatile(word);
+                            (card.data as *mut u32).add(card.slots + index as usize).write_volatile(packed(host, kind_of(n), word));
+                        }
+                        fence(SeqCst);
+                        at.load(Acquire)
+                    });
+                }
+                slot = now;
             }
         }
-        at.store(now, Release);
-        slot = now;
     }
     let (kind, word) = (kind_of(slot), slot as u32);
     Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, group: (slot >> 37 & 3) as u32 })
 }
 
+/// Writes `number` for the card by `write`, which says what is kept there
+/// then, until that is what it wrote: a fill stores its number before it writes
+/// it, and an older one must not come to lie over it.
+fn follow(mut number: u64, mut write: impl FnMut(u64) -> u64) {
+    loop {
+        let kept = write(number);
+        if kept as u32 == number as u32 {
+            return;
+        }
+        number = kept;
+    }
+}
+
+/// The number kept at slot `index`, as a shader reads it.
+pub(crate) fn word(host: &HostHeap, index: u32, shifts: bool) -> Option<u32> {
+    let slot = TWIN.get()?.get(index as usize)?.load(Acquire);
+    let word = slot as u32;
+    Some(if shifts { packed(host, kind_of(slot), word) } else { word })
+}
+
+/// Entries of lists bound by number that had none and were found in their
+/// records, by what the number kept there was.
+static OTHERS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The stages that had such entries.
+static OWN_LISTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn own_list(kinds: impl Iterator<Item = usize>) {
+    OWN_LISTS.fetch_add(1, Relaxed);
+    kinds.for_each(|kind| _ = OTHERS[kind].fetch_add(1, Relaxed));
+}
+
+/// Of those since it was last asked; nothing if there were none.
+pub(crate) fn own_lists() -> Option<String> {
+    let mut line = match OWN_LISTS.swap(0, Relaxed) {
+        0 => return None,
+        n => format!("{n} stages, their entries:"),
+    };
+    for (n, kind) in OTHERS.iter().zip(KINDS) {
+        match n.swap(0, Relaxed) {
+            0 => {}
+            n => _ = write!(line, " [{kind}: {n}]"),
+        }
+    }
+    Some(line)
+}
+
 /// The list the old way made for a table bound from slot `first` of the
 /// twin, over the entries the stage names (`bits`).
 pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[u32], bits: &[u64]) {
+    let mut wrong = false;
     for (at, &word) in words.iter().enumerate() {
         if bits.get(at / 64).is_none_or(|b| b & 1 << (at % 64) == 0) {
             continue;
@@ -404,6 +495,7 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
                 continue;
             }
         }
+        wrong = true;
         if CHECKED[1].fetch_add(1, Relaxed) < 24 {
             let record = first.map_or([0; 4], |f| crate::descriptor::record_words(START.load(Relaxed) + (u64::from(f) + at as u64) * 32));
             let staged = match crate::descriptor::record_from_words(record) {
@@ -418,6 +510,9 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
                 host.slot_shape(slot as u32), host.slot_shape(word & 0x0FFF_FFFF)
             );
         }
+    }
+    if wrong && args::mode() != args::Mode::Off {
+        args::wrong(args::Kind::Lists);
     }
 }
 
@@ -533,6 +628,8 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     };
     // (What an earlier table left at slots this one has no entry for.)
     (0..places.len()).for_each(|k| keep(k, None));
+    // (Before any length: [`place`] sees a place that changes under it.)
+    fence(Release);
     let mut words: smallvec::SmallVec<[u32; 64]> = smallvec::smallvec![f.null; all];
     let mut shifted = words.clone();
     let mut at = layout + crate::flushlog::ENTRIES;
@@ -587,9 +684,11 @@ pub(crate) fn index_of(handle: u64) -> Option<u32> {
 /// Where the entry at slot `index` lies on the card, as its fill knew.
 #[inline]
 pub(crate) fn place(index: u32) -> Option<crate::native::args::Place> {
-    let [va, len] = FIXED.get()?.places.get(index as usize)?;
-    let va = va.load(Acquire);
-    crate::native::args::At::unpack([va, len.load(Relaxed)])
+    let [at, len] = FIXED.get()?.places.get(index as usize)?;
+    let va = at.load(Acquire);
+    let len = len.load(Acquire);
+    // A fill of these slots meanwhile: its address may not go with that length.
+    (at.load(Relaxed) == va).then(|| crate::native::args::At::unpack([va, len]))?
 }
 
 /// What every fill reads and nothing writes once made, on lines of its own:
@@ -769,6 +868,39 @@ pub(crate) fn report(frames: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fill stores its number and writes it while an older one is being
+    /// written: the last one written is the one kept.
+    #[test]
+    fn an_older_number_never_stays_over_a_fills() {
+        let (mut kept, mut card) = (5u64, 0u64);
+        let mut writes = 0;
+        follow(5, |n| {
+            writes += 1;
+            if writes == 1 {
+                // (The fill's own write for the card, which this one lands on.)
+                kept = 9;
+            }
+            card = n;
+            kept
+        });
+        assert_eq!((card, writes), (9, 2));
+        follow(9, |n| {
+            card = n;
+            kept
+        });
+        assert_eq!(card, 9);
+    }
+
+    #[test]
+    fn lists_go_with_the_arguments_unless_said_otherwise() {
+        for with in [false, true] {
+            assert_eq!(switched(None, with), [with; 2]);
+            assert_eq!(switched(Some("compute"), with), [true, false]);
+            assert_eq!(switched(Some(" all "), with), [true, true]);
+            assert_eq!(switched(Some("0"), with), [false, false], "off for itself, to tell the two apart");
+        }
+    }
 
     #[test]
     fn a_per_frame_view_is_asked_for_again_once_its_set_has_ended() {

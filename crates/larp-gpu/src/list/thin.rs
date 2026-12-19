@@ -474,7 +474,7 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.most != 0 {
-            if op == COMPUTE {
+            if matches!(op, COMPUTE | GRAPHICS) {
                 // (Its calls, in the same words.)
                 self.carry.note(&self.words[at + 1 + packet::HEAD..]);
             } else if carry::stays(op) {
@@ -1430,6 +1430,7 @@ const fn runs(op: u64) -> bool {
         || op == Plain::DISPATCH_MESH_X as u64
         || op == Plain::EXECUTE_INDIRECT as u64
         || op == COMPUTE
+        || op == GRAPHICS
 }
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
@@ -2759,6 +2760,8 @@ const ROOT_VIEW: u64 = after(18);
 const PHASE: u64 = after(22);
 /// A dispatch with all that was set for it ([`packet`]).
 const COMPUTE: u64 = after(23);
+/// A draw with all that was set for it ([`packet`]).
+const GRAPHICS: u64 = after(24);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2788,6 +2791,9 @@ fn name_of(op: u64) -> &'static str {
     ];
     if op == COMPUTE {
         return "compute packet";
+    }
+    if op == GRAPHICS {
+        return "draw packet";
     }
     let op = op as usize;
     PLAIN_NAMES.get(op).or_else(|| OTHER.get(op.wrapping_sub(Plain::END as usize))).copied().unwrap_or("?")
@@ -3443,6 +3449,11 @@ fn translate_run<'a>(
                 let _zone = larp_tracy::zone_fine!("list: compute packet");
                 packet::play(back, w, counts);
             }
+            GRAPHICS => {
+                let _zone = larp_tracy::zone_fine!("list: draw packet");
+                counts.draws += 1;
+                packet::play_draw(back, w);
+            }
             plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
                 super::execute_indirect_back(
@@ -3455,48 +3466,10 @@ fn translate_run<'a>(
                     word(w, 5),
                 );
             }
-            VERTEX_BUFFERS => {
-                let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-                let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
-                if w[1] == 0 {
-                    super::with_back_state(back, |_, s| s.clear_vertex_buffers(start, count));
-                } else {
-                    let views = at_slice::<VertexView>(w, 2, count as usize);
-                    super::with_back_state(back, |_, s| s.set_vertex_buffers(start, views));
-                }
-            }
-            INDEX_BUFFER => {
-                let _zone = larp_tracy::zone_fine!("list: index buffer");
-                let view = at_slice::<IndexView>(w, 1, n).first();
-                super::with_back_state(back, |_, s| s.set_index_buffer(view));
-            }
-            plain_op::TOPOLOGY => {
-                let topology = word(w, 0) as u32;
-                super::with_back_state(back, |host, s| s.set_topology(host, topology));
-            }
-            VIEWPORTS => {
-                let items = at_slice::<D3D12_VIEWPORT>(w, 1, n);
-                super::with_back_state(back, |host, s| s.set_viewports(host, items));
-            }
-            SCISSORS => {
-                let items = at_slice::<RECT>(w, 1, n);
-                super::with_back_state(back, |host, s| s.set_scissors(host, items));
-            }
-            plain_op::STENCIL_REF => {
-                let reference = word(w, 0) as u32;
-                super::with_back_state(back, |host, s| s.set_stencil_ref(host, reference));
-            }
-            BLEND_FACTOR => {
-                let factor = at_slice::<[f32; 4]>(w, 1, n).first();
-                super::with_back_state(back, |host, s| s.set_blend_factor(host, factor));
-            }
-            plain_op::DEPTH_BOUNDS => {
-                let (min, max) = (f32::unword(word(w, 0)), f32::unword(word(w, 1)));
-                super::with_back_state(back, |host, s| s.set_depth_bounds(host, min, max));
-            }
-            plain_op::QUAD_MASK => {
-                let mask = word(w, 0);
-                super::with_back_state(back, |_, s| s.set_quad_mask(mask));
+            VERTEX_BUFFERS | INDEX_BUFFER | VIEWPORTS | SCISSORS | BLEND_FACTOR | plain_op::TOPOLOGY
+            | plain_op::STENCIL_REF | plain_op::DEPTH_BOUNDS | plain_op::QUAD_MASK => {
+                let _zone = larp_tracy::zone_fine!("list: draw state");
+                super::with_back_state(back, |host, s| packet::set_drawn(host, s, op, w));
             }
             HEAPS => {
                 let items = at_slice::<This>(w, 1, n);
