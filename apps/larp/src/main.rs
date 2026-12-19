@@ -14,6 +14,7 @@ mod drawstate;
 mod flush;
 mod graphics;
 mod listsync;
+mod raytracing;
 mod matcb;
 mod heap_events;
 mod hooks;

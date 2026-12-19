@@ -320,6 +320,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::flush::install(&hash, image.base());
     crate::compute::install(&hash, image.base());
+    crate::raytracing::install(&hash, image.base());
     crate::graphics::install(&hash, image.base());
     crate::flush::install_ledger(&hash, image.base());
     crate::matcb::install(&hash, image.base());
