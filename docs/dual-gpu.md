@@ -1,6 +1,6 @@
 # Dual GPU on Windows
 
-This experimental branch builds on [skuza's VODKA v0.7.7](https://github.com/skuza-oss/VODKA/tree/v0.7.7). One NVIDIA GPU renders the game. D3D12 shared buffers and fences transfer the image and, when needed, depth and motion vectors to the GPU driving the monitor. That GPU handles presentation, optional openNR and supported frame generation. The cards keep separate VRAM budgets.
+This experimental branch builds on [skuza's VODKA v0.8.1](https://github.com/skuza-oss/VODKA/tree/v0.8.1). One NVIDIA GPU renders the game. D3D12 shared buffers and fences transfer the image and, when needed, depth and motion vectors to the GPU driving the monitor. That GPU handles presentation, optional openNR and supported frame generation. The cards keep separate VRAM budgets.
 
 ## Build a portable copy
 
@@ -16,7 +16,7 @@ Extract the portable ZIP from `dist` into a separate writable folder. Before ope
 
 ## Assign the cards
 
-Open **Settings** and find **Dual GPU (Experimental)** in the graphics settings.
+Open **Settings** and find **Dual GPU (Experimental)** under **Graphics → Experimental**.
 
 | Mode | Behavior |
 | --- | --- |
@@ -27,7 +27,7 @@ Open **Settings** and find **Dual GPU (Experimental)** in the graphics settings.
 Start with frame generation and neural rendering off. In the log, check for two distinct adapters and `dual GPU: submitted frame to display`. Confirm that the image looks correct before enabling optional features one at a time.
 
 - **Neural rendering** requires an upscaler and the compatible runtime. Start at 25% model resolution. In gameplay, look for `the first frame was evaluated` followed by `guides=true neural=true`. Menus may lack depth and motion vectors.
-- **DLSS INT8 frame generation** requires the INT8 and Streamline runtimes. Choose an INT8 mode, DLSS as frame generator and a multiplier. Check `presented_each` over several samples. The rendered frame rate alone does not measure output FPS. MFG Unlocker, XeSS frame generation and Frame Warp are disabled on this path.
+- **DLSS INT8 frame generation** requires the INT8 and Streamline runtimes. Choose an INT8 mode, DLSS as frame generator and a multiplier. Check `presented_each` over several samples. Press F9 to compare displayed FPS with rendered FPS. F10 lists the frame generator available for this session. Switching between the DLSS INT8 and FSR paths requires changing the INT8 setting and restarting. MFG Unlocker, XeSS frame generation and Frame Warp are disabled on this path.
 
 If the log says `Previous NR session was interrupted`, VODKA skips neural rendering for that run. Exit normally and retry on the next launch with the setting enabled. If GPU hangs recur, disable the optional features and compare with single-GPU mode. Keep the crash guard enabled.
 
@@ -49,4 +49,4 @@ cargo test --locked -p larp-gpu --lib dual_gpu_pixels -- --ignored --nocapture
 
 ## Validation and limits
 
-Two RTX 3090 cards connected over PCIe without NVLink passed the transfer test at 3440 × 1440 and three smaller sizes. In separate checks, openNR processed frames and INT8 frame generation reported up to three generated frames per rendered frame. A GPU hang occurred during a run with both features enabled. The cause remains unknown. Mixed models and other drivers remain unverified. Transfer overhead can reduce the base frame rate.
+Two RTX 3090 cards connected over PCIe without NVLink passed the transfer test at 3440 × 1440 and three smaller sizes. During earlier 0.7.7 tests, openNR processed frames and INT8 frame generation reported up to three generated frames per rendered frame. A GPU hang occurred during a run with both features enabled. The cause remains unknown. Mixed models and other drivers remain unverified. Transfer overhead can reduce the base frame rate.

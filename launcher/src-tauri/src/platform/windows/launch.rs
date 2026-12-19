@@ -70,6 +70,10 @@ impl LaunchContext {
             }),
         }
     }
+    pub(crate) fn uses_dual_gpu(&self) -> bool {
+        self.dual_gpu_pci.is_some()
+    }
+
     pub(crate) fn child(&self, c: &Config, root: &Path, kind: Kind) -> Command {
         let mut cmd = command(&c.paths.larp_exe);
         cmd.current_dir(root);
