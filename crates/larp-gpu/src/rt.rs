@@ -1029,7 +1029,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",
@@ -5441,32 +5440,65 @@ fn place_instances(l: &HostList, jobs: &mut Vec<Job>) {
     });
 }
 
+/// Why [`console_structure`] has no answer: what it is, and where, and whether the build from
+/// the console's description goes wrong for it too.
+pub(crate) struct Unread {
+    pub(crate) what: &'static str,
+    pub(crate) at: u64,
+    pub(crate) why: &'static str,
+    pub(crate) not_built: bool,
+}
+
+/// Title memory at `at` where the CPU has it: a buffer's on the card may be given by the card's
+/// address.
+fn cpu_bytes(at: u64, to: &mut [u8]) -> bool {
+    let from = crate::pieces::cpu_side(at).map_or_else(|| crate::pieces::system(at).unwrap_or(at), |cpu| cpu as u64);
+    // (Memory that is the card's alone has the card's address for the CPU's, with nothing
+    // behind it.)
+    (from != at || !crate::pieces::holds(at, 1)) && crate::host::read_title(from as *const u8, to)
+}
+
 /// What the console's inputs at `inputs` say, as the engine's records are kept, for the
-/// comparison of the two (`LARP_NATIVE_RT=check`). `None`: not readable, or nothing the layer
-/// builds.
-pub(crate) fn console_structure(inputs: u64) -> Option<crate::native::rt::Structure> {
+/// comparison of the two (`LARP_NATIVE_RT=check`). `instances`: whether a top level's are read
+/// as well, which may lie in card memory the CPU reads slowly; else it has none.
+pub(crate) fn console_structure(inputs: u64, instances: bool) -> Result<crate::native::rt::Structure, Unread> {
     use crate::native::rt::{Geometry, Structure};
-    let h = header(inputs).ok()?;
+    let refused = |what, at, r: Refusal| Unread { what, at, why: r.name(), not_built: true };
+    let h = header(inputs).map_err(|r| refused("its head", inputs, r))?;
+    if h.top && !instances {
+        return Ok(Structure::of_instances(h.flags, Vec::new()));
+    }
     if h.top {
         let mut words = vec![[0u32; 16]; h.count as usize];
         // SAFETY: plain data of that many bytes.
         let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 64) };
-        if !bytes.is_empty() && !crate::host::read_title(h.descs as *const u8, bytes) {
-            return None;
+        if !bytes.is_empty() && !cpu_bytes(h.descs, bytes) {
+            // The build has them from the buffer's copy on the card ([`job`]).
+            let len = bytes.len() as u64;
+            let not_built = crate::shadow::find(h.descs, len).is_none_or(|c| c.left(h.descs) < len);
+            return Err(Unread { what: "its instances", at: h.descs, why: "not readable by the CPU", not_built });
         }
-        return Some(Structure::of_instances(h.flags, words));
+        return Ok(Structure::of_instances(h.flags, words));
     }
     let geometries = (0..u64::from(h.count.min(MOST_GEOMETRIES))).map(|i| match triangles(h.descs + i * 56) {
         Ok(mut t) => {
             if let Transform::At(at) = t.transform {
-                t.transform = Transform::Rows(read(at)?);
+                let mut rows = [0u8; 48];
+                // The build reads it where it is ([`geometry`]), so it refuses one at the
+                // card's address, even if the CPU has it elsewhere.
+                if read::<[u32; 12]>(at).is_none() || !cpu_bytes(at, &mut rows) {
+                    return Err(refused("a transform", at, Refusal::Unreadable));
+                }
+                t.transform = Transform::Rows(std::array::from_fn(|i| {
+                    u32::from_le_bytes([rows[4 * i], rows[4 * i + 1], rows[4 * i + 2], rows[4 * i + 3]])
+                }));
             }
-            Some(Geometry::Triangles(t))
+            Ok(Geometry::Triangles(t))
         }
-        Err(Refusal::Procedural) => Some(Geometry::Boxes),
-        Err(_) => None,
+        Err(Refusal::Procedural) => Ok(Geometry::Boxes),
+        Err(r) => Err(refused("a geometry", h.descs + i * 56, r)),
     });
-    Some(Structure::of_geometries(h.flags, geometries.collect::<Option<_>>()?))
+    Ok(Structure::of_geometries(h.flags, geometries.collect::<Result<_, _>>()?))
 }
 
 /// The transforms' check (diagnostics builds), at the

@@ -551,6 +551,29 @@ thread_local! {
 }
 
 static COMPARED: AtomicU64 = AtomicU64::new(0);
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+/// Which memory an address of the title's lies in.
+fn memory_of(at: u64) -> &'static str {
+    let a = at as usize;
+    if crate::pieces::cpu_side(at).is_some() {
+        "a native buffer the CPU maps"
+    } else if crate::pieces::own(at) {
+        "a native buffer of the card's alone"
+    } else if crate::pieces::holds(at, 1) {
+        "a piece"
+    } else if crate::heapfeed::holds(at, 1) {
+        "the fed graphics heap"
+    } else if crate::regions::owned(a, 1) {
+        "memory the card owns"
+    } else if crate::regions::in_wc_heap(a, 1) {
+        "the write-combined heap"
+    } else if crate::regions::in_coherent(a, 1) {
+        "the coherent heap"
+    } else {
+        "other memory"
+    }
+}
 /// Descriptions by what is wrong with them.
 static WRONG: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
@@ -633,10 +656,31 @@ pub(crate) fn compare(descriptions: u64, number: u32, size: u64) {
             wrong("a record whose rows were not seen", || format!("{:#x}, {} of them", e.build.record, b as u32));
             continue;
         };
-        let Some(theirs) = crate::rt::console_structure(d + 8) else {
-            wrong("not readable", || format!("{d:#x}"));
-            continue;
+        // Of the top levels one in eight by its instances too.
+        static TOPS: AtomicU64 = AtomicU64::new(0);
+        let instances = !ours.top() || TOPS.fetch_add(1, Relaxed).is_multiple_of(8);
+        let theirs = match crate::rt::console_structure(d + 8, instances) {
+            Ok(theirs) => theirs,
+            Err(u) => {
+                let name = match (u.what, u.not_built) {
+                    ("its instances", false) => "instances the CPU cannot read",
+                    ("its instances", true) => "instances without a copy, NOT BUILT the old way",
+                    ("a transform", _) => "a transform not readable, NOT BUILT the old way",
+                    ("a geometry", _) => "a geometry refused, NOT BUILT the old way",
+                    _ => "a head not readable, NOT BUILT the old way",
+                };
+                wrong(name, || format!("{} at {:#x} ({}): {}; record {:#x}", u.what, u.at, memory_of(u.at), u.why, e.build.record));
+                continue;
+            }
         };
+        if ours.top() && !instances {
+            let number = halves(b).0;
+            if (ours.flags, ours.count()) != (theirs.flags, number) {
+                wrong("a top level's flags or number", || format!("{:x?}, {:x?}", (ours.flags, ours.count()), (theirs.flags, number)));
+            }
+            continue;
+        }
+        INSTANCES.fetch_add(ours.instance_words().len() as u64, Relaxed);
         for (what, ours, theirs) in differences(&ours, &theirs) {
             wrong(what, || format!("ours {ours}, the console's {theirs}, record {:#x}", e.build.record));
         }
@@ -725,8 +769,9 @@ pub(crate) fn report() {
         let wrong = WRONG.lock().unwrap_or_else(|e| e.into_inner());
         let fields: String = wrong.iter().map(|(what, n)| format!(" [{what}: {n}]")).collect();
         tracing::info!(
-            "native ray tracing, compared since the start: {} descriptions; differ:{}; records kept {records}",
+            "native ray tracing, compared since the start: {} descriptions, {} instances; differ:{}; records kept {records}",
             COMPARED.load(Relaxed),
+            INSTANCES.load(Relaxed),
             if fields.is_empty() { " none" } else { &fields },
         );
         return;
@@ -904,13 +949,25 @@ mod tests {
         };
         let at = described.as_ptr() as u64;
         let inputs: [u32; 6] = [1, 5 | 0x20, 2, 0, at as u32, (at >> 32) as u32];
-        let theirs = crate::rt::console_structure(inputs.as_ptr() as u64).unwrap();
+        let theirs = crate::rt::console_structure(inputs.as_ptr() as u64, true).ok().unwrap();
         // SAFETY: the matrix above.
         let read = |at: u64| unsafe { *(at as *const [u64; 8]) };
         let ours = rows.iter().map(|row| geometry(row, |b, o| b + u64::from(o), read)).collect();
         let ours = Structure::of_geometries(build_flags(2 << 26 | 1 << 29 | 2), ours);
         assert_eq!(differences(&ours, &theirs), []);
         assert_eq!((ours.count(), ours.geometry(1).unwrap().vertex_format), (2, 16));
+        // What cannot be read is named.
+        let mut without = described;
+        (without[0][2], without[0][3]) = (8, 0);
+        let at = without.as_ptr() as u64;
+        let inputs: [u32; 6] = [1, 4, 2, 0, at as u32, (at >> 32) as u32];
+        let Err(u) = crate::rt::console_structure(std::hint::black_box(&inputs).as_ptr() as u64, true) else { panic!("read") };
+        assert_eq!((u.what, u.at, u.not_built), ("a transform", 8, true));
+        let top: [u32; 6] = [0, 4, 3, 0, 8, 0];
+        let Err(u) = crate::rt::console_structure(std::hint::black_box(&top).as_ptr() as u64, true) else { panic!("read") };
+        assert_eq!((u.what, u.at), ("its instances", 8));
+        assert!(crate::rt::console_structure(std::hint::black_box(&top).as_ptr() as u64, false).is_ok());
+        std::hint::black_box(&without);
         std::hint::black_box((&matrix, &turned, &described));
     }
 
