@@ -1,5 +1,5 @@
-//! Windows HDR switched on for the game (`LARP_HDR=1`, the launcher's HDR on) on the monitor it shows on
-//! (`LARP_MONITOR`, else the primary), when that monitor can show HDR and Windows has it off; switched off
+//! Windows HDR switched on for the game (`LARP_HDR=1`, the launcher's HDR on) on the primary monitor,
+//! when it can show HDR and Windows has it off; switched off
 //! again when the game ends ([`restore`]), only if this run turned it on. `LARP_HDR_AUTO=0`: left as it is.
 //! After RHI's HDR Auto-Toggle (RankFTW/RHI, GPL-3.0; its `HdrAutoToggle`); written here against Windows'
 //! display-config calls. Ported from larp-frontier (GPL-3.0-or-later), crates/larp-gpu/src/hdrauto.rs.

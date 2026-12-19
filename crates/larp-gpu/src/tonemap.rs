@@ -5,14 +5,14 @@
 //! replacements of the game's final composite (`PS_Composite*`,
 //! `shaders/replace/7c649c422f6208e4.pixel.hlsl`) and of its PQ output's
 //! highlight shoulder (`6c948c6e56430fb7.pixel.hlsl`) read their settings
-//! from the layer's constants, `b13 space50`, 16 dwords
+//! from the layer's constants, `b13 space50`, 32 dwords
 //! ([`LAYER_CONSTANTS_REGISTER`]): what sov87/hdr-larp (GPL-3.0-or-later;
 //! RenoDX's RenoDRT by clshortfuse, MIT) gives them through a ReShade
 //! add-on, here a root parameter the layer adds to the pipelines of
 //! replacements that bind it (`crate::pipeline::host`) and fills at each
 //! draw (`crate::draw`).
 //!
-//! The settings: `LARP_HDR_TONEMAP` (`renodrt` default, `aces`, `dice`,
+//! The settings: `LARP_HDR_TONEMAP` (`vanilla` default, `renodrt`, `aces`, `dice`,
 //! `reinhard`, `vanilla`: the game's own curve with the grading, `off`: the
 //! game's picture untouched), `LARP_HDR_PEAK_NITS` (0 or unset: the display's
 //! peak as Windows reports it, `LARP_HDR_MAX_NITS` where set), and the grading
