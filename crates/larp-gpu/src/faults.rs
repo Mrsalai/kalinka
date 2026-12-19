@@ -44,9 +44,9 @@ pub enum Switch {
     /// Cached views of a list that a later part of it, or a draw behind a
     /// write, would take again unread.
     CutCaches,
-    /// The host slot of a view slot the title freed, which is made null at
-    /// once but on AMD, where it waits for the lists that may read it
-    /// (`crate::vendor`, `radeon_descriptor_holds`).
+    /// The host slot of a view slot the title freed, which waits for the
+    /// lists that may read it (`crate::vendor`, `radeon_descriptor_holds`).
+    /// `0` and `count` make it null at once, but on AMD.
     DescriptorHolds,
     /// What a new texture in a heap holds before its first upload: the
     /// texture that lay there before. `1` fills it with one colour
