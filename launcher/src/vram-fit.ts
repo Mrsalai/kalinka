@@ -2,7 +2,7 @@ import { evaluateConfigFit, fitHardware, fitSignature, trimEdits, type ConfigFit
 import { icons } from './controls'
 import {
   activeConsoleProfile, applyPreset, clearPresetHistory, consoleProfileEdit,
-  graphicsPresets, matchesPreset, presetUndo, type GraphicsPreset,
+  graphicsPresets, matchesPreset, presetUndo, prunePresetUndo, type GraphicsPreset,
 } from './graphics-presets'
 import { getLanguage } from './i18n'
 import { tx } from './render'
@@ -36,13 +36,7 @@ function refreshTrimUndo() {
     return
   }
   const { apply, undo } = lastTrim
-  const current = presetUndo(undo)
-  for (const key of Object.keys(undo.launch) as (keyof GraphicsPreset['launch'])[]) {
-    if (undo.launch[key] === apply.launch[key] || current.launch[key] !== apply.launch[key]) delete undo.launch[key]
-  }
-  for (const key of Object.keys(undo.settings)) {
-    if (undo.settings[key] === apply.settings[key] || current.settings[key] !== apply.settings[key]) delete undo.settings[key]
-  }
+  prunePresetUndo(undo, apply)
   if (!Object.keys(undo.launch).length && !Object.keys(undo.settings).length) lastTrim = undefined
 }
 
