@@ -6,6 +6,12 @@
 //! CPU maps at its creation (`crate::pieces::make_written`): the title's
 //! pointer to it is the mapping, its GPU address a piece's. No lock, unlock
 //! or bind has anything left to do for it.
+//!
+//! Level 2: also the buffers the card writes. Those the title locks as well
+//! lie in the same memory; the others in the card's own
+//! (`crate::pieces::make_card`), and their CPU pointer is the card's address
+//! too, in a range with no memory behind it: the title has no business there,
+//! and an access would show at once.
 
 pub(crate) mod address;
 
@@ -18,11 +24,29 @@ pub fn level() -> u32 {
     *LEVEL.get_or_init(|| std::env::var("LARP_NATIVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// Whether a buffer of these flags that gets memory of its own is written by
-/// the title and only read by the card: no bind the card writes by, and no
-/// kind of memory the CPU reads back from.
-pub fn written(bind: u16, mem_flags: u8) -> bool {
-    bind & 0x80 == 0 && bind != 0x104 && bind != 0x108 && mem_flags & 3 <= 1 && mem_flags >> 3 & 2 == 0
+/// Where a buffer lies that gets memory of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// In card memory the CPU maps.
+    Mapped,
+    /// In the card's alone.
+    Card,
+}
+
+/// By the title's flags: `bind` says whether the card writes it, `mem_flags`
+/// whether the CPU has it cached (bits 0-1, over 1), reads it back (bit 4) or
+/// locks it (bit 3). `None`: as before.
+pub fn place(bind: u16, mem_flags: u8, level: u32) -> Option<Place> {
+    if level == 0 || mem_flags & 3 > 1 || mem_flags & 0x10 != 0 {
+        return None;
+    }
+    let card_writes = bind & 0x80 != 0 || bind == 0x104 || bind == 0x108;
+    match (card_writes, mem_flags & 8 != 0) {
+        (false, _) => Some(Place::Mapped),
+        (true, _) if level < 2 => None,
+        (true, true) => Some(Place::Mapped),
+        (true, false) => Some(Place::Card),
+    }
 }
 
 /// Buffers made and their bytes, by bind, flags, whether the memory is the
@@ -85,17 +109,21 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::written;
+    use super::{Place, place};
 
     /// The title's own flags, as one run made them.
     #[test]
-    fn only_what_the_cpu_writes_and_the_card_reads() {
+    fn a_buffer_lies_where_its_writers_and_readers_want_it() {
         for (bind, flags) in [(0x8, 0x9), (0x8, 0x0), (0x9, 0x9), (0x4, 0x9), (0x1, 0x0)] {
-            assert!(written(bind, flags), "{bind:#x} {flags:#x}");
+            assert_eq!(place(bind, flags, 1), Some(Place::Mapped), "{bind:#x} {flags:#x}");
         }
-        // Written by the card; read back; in the CPU's cached memory.
-        for (bind, flags) in [(0x88, 0x1), (0x188, 0x9), (0x108, 0x1), (0x104, 0x0), (0x8, 0x12), (0x8, 0xB)] {
-            assert!(!written(bind, flags), "{bind:#x} {flags:#x}");
+        for (bind, flags) in [(0x88, 0x1), (0x188, 0x1), (0x108, 0x1), (0x104, 0x0)] {
+            assert_eq!((place(bind, flags, 1), place(bind, flags, 2)), (None, Some(Place::Card)), "{bind:#x} {flags:#x}");
+        }
+        assert_eq!(place(0x188, 0x9, 2), Some(Place::Mapped), "the title locks it too");
+        // Read back; in the CPU's cached memory; off.
+        for (bind, flags, level) in [(0x8, 0x12, 2), (0x88, 0x11, 2), (0x8, 0xB, 2), (0x8, 0x9, 0)] {
+            assert_eq!(place(bind, flags, level), None, "{bind:#x} {flags:#x}");
         }
     }
 }

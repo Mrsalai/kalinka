@@ -1935,7 +1935,7 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     // SAFETY: the parts record the title passed, alive for this call.
     let (memory, cpu_kind) =
         unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
-    if larp_hle::pieces::written_freed(memory) {
+    if larp_hle::pieces::own_freed(memory) {
         // The memory is ours, not of the title's heap.
         // SAFETY: as above; the title's record of what is left to free.
         unsafe { parts.add(0x18).cast_mut().cast::<u64>().write_unaligned(0) };

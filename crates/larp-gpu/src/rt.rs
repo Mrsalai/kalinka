@@ -6486,9 +6486,19 @@ fn give_sizes(
             continue;
         };
         for &dest in &job.posts {
-            // At a piece's address (`crate::pieces`): not memory; refused.
+            // In the card's own memory (`crate::pieces::make_card`): the card
+            // puts it there, and the title's copy of it finds it there.
             if crate::pieces::holds(dest, 8) {
-                crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
+                let Some(copy) = crate::shadow::find(dest, 8).filter(|_| crate::pieces::card(dest)) else {
+                    crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
+                    continue;
+                };
+                l.keep(&copy.buffer);
+                let offset = 8 * u64::from(slot.index);
+                // SAFETY: an open list, which keeps both buffers.
+                unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, offset, 8) };
+                C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+                copied.push(&copy.buffer);
                 continue;
             }
             crate::bufobj::destination(dest as usize, 8);

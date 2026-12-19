@@ -1054,7 +1054,7 @@ pub fn written_address(cpu: usize) -> Option<u64> {
 /// of memory of its own, which it writes and the card reads: a piece in
 /// card memory the CPU maps, so the two see the same bytes, as on the
 /// console. Where the title writes it, and its address. The title ends it
-/// with its memory ([`written_freed`]). `None` without such memory, or for
+/// with its memory ([`own_freed`]). `None` without such memory, or for
 /// a large one.
 pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usize, u64)> {
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
@@ -1093,10 +1093,61 @@ pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16) -> Opti
     Some((system, address))
 }
 
+/// The title creates buffer object `object` (as [`make`]) with `len` bytes
+/// of memory of its own which only the card reads and writes; `data`, if not
+/// empty, is what it begins with. Its address, which the title has for the
+/// CPU's side too. It ends with its memory ([`own_freed`]).
+pub fn make_card(object: usize, vtable: usize, len: usize, bind: u16, data: &[u8]) -> Option<u64> {
+    let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    if RANGE[1].load(Relaxed) == 0 || crate::host::host().is_none() {
+        return None;
+    }
+    let (address, id) = {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        s.settle();
+        if let Some(&old) = s.by_object.get(&object) {
+            s.release(old);
+            add(REMADE, 1);
+        }
+        let (slot, offset, span) = s.room(plen)?;
+        let address = slot_address(slot) + offset;
+        s.next_id += 1;
+        let id = s.next_id;
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot,
+                offset,
+                len: plen,
+                system: address as usize,
+                used: len,
+                object,
+                bind,
+                kind: kind_of(vtable),
+                written: true,
+                span: span.map(Arc::new),
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        (address, id)
+    };
+    go_up(address, id, data.as_ptr() as usize, data.len().min(len), 0);
+    Some(address)
+}
+
+/// Whether `address` lies in a piece whose bytes only the card has
+/// ([`make_card`]).
+pub(crate) fn card(address: u64) -> bool {
+    holds(address, 1) && state().as_ref().and_then(|s| s.at(address)).is_some_and(|(a, p)| p.system as u64 == *a)
+}
+
 /// The title frees a buffer's memory at `cpu`: whether it was a piece of
-/// [`make_written`], which ends with it.
-pub fn written_freed(cpu: usize) -> bool {
-    let Some(address) = written_address(cpu) else { return false };
+/// [`make_written`] or [`make_card`], which ends with it.
+pub fn own_freed(cpu: usize) -> bool {
+    let Some(address) = written_address(cpu).or_else(|| holds(cpu as u64, 1).then_some(cpu as u64)) else { return false };
     if let Some(s) = state().as_mut() {
         s.release(address);
     }

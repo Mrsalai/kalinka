@@ -132,7 +132,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
         let (count, stride, bind, flags, memory) = unsafe {
             (get::<u32>(buf + 8), get::<u16>(buf + 0xC), get::<u16>(buf + 0xE), get::<u8>(buf + 0x10), get::<usize>(buf + 0x18))
         };
-        let native = larp_hle::pieces::written_address(memory).is_some();
+        let native = larp_hle::pieces::written_address(memory).is_some() || larp_hle::pieces::holds(memory as u64, 1);
         larp_hle::native::made(native, bind, flags, allocates, u64::from(count) * u64::from(stride & 0xFFF));
     }
     if ok && larp_hle::ledger::on() {
@@ -193,21 +193,33 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         desc[48..52].copy_from_slice(&flags.to_le_bytes());
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
-            let native = (larp_hle::native::level() > 0 && larp_hle::native::written(bind, mem_flags))
-                .then(|| larp_hle::pieces::make_written(buf, get::<usize>(buf), size as usize, bind))
-                .flatten();
+            // What the buffer begins with, if the title says.
+            let data: &[u8] = if init != 0 && get::<u64>(init) != 0 {
+                std::slice::from_raw_parts(get::<u64>(init) as *const u8, get::<u64>(init + 8) as usize)
+            } else {
+                &[]
+            };
+            use larp_hle::native::Place;
+            let native = match larp_hle::native::place(bind, mem_flags, larp_hle::native::level()) {
+                Some(Place::Mapped) => {
+                    larp_hle::pieces::make_written(buf, get::<usize>(buf), size as usize, bind).map(|(cpu, _)| cpu as u64)
+                }
+                Some(Place::Card) => larp_hle::pieces::make_card(buf, get::<usize>(buf), size as usize, bind, data),
+                None => None,
+            };
+            let card = native.is_some_and(|at| larp_hle::pieces::holds(at, 1));
             // SAFETY: the title's allocator, four integer arguments.
             let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
             let memory = match native {
-                Some((cpu, _)) => cpu as u64,
+                Some(at) => at,
                 None => alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16),
             };
             if memory == 0 {
                 return false;
             }
             put::<u8>(buf + 0x10, get::<u8>(buf + 0x10) | 4);
-            if init != 0 && get::<u64>(init) != 0 {
-                std::ptr::copy_nonoverlapping(get::<u64>(init) as *const u8, memory as *mut u8, get::<u64>(init + 8) as usize);
+            if !data.is_empty() && !card {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), memory as *mut u8, data.len());
             }
             memory
         } else {
@@ -236,7 +248,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             a.check(hr);
             if hr < 0 {
                 let mem_flags = get::<u16>(buf + 0x10);
-                if larp_hle::pieces::written_freed(memory as usize) {
+                if larp_hle::pieces::own_freed(memory as usize) {
                     put::<u16>(buf + 0x10, mem_flags & !4);
                 } else if mem_flags & 4 != 0 {
                     // SAFETY: the title's free, two arguments.
