@@ -601,6 +601,8 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         EnvCache("LARP_INTERP_HIGH_HALF"),
     ),
     ("emit/interphigh.rs", "module", "TALLY", Diagnostics),
+    ("emit/hdr_join.rs", "module", "ON", EnvCache("LARP_HDR_JOIN")),
+    ("emit/hdr_join.rs", "on", "ENV", Memo),
     ("emit/key.rs", "manifest", "TABLE", Memo),
     ("emit/key.rs", "module", "FACTS", Setting("facts")),
     ("emit/key.rs", "module", "SETTINGS_GEN", Memo),
@@ -783,6 +785,7 @@ fn literal_switches_are_classified() {
     let mut reads = vec![
         ("emit/validator.rs", "std::fs::read_dir(&kits)"),
         ("emit/by_hash.rs", "std::fs::read_to_string(path)"),
+        ("emit/hdr_join.rs", "std::env::var(name)"),
         ("emit/lower.rs", "std::env::var(name)"),
         ("emit/lower.rs", "std::env::var(name)"),
         ("emit/key.rs", "std::env::var_os(name)"),
