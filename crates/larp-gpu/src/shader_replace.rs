@@ -1359,6 +1359,11 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// The text of the file `name` beside the replacements.
+pub(crate) fn beside(name: &str) -> Option<String> {
+    std::fs::read_to_string(folder().ok()?.join(name)).ok()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1429,6 +1434,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     });
     if !binds_tables {
         with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_TABLES);
+    }
+    // One built to count its ray queries has the counters (`crate::rt::counted`).
+    let counts = |b: &&Binding| b.kind == 7 && b.space == ROOT_CBV_SPACE && b.lower == u32::from(SLOT_RT_COUNTS);
+    if file.bindings.iter().find(counts).is_some() && !with.root_uavs.contains(&SLOT_RT_COUNTS) {
+        with.root_uavs.push(SLOT_RT_COUNTS);
     }
     for &(b_reg, table_slot, entry) in &file.cbvs {
         if !with.root_cbvs.contains(&b_reg) {

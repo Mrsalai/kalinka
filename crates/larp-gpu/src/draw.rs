@@ -711,6 +711,11 @@ pub(crate) struct State {
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
+    /// The list part and refresh epoch each of `byte_views` was made
+    /// readable for (`LARP_CUT_CACHES` only).
+    byte_stamps: crate::host::FastMap<(usize, [u64; 4], u8), (u64, u64)>,
+    /// What `own_table_cache` was filled under (`LARP_CUT_CACHES` only).
+    own_refresh: (u64, u64),
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
@@ -2820,6 +2825,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
+        self.byte_stamps.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
@@ -6006,6 +6012,8 @@ impl State {
             singles,
             list_views,
             byte_views,
+            byte_stamps,
+            own_refresh,
             own_cache_list,
             own_table_cache,
             last_list_view,
@@ -6125,6 +6133,8 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
+        byte_stamps.reuse();
+        *own_refresh = (0, 0);
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
@@ -6765,11 +6775,43 @@ impl State {
         self.part += 1;
         self.place_slab.clear();
         self.invalidate_bundle_views();
+        if crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On {
+            self.forget_part_caches();
+        }
         self.raw_list = list.id();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
         self.mark_replay_needed(false);
+    }
+
+    /// What was looked up for the part of the list before a cut: its entries
+    /// were made readable, and their memory held, by that part alone. The
+    /// slots stay taken until the last part is done; only the lookups go
+    /// (`LARP_CUT_CACHES=1`, after the upstream project's #3327). The
+    /// title heap's null slot (chunk 0) is of no part.
+    fn forget_part_caches(&mut self) {
+        self.list_views.retain(|&(_, chunk), _| chunk == 0);
+        self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.byte_stamps.clear();
+        self.own_cache_list = 0;
+        self.own_table_cache.clear();
+        self.fed_held = (0, 0);
+        self.cbv_cache_key = Default::default();
+        self.cbv_epoch = 0;
+        self.cbv_gpu_cache.clear();
+        self.const_raw_srv.clear();
+        self.table_const_raw_srv.clear();
+        self.srv_cache_key = Default::default();
+        self.srv_gpu_cache.clear();
+        self.fed_srv_pad_cache.clear();
+        self.srv_pad_gpu_key = Default::default();
+        self.srv_pad_gpu_cache.clear();
+        self.fed_pad_gpu_cache.clear();
+        self.table_srv_cache_key = Default::default();
+        self.table_srv_slot_cache.clear();
+        self.placeholder_slots.clear();
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -9954,6 +9996,10 @@ impl State {
         if changed {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            if crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On {
+                // Its hits skip the hold of the fed copy they name.
+                self.fed_table_srv_cache.clear();
+            }
         }
     }
 
@@ -11854,8 +11900,10 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if self.own_cache_list != list_id {
+            let checked = crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On;
+            if self.own_cache_list != list_id || checked && self.own_refresh != list.refresh_key() {
                 self.own_cache_list = list_id;
+                self.own_refresh = list.refresh_key();
                 self.own_table_cache.clear();
             }
             let single_table_stage = plan.tables.len() == 1;
@@ -13241,7 +13289,11 @@ impl State {
             _ => 3,
         };
         let key = (heap_key, words, kind_tag);
-        if let Some(&cached) = self.byte_views.get(&key) {
+        let checks = crate::faults::mode(crate::faults::Switch::CutCaches);
+        let cached = self.byte_views.get(&key).copied();
+        if let Some(cached) = cached
+            && (!checks.counts() || !self.unread_again(&key, list.refresh_key()) || checks == crate::faults::Mode::Count)
+        {
             return Some(cached);
         }
         let Some(view) = decoded_view(crate::descriptor::record_from_words(words)) else {
@@ -13251,7 +13303,24 @@ impl State {
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
+        if checks.counts() {
+            self.byte_stamps.insert(key, list.refresh_key());
+        }
         Some(index)
+    }
+
+    /// Whether the cached view at `key` was last made readable for another
+    /// part of the list than `now`'s, or ahead of a write since. Counted.
+    fn unread_again(&self, key: &(usize, [u64; 4], u8), now: (u64, u64)) -> bool {
+        let Some(&then) = self.byte_stamps.get(key) else { return false };
+        if then == now {
+            return false;
+        }
+        crate::faults::add(
+            if then.0 != now.0 { crate::faults::N::ViewOfOtherPart } else { crate::faults::N::ViewBehindWrite },
+            1,
+        );
+        true
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -16657,6 +16726,23 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn a_cut_forgets_the_parts_lookups_but_not_the_null_slot() {
+        let mut state = super::State::default();
+        let key = (7, [1u64, 2, 3, 4], 0u8);
+        state.byte_views.insert(key, 12);
+        state.byte_stamps.insert(key, (5, 1));
+        state.list_views.insert((7, 0), 3);
+        state.list_views.insert((7, 0x1000), 4);
+        assert!(!state.unread_again(&key, (5, 1)));
+        assert!(state.unread_again(&key, (5, 2)), "behind a write");
+        assert!(state.unread_again(&key, (6, 1)), "another part");
+        state.forget_part_caches();
+        assert!(state.byte_views.is_empty() && state.byte_stamps.is_empty());
+        assert_eq!(state.list_views.len(), 1);
+        assert_eq!(state.list_views[&(7, 0)], 3);
     }
 
     #[test]

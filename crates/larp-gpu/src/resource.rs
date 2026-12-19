@@ -2607,6 +2607,7 @@ fn host_texture(
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        crate::faults::fresh(&host.device, &texture, state);
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         if let Some(out) = placed_bytes {

@@ -206,6 +206,7 @@ pub(super) fn report(rows: &[Row], frames: f64) {
         level(&LEVELS[2], "top levels", "instances", frames),
         FOR_A_FRAME.swap(0, Relaxed) as f64 / frames,
     );
+    crate::rt::pairs::report(frames);
 }
 
 #[cfg(test)]
