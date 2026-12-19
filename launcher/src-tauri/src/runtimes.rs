@@ -502,6 +502,10 @@ fn status(root: &Path, package: &Package) -> Status {
 /// The `D3D12\` folder `vodka.exe` at `exe` loads its D3D12 runtime from,
 /// only while every file in it matches its pin: the launcher never loads a
 /// runtime it did not install.
+///
+/// The check and the load are separate steps, so a file replaced between
+/// them is not caught. Replacing it needs write access to the install
+/// folder, where `vodka.exe` loads the same file without any check.
 #[cfg(windows)]
 pub(crate) fn verified_agility(exe: &Path) -> Option<PathBuf> {
     agility_folder(&crate::process::runtime_dir(exe).ok()?)
