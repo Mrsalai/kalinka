@@ -2010,4 +2010,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "ホットキーにはキーボードのキーを割り当ててください。",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "設定メニューには Esc・Enter・矢印キーを使用できません。",
   "Settings menu cannot be cleared.": "設定メニューのキーは解除できません。",
+  "That key is already used by another VODKA hotkey.": "そのキーは別の VODKA ホットキーで使用されています。",
+  "That key is already used by a gameplay binding.": "そのキーはゲーム操作の割り当てで使用されています。",
+  "That key is already used by a VODKA hotkey.": "そのキーは VODKA ホットキーで使用されています。",
 } satisfies Record<string, string>

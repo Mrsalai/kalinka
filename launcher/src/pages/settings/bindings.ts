@@ -28,6 +28,12 @@ export const hotkeyActions = new Set([
   'AimSensitivityDown', 'AimSensitivityUp',
 ])
 
+export const exclusiveHotkeyActions = new Set([
+  'SettingsMenu', 'PerfOverlay', 'FirstPerson',
+  'ForceOnFoot', 'CursorLock', 'VehicleAutoCenterKey',
+  'AimSensitivityDown', 'AimSensitivityUp',
+])
+
 export const requiredActions = new Set(['SettingsMenu'])
 
 const mouseOrWheelTokens = new Set([
@@ -95,7 +101,7 @@ const virtualKeys: Record<string, number> = {
   LShift: 160, RShift: 161, LCtrl: 162, RCtrl: 163, LAlt: 164, RAlt: 165,
 }
 
-function codes(token: string): (number | string)[] {
+export function codes(token: string): (number | string)[] {
   if (/^F\d+$/.test(token)) return [111 + Number(token.slice(1))]
   if (/^Num\d$/.test(token)) return [96 + Number(token.slice(3))]
   if (token.length === 1) return [token.toUpperCase().charCodeAt(0)]

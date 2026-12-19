@@ -13,7 +13,8 @@ import {
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 import {
-  bindingConflicts, hotkeyActions, isMouseOrWheelToken, isReservedMenuNavToken, requiredActions,
+  bindingConflicts, codes as tokenCodes, exclusiveHotkeyActions, hotkeyActions,
+  isMouseOrWheelToken, isReservedMenuNavToken, requiredActions,
 } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
@@ -936,7 +937,7 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, hotkeyActions, requiredActions, isMouseOrWheelToken, isReservedMenuNavToken,
+    bindingConflicts, tokenCodes, exclusiveHotkeyActions, hotkeyActions, requiredActions, isMouseOrWheelToken, isReservedMenuNavToken,
     autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
@@ -1016,6 +1017,9 @@ test('VODKA hotkeys are translated and SettingsMenu hides its remove button', as
     'Hotkeys must be bound to a keyboard key.',
     'Settings menu cannot use Esc, Enter, or arrow keys.',
     'Settings menu cannot be cleared.',
+    'That key is already used by another VODKA hotkey.',
+    'That key is already used by a gameplay binding.',
+    'That key is already used by a VODKA hotkey.',
     ...group.actions.flatMap(a => [a.label, a.description]),
   ]
   for (const code of ['en', ...languages]) {

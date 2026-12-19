@@ -1854,4 +1854,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "Tastenkürzel müssen an eine Tastaturtaste gebunden werden.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "Das Einstellungsmenü darf Esc, Enter und Pfeiltasten nicht verwenden.",
   "Settings menu cannot be cleared.": "Das Einstellungsmenü darf nicht geleert werden.",
+  "That key is already used by another VODKA hotkey.": "Diese Taste wird bereits für ein anderes VODKA-Tastenkürzel verwendet.",
+  "That key is already used by a gameplay binding.": "Diese Taste wird bereits für eine Spielsteuerung verwendet.",
+  "That key is already used by a VODKA hotkey.": "Diese Taste wird bereits für ein VODKA-Tastenkürzel verwendet.",
 } satisfies Record<string, string>

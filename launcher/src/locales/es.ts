@@ -1854,4 +1854,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "Los atajos deben asignarse a una tecla del teclado.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "El menú de ajustes no puede usar Esc, Enter ni las flechas.",
   "Settings menu cannot be cleared.": "El menú de ajustes no se puede borrar.",
+  "That key is already used by another VODKA hotkey.": "Esa tecla ya está asignada a otro atajo de VODKA.",
+  "That key is already used by a gameplay binding.": "Esa tecla ya está asignada a un control del juego.",
+  "That key is already used by a VODKA hotkey.": "Esa tecla ya está asignada a un atajo de VODKA.",
 } satisfies Record<string, string>

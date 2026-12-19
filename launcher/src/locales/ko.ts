@@ -2058,4 +2058,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "단축키는 키보드 키에 지정해야 합니다.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "설정 메뉴에는 Esc, Enter 또는 방향키를 사용할 수 없습니다.",
   "Settings menu cannot be cleared.": "설정 메뉴 단축키는 지울 수 없습니다.",
+  "That key is already used by another VODKA hotkey.": "해당 키는 이미 다른 VODKA 단축키에 사용 중입니다.",
+  "That key is already used by a gameplay binding.": "해당 키는 이미 게임 조작에 사용 중입니다.",
+  "That key is already used by a VODKA hotkey.": "해당 키는 이미 VODKA 단축키에 사용 중입니다.",
 } satisfies Record<string, string>

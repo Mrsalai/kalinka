@@ -1854,4 +1854,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "يجب ربط الاختصارات بمفتاح من لوحة المفاتيح.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "لا يمكن لقائمة الإعدادات استخدام Esc أو Enter أو مفاتيح الأسهم.",
   "Settings menu cannot be cleared.": "لا يمكن مسح اختصار قائمة الإعدادات.",
+  "That key is already used by another VODKA hotkey.": "هذا المفتاح مستخدم بالفعل لاختصار VODKA آخر.",
+  "That key is already used by a gameplay binding.": "هذا المفتاح مستخدم بالفعل لإجراء داخل اللعبة.",
+  "That key is already used by a VODKA hotkey.": "هذا المفتاح مستخدم بالفعل لاختصار VODKA.",
 } satisfies Record<string, string>

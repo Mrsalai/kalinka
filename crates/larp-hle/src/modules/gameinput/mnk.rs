@@ -65,6 +65,19 @@ impl Hotkey {
         Self::AimSensitivityUp,
     ];
 
+    /// Hotkeys that always take priority over gameplay/flight bindings.
+    /// `PerfAlerts` is excluded because it passes through to the title when no alert is shown.
+    pub(crate) const EXCLUSIVE: [Self; 8] = [
+        Self::SettingsMenu,
+        Self::PerfOverlay,
+        Self::FirstPerson,
+        Self::ForceOnFoot,
+        Self::CursorLock,
+        Self::VehicleAutoCenter,
+        Self::AimSensitivityDown,
+        Self::AimSensitivityUp,
+    ];
+
     pub(crate) const fn default_vk(self) -> u8 {
         match self {
             Self::SettingsMenu => 0x79,      // F10
@@ -134,8 +147,8 @@ impl Hotkeys {
         self.0[hotkey as usize] = vk;
     }
 
-    pub(crate) fn all(self) -> [u8; 9] {
-        self.0
+    pub(crate) fn reserved_from_flight(self) -> [u8; 8] {
+        Hotkey::EXCLUSIVE.map(|h| self.get(h))
     }
 }
 
@@ -930,9 +943,9 @@ impl FlightControls {
     fn resolve(b: &Bindings) -> Self {
         let overlaps = |a, b| key_sides(a).iter().any(|side| key_sides(b).contains(side));
         let occupied = |vk| {
-            // VODKA layer/overlay hotkeys run before gameplay sampling or
-            // change modes. They cannot supply a reliable flight control.
-            if b.hotkeys.all().into_iter().any(|h| h != 0 && overlaps(vk, h)) {
+            // Exclusive VODKA hotkeys run before gameplay sampling or change
+            // modes. They cannot supply a reliable flight control.
+            if b.hotkeys.reserved_from_flight().into_iter().any(|h| h != 0 && overlaps(vk, h)) {
                 return true;
             }
             [b.aircraft_yaw_left, b.aircraft_yaw_right, b.right_stick_mouse].into_iter()
@@ -1302,6 +1315,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     let mut focus_explicit = false;
     let mut horn_explicit = false;
     let mut pitch_explicit = false;
+    let mut explicit_hotkeys = [false; 9];
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
@@ -1447,6 +1461,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             }
             validate_hotkey_vk(hotkey.key(), (value != 0).then_some(value)).map_err(|msg| format!("{}: {msg}", err()))?;
             b.hotkeys.set(hotkey, value);
+            explicit_hotkeys[hotkey as usize] = true;
             continue;
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
@@ -1522,6 +1537,34 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             }
         } else if b.buttons.iter().any(|&(vk, button)| button == bit && reserved_land_key(&b, vk)) {
             b.land_literals.push(source);
+        }
+    }
+    let keys_overlap = |a: u8, c: u8| {
+        a != 0 && c != 0 && key_sides(a).iter().any(|s| key_sides(c).contains(s))
+    };
+    for i in 0..Hotkey::ALL.len() {
+        let h1 = Hotkey::ALL[i];
+        let k1 = b.hotkeys.get(h1);
+        for &h2 in &Hotkey::ALL[i + 1..] {
+            if keys_overlap(k1, b.hotkeys.get(h2)) {
+                return Err(format!("hotkeys {} and {} cannot share the same key", h1.key(), h2.key()));
+            }
+        }
+    }
+    let gameplay_vks = |vk: u8| {
+        b.buttons.iter().any(|&(g, _)| keys_overlap(vk, g))
+            || b.axes.iter().flatten().any(|&g| keys_overlap(vk, g))
+            || b.sprint.iter().any(|&g| keys_overlap(vk, g))
+            || b.focus.iter().any(|&g| keys_overlap(vk, g))
+            || [
+                b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear, b.right_stick_mouse,
+                b.native_actions.headlights, b.native_actions.quick_throw, b.native_actions.switch_shoulder,
+                b.native_actions.dive, b.native_actions.vehicle_aim,
+            ].into_iter().any(|g| keys_overlap(vk, g))
+    };
+    for &hotkey in &Hotkey::EXCLUSIVE {
+        if explicit_hotkeys[hotkey as usize] && gameplay_vks(b.hotkeys.get(hotkey)) {
+            return Err(format!("hotkey {} conflicts with a gameplay binding", hotkey.key()));
         }
     }
     Ok((b, has_actions, explicit_layout))
@@ -3400,14 +3443,20 @@ fn sync_menu_cursor(hwnd: HWND) {
     }
 }
 
+fn is_menu_syskey(vk: u8) -> bool {
+    super::is_alt(vk)
+        || vk == 0x79
+        || (vk != 0 && vk == hotkey_vk(Hotkey::SettingsMenu) && !matches!(vk, 0x09 | 0x0D | 0x73))
+}
+
 /// Run before both the bindings switch and the title's menu/map routing.
 /// WM_INPUT still reaches the default procedure for buffer cleanup.
 fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     match message {
-        // Alt and F10 normally enter a modal system menu. The overlay
-        // reads keys through GameInput, including with bindings disabled.
-        // Keep Alt+Enter, Alt+Tab and Alt+F4 on their normal paths.
-        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 => {
+        // Alt, F10, and a rebound SettingsMenu key normally enter a modal system
+        // menu. The overlay reads keys through GameInput, including with bindings
+        // disabled. Keep Alt+Enter, Alt+Tab and Alt+F4 on their normal paths.
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if is_menu_syskey(wparam as u8) => {
             if message == wm::WM_SYSKEYUP && !hwnd.is_null() {
                 post_menu_cursor(hwnd);
             }
@@ -6047,11 +6096,55 @@ mod tests {
             assert!(parse_bindings(&format!("{DEFAULT_BINDINGS_INI}\n{bad}"), true).is_err(), "expected error for: {bad}");
         }
 
-        // Custom hotkey colliding with AircraftGear reserves that key away from flight controls.
-        let flight = parse_bindings("ForceOnFoot = G\n", false).unwrap();
-        assert_eq!(flight.flight.gear, 0);
+        // Custom exclusive hotkey colliding with gameplay/flight bindings is rejected.
+        assert!(parse_bindings("ForceOnFoot = G\n", false).is_err());
+        assert!(parse_bindings("PerfOverlay = W\n", false).is_err());
+        // Duplicate hotkeys (including modifier side overlaps) are rejected.
+        assert!(parse_bindings("SettingsMenu = F9\n", false).is_err());
+        assert!(parse_bindings("ForceOnFoot = Shift\nCursorLock = LShift\n", false).is_err());
+        // F11 (default PerfAlerts) is not reserved away from flight controls.
+        let perf_alert_flight = parse_bindings("AircraftGear = F11\n", false).unwrap();
+        assert_eq!(perf_alert_flight.flight.gear, 0x7A);
+        // Legacy AircraftGear on an exclusive default hotkey (F5) stays reserved away.
+        let legacy_f5 = parse_bindings("AircraftGear = F5\n", false).unwrap();
+        assert_eq!(legacy_f5.flight.gear, 0);
         // Freeing F5 allows it to be assigned to AircraftGear without conflict.
         let free = parse_bindings("ForceOnFoot = none\nAircraftGear = F5\n", false).unwrap();
         assert_eq!(free.flight.gear, 0x74);
+    }
+
+    #[test]
+    fn menu_syskey_handles_rebound_settings_menu_and_preserves_os_chords() {
+        const CHILD: &str = "LARP_TEST_MENU_SYSKEY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::gameinput::mnk::tests::menu_syskey_handles_rebound_settings_menu_and_preserves_os_chords"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let mut hotkeys = Hotkeys::default();
+        hotkeys.set(Hotkey::SettingsMenu, 0x2E); // Delete
+        apply_hotkeys(hotkeys);
+        assert!(is_menu_syskey(0x12)); // Alt
+        assert!(is_menu_syskey(0x79)); // F10
+        assert!(is_menu_syskey(0x2E)); // Rebound SettingsMenu
+        assert!(!is_menu_syskey(0x09)); // Tab
+        assert!(!is_menu_syskey(0x0D)); // Enter
+        assert!(!is_menu_syskey(0x73)); // F4
+
+        // Even if SettingsMenu is bound to F4 or Tab, Alt+F4 / Alt+Tab are not swallowed.
+        for os_key in [0x09u8, 0x0Du8, 0x73u8] {
+            hotkeys.set(Hotkey::SettingsMenu, os_key);
+            apply_hotkeys(hotkeys);
+            assert!(!is_menu_syskey(os_key), "0x{os_key:02X} must remain on OS path");
+        }
     }
 }

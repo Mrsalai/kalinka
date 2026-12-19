@@ -1854,4 +1854,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "I tasti rapidi devono essere associati a un tasto della tastiera.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "Il menu impostazioni non può usare Esc, Invio o frecce.",
   "Settings menu cannot be cleared.": "Il menu impostazioni non può essere cancellato.",
+  "That key is already used by another VODKA hotkey.": "Questo tasto è già usato da un altro tasto rapido di VODKA.",
+  "That key is already used by a gameplay binding.": "Questo tasto è già usato da un comando di gioco.",
+  "That key is already used by a VODKA hotkey.": "Questo tasto è già usato da un tasto rapido di VODKA.",
 } satisfies Record<string, string>

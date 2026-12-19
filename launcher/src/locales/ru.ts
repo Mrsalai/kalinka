@@ -2096,4 +2096,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "Горячие клавиши должны быть назначены на клавишу клавиатуры.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "Меню настроек не может использовать Esc, Enter или стрелки.",
   "Settings menu cannot be cleared.": "Клавишу меню настроек нельзя очистить.",
+  "That key is already used by another VODKA hotkey.": "Эта клавиша уже используется другой горячей клавишей VODKA.",
+  "That key is already used by a gameplay binding.": "Эта клавиша уже используется управлением в игре.",
+  "That key is already used by a VODKA hotkey.": "Эта клавиша уже используется горячей клавишей VODKA.",
 } satisfies Record<string, string>

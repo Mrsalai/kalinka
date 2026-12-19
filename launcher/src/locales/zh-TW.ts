@@ -2083,4 +2083,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "快捷鍵必須綁定到鍵盤按鍵。",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "設定選單不能使用 Esc、Enter 或方向鍵。",
   "Settings menu cannot be cleared.": "設定選單快捷鍵無法清除。",
+  "That key is already used by another VODKA hotkey.": "該按鍵已被另一個 VODKA 快捷鍵使用。",
+  "That key is already used by a gameplay binding.": "該按鍵已被遊戲操作綁定使用。",
+  "That key is already used by a VODKA hotkey.": "該按鍵已被 VODKA 快捷鍵使用。",
 } satisfies Record<string, string>

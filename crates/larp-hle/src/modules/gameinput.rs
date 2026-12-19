@@ -846,14 +846,25 @@ fn custom_hotkeys_route_toggle_filter_and_unbound_actions() {
         );
         return;
     }
+    // Default perf_key strips F9 while leaving unrelated keys intact.
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let default_kept: Vec<u8> = perf_key(vec![key(0x78), key(b'W')]).into_iter().map(|k| k.virtual_key).collect();
+    assert_eq!(default_kept, vec![b'W']);
+
     let mut hotkeys = mnk::Hotkeys::default();
     hotkeys.set(mnk::Hotkey::SettingsMenu, 0x2E); // Delete
     hotkeys.set(mnk::Hotkey::FirstPerson, 0);     // unbound
-    hotkeys.set(mnk::Hotkey::PerfOverlay, 0);     // unbound
+    hotkeys.set(mnk::Hotkey::PerfOverlay, 0x24);  // Home
     hotkeys.set(mnk::Hotkey::PerfAlerts, 0);      // unbound
     mnk::apply_hotkeys(hotkeys);
 
-    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    // Custom perf_key strips Home and passes old F9 through.
+    let rebound_kept: Vec<u8> = perf_key(vec![key(0x24), key(0x78), key(b'W')]).into_iter().map(|k| k.virtual_key).collect();
+    assert_eq!(rebound_kept, vec![0x78, b'W']);
+
+    hotkeys.set(mnk::Hotkey::PerfOverlay, 0);     // unbound
+    mnk::apply_hotkeys(hotkeys);
+
     // Delete produces pure TOGGLE (not RESET) and old F10 is released.
     assert_eq!(menu_held(&PadState::default(), &[key(0x2E)], 0, false), crate::settings::TOGGLE);
     assert_eq!(menu_held(&PadState::default(), &[key(0x79)], 0, false), 0);

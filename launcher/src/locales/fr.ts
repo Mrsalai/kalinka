@@ -2083,4 +2083,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "Les raccourcis doivent être associés à une touche du clavier.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "Le menu des paramètres ne peut pas utiliser Échap, Entrée ni les flèches.",
   "Settings menu cannot be cleared.": "Le menu des paramètres ne peut pas être effacé.",
+  "That key is already used by another VODKA hotkey.": "Cette touche est déjà utilisée par un autre raccourci VODKA.",
+  "That key is already used by a gameplay binding.": "Cette touche est déjà utilisée par une commande du jeu.",
+  "That key is already used by a VODKA hotkey.": "Cette touche est déjà utilisée par un raccourci VODKA.",
 } satisfies Record<string, string>

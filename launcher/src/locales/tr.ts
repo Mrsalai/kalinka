@@ -1854,4 +1854,7 @@ export default {
   "Hotkeys must be bound to a keyboard key.": "Kısayollar bir klavye tuşuna atanmalıdır.",
   "Settings menu cannot use Esc, Enter, or arrow keys.": "Ayarlar menüsü Esc, Enter veya ok tuşlarını kullanamaz.",
   "Settings menu cannot be cleared.": "Ayarlar menüsü kısayolu temizlenemez.",
+  "That key is already used by another VODKA hotkey.": "Bu tuş zaten başka bir VODKA kısayolu tarafından kullanılıyor.",
+  "That key is already used by a gameplay binding.": "Bu tuş zaten bir oyun kontrolü tarafından kullanılıyor.",
+  "That key is already used by a VODKA hotkey.": "Bu tuş zaten bir VODKA kısayolu tarafından kullanılıyor.",
 } satisfies Record<string, string>

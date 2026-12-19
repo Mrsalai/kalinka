@@ -1,6 +1,8 @@
 import { renderSubviewLink } from './settings/links'
 import {
   bindingConflicts,
+  codes as tokenCodes,
+  exclusiveHotkeyActions,
   hotkeyActions,
   isMouseOrWheelToken,
   isReservedMenuNavToken,
@@ -281,6 +283,32 @@ function commitCapturedKey(token: string): void {
   if (requiredActions.has(action) && isReservedMenuNavToken(token)) {
     setNotice(t('Settings menu cannot use Esc, Enter, or arrow keys.'), true)
     return
+  }
+  const nextCodes = tokenCodes(token)
+  const overlapsAction = (other: string) =>
+    (state.bindingsState?.keys[other] ?? []).some(k => tokenCodes(k).some(c => nextCodes.includes(c)))
+  if (hotkeyActions.has(action)) {
+    for (const other of hotkeyActions) {
+      if (other !== action && overlapsAction(other)) {
+        setNotice(t('That key is already used by another VODKA hotkey.'), true)
+        return
+      }
+    }
+    if (exclusiveHotkeyActions.has(action)) {
+      for (const other of Object.keys(state.bindingsState.keys)) {
+        if (!hotkeyActions.has(other) && overlapsAction(other)) {
+          setNotice(t('That key is already used by a gameplay binding.'), true)
+          return
+        }
+      }
+    }
+  } else {
+    for (const other of exclusiveHotkeyActions) {
+      if (overlapsAction(other)) {
+        setNotice(t('That key is already used by a VODKA hotkey.'), true)
+        return
+      }
+    }
   }
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]

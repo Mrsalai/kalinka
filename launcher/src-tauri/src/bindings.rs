@@ -101,6 +101,19 @@ pub const KEYBOARD_ONLY_ACTIONS: &[&str] = &[
 /// Actions that cannot be cleared and reject navigation keys reserved by the menu.
 pub const REQUIRED_ACTIONS: &[&str] = &["SettingsMenu"];
 
+/// Hotkeys that always take priority over gameplay bindings (`PerfAlerts` passes
+/// through to the title when no alert is shown).
+pub const EXCLUSIVE_HOTKEY_ACTIONS: &[&str] = &[
+    "SettingsMenu",
+    "PerfOverlay",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
+];
+
 /// Newer native/vehicle/minigame action keys whose defaults are filled in when
 /// loading an older `bindings.ini` that didn't mention them at all.
 const BACKFILL_ACTIONS: &[&str] = &[
@@ -342,6 +355,80 @@ fn is_reserved_menu_nav_token(token: &str) -> bool {
         "Esc" | "Enter" | "Left" | "Up" | "Right" | "Down"
             | "0x0D" | "0x1B" | "0x25" | "0x26" | "0x27" | "0x28"
     )
+}
+
+fn expand_vk_sides(vk: u8) -> Vec<u8> {
+    match vk {
+        0x10 => vec![0xA0, 0xA1],
+        0x11 => vec![0xA2, 0xA3],
+        0x12 => vec![0xA4, 0xA5],
+        _ => vec![vk],
+    }
+}
+
+fn token_vks(token: &str) -> Vec<u8> {
+    if token.len() == 1 && token.as_bytes()[0].is_ascii_alphanumeric() {
+        return vec![token.as_bytes()[0].to_ascii_uppercase()];
+    }
+    if let Some(hex) = token.strip_prefix("0x")
+        && let Ok(vk) = u8::from_str_radix(hex, 16)
+    {
+        return expand_vk_sides(vk);
+    }
+    if let Some(rest) = token.strip_prefix('F')
+        && let Ok(n) = rest.parse::<u8>()
+        && (1..=12).contains(&n)
+    {
+        return vec![0x6F + n];
+    }
+    if let Some(rest) = token.strip_prefix("Num")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return vec![0x60 + (rest.as_bytes()[0] - b'0')];
+    }
+    let vk = match token {
+        "Mouse1" => 1,
+        "Mouse2" => 2,
+        "Mouse3" => 4,
+        "Mouse4" => 5,
+        "Mouse5" => 6,
+        "WheelUp" => 0x0E,
+        "WheelDown" => 0x0F,
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Ctrl" => 17,
+        "Alt" => 18,
+        "CapsLock" => 0x14,
+        "Esc" => 27,
+        "Space" => 32,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "End" => 0x23,
+        "Home" => 0x24,
+        "Left" => 37,
+        "Up" => 38,
+        "Right" => 39,
+        "Down" => 40,
+        "Insert" => 0x2D,
+        "Delete" => 0x2E,
+        "LShift" => 0xA0,
+        "RShift" => 0xA1,
+        "LCtrl" => 0xA2,
+        "RCtrl" => 0xA3,
+        "LAlt" => 0xA4,
+        "RAlt" => 0xA5,
+        _ => return Vec::new(),
+    };
+    expand_vk_sides(vk)
+}
+
+fn tokens_overlap(a: &str, b: &str) -> bool {
+    let av = token_vks(a);
+    let bv = token_vks(b);
+    !av.is_empty() && av.iter().any(|vk| bv.contains(vk))
 }
 
 fn normalize_sprint_mode(input: &str) -> Option<&'static str> {
@@ -814,6 +901,32 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
             }
         }
         normalized_keys.insert(canon.to_owned(), out);
+    }
+    for i in 0..KEYBOARD_ONLY_ACTIONS.len() {
+        let a = KEYBOARD_ONLY_ACTIONS[i];
+        let Some(ak) = normalized_keys.get(a).and_then(|v| v.first()) else {
+            continue;
+        };
+        for &b_action in &KEYBOARD_ONLY_ACTIONS[i + 1..] {
+            if let Some(bk) = normalized_keys.get(b_action).and_then(|v| v.first())
+                && tokens_overlap(ak, bk)
+            {
+                bail!("{a} and {b_action} cannot share the same key.");
+            }
+        }
+    }
+    for &hotkey in EXCLUSIVE_HOTKEY_ACTIONS {
+        let Some(hk) = normalized_keys.get(hotkey).and_then(|v| v.first()) else {
+            continue;
+        };
+        for (action, list) in &normalized_keys {
+            if KEYBOARD_ONLY_ACTIONS.contains(&action.as_str()) {
+                continue;
+            }
+            if list.iter().any(|gk| tokens_overlap(hk, gk)) {
+                bail!("{hotkey} conflicts with gameplay binding {action}.");
+            }
+        }
     }
     b.keys = normalized_keys;
     Ok(b)
@@ -1593,7 +1706,11 @@ mod tests {
         bad_menu.keys.insert("SettingsMenu".into(), vec![]);
         assert!(validate_and_normalize(bad_menu).is_err());
 
-        for token in ["Esc", "Enter", "Left", "Up", "Right", "Down", "Mouse1", "WheelUp"] {
+        for token in [
+            "Esc", "Escape", "0x1B", "Enter", "Return", "0x0D",
+            "Left", "ARROW_LEFT", "0x25", "Up", "arrow_up", "Right", "Down",
+            "Mouse1", "lmb", "rmb", "0x01", "WheelUp",
+        ] {
             let mut bad = Bindings::default();
             bad.keys.insert("SettingsMenu".into(), vec![token.into()]);
             assert!(validate_and_normalize(bad).is_err(), "expected error for {token}");
@@ -1602,5 +1719,29 @@ mod tests {
         let mut bad_mouse = Bindings::default();
         bad_mouse.keys.insert("PerfOverlay".into(), vec!["Mouse4".into()]);
         assert!(validate_and_normalize(bad_mouse).is_err());
+
+        // Duplicate hotkeys (direct, hex alias, and modifier sides) are rejected.
+        for (a, ak, b_action, bk) in [
+            ("SettingsMenu", "F9", "PerfOverlay", "F9"),
+            ("SettingsMenu", "0x78", "PerfOverlay", "F9"),
+            ("ForceOnFoot", "Shift", "CursorLock", "LShift"),
+        ] {
+            let mut dup = Bindings::default();
+            dup.keys.insert(a.into(), vec![ak.into()]);
+            dup.keys.insert(b_action.into(), vec![bk.into()]);
+            assert!(validate_and_normalize(dup).is_err(), "expected duplicate error for {a}={ak}, {b_action}={bk}");
+        }
+
+        // Exclusive hotkeys reject collisions with gameplay actions (including hex aliases).
+        for (hk, token) in [("PerfOverlay", "W"), ("ForceOnFoot", "0x57")] {
+            let mut col = Bindings::default();
+            col.keys.insert(hk.into(), vec![token.into()]);
+            assert!(validate_and_normalize(col).is_err(), "expected collision error for {hk}={token}");
+        }
+
+        // PerfAlerts (non-exclusive) may share a key with gameplay/flight bindings.
+        let mut alerts_ok = Bindings::default();
+        alerts_ok.keys.insert("AircraftGear".into(), vec!["F11".into()]);
+        assert!(validate_and_normalize(alerts_ok).is_ok());
     }
 }
