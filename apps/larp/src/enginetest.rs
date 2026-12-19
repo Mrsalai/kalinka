@@ -43,7 +43,8 @@ fn lay_out(file: &[u8]) {
         // registers, +0xF8: the instruction).
         unsafe {
             let [record, context] = *info;
-            if get::<u32>(record) == 0xC000_0005 {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if get::<u32>(record) == 0xC000_0005 && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let at = get::<usize>(context + 0xF8);
                 let registers = get::<[usize; 16]>(context + 0x78);
                 let callers: Vec<_> = (0..64)

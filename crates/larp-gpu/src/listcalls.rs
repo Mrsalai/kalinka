@@ -75,6 +75,58 @@ pub unsafe fn copy_texture(dst: *const [u64; 6], at: [u32; 3], src: *const [u64;
     Call::Other("copy_texture", out)
 }
 
+/// A present's plane as the title fills it: the frame's token, its resources,
+/// the part of each that is shown and where, its colour space.
+#[repr(C)]
+pub struct PresentPlane {
+    pub token: u64,
+    pub count: u32,
+    pub resources: *const u64,
+    pub source: *const [u32; 4],
+    pub placement: *const [u32; 4],
+    pub colour_space: u32,
+    pub rest: [u32; 7],
+}
+const _: () = assert!(size_of::<PresentPlane>() == 72);
+
+impl Default for PresentPlane {
+    fn default() -> Self {
+        let none = std::ptr::null();
+        Self { token: 0, count: 0, resources: std::ptr::null(), source: none, placement: none, colour_space: 0, rest: [0; 7] }
+    }
+}
+
+/// A present of `count` planes on `queue`, with its eight words of `how`.
+///
+/// # Safety
+/// The planes and what they point at, and the words, or null.
+pub unsafe fn present(queue: usize, count: u32, planes: *const PresentPlane, how: *const u32) -> Call {
+    let mut out = vec![queue as u64, u64::from(count)];
+    // SAFETY: the caller's.
+    unsafe {
+        out.extend(words(how, if how.is_null() { 0 } else { 8 }));
+        for i in 0..if planes.is_null() { 0 } else { count as usize } {
+            let p = &*planes.add(i);
+            out.extend([p.token, u64::from(p.colour_space)]);
+            out.extend(words(p.resources, if p.resources.is_null() { 0 } else { p.count as usize }));
+            out.extend(words(p.source, usize::from(!p.source.is_null())));
+            out.extend(words(p.placement, usize::from(!p.placement.is_null())));
+        }
+    }
+    Call::Other("present", out)
+}
+
+/// `count` lists given to `queue` for the frame of `token`.
+///
+/// # Safety
+/// That many lists.
+pub unsafe fn execute(queue: usize, count: u32, lists: *const u64, token: u64, flags: u32) -> Call {
+    let mut out = vec![queue as u64, token, u64::from(flags)];
+    // SAFETY: the caller's lists.
+    out.extend(unsafe { words(lists, if lists.is_null() { 0 } else { count as usize }) });
+    Call::Other("execute", out)
+}
+
 thread_local! {
     /// What each comparison under way keeps, the innermost last: a call goes
     /// to that one alone.

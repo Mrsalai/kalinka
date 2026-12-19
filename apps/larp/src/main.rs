@@ -29,6 +29,7 @@ mod rain;
 mod record_room;
 mod run;
 mod shader;
+mod submit;
 mod subrender;
 mod targets;
 mod shader_manifest;

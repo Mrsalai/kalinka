@@ -322,6 +322,7 @@ pub fn run(
     crate::compute::install(&hash, image.base());
     crate::raytracing::install(&hash, image.base());
     crate::graphics::install(&hash, image.base());
+    crate::submit::install(&hash, image.base());
     crate::flush::install_ledger(&hash, image.base());
     crate::matcb::install(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
