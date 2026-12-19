@@ -25,6 +25,7 @@ mod pieces;
 mod rain;
 mod record_room;
 mod run;
+mod scene;
 mod shader;
 mod subrender;
 mod textures;
