@@ -1620,7 +1620,7 @@ mod tests {
             // Bits that differ, bits that are rubbish in the original, by
             // register: rax, then both halves of xmm0 to xmm3.
             let (mut differ, mut rubbish) = ([0u64; 9], [0u64; 9]);
-            let (mut whole, mut samples) = (0, 0);
+            let (mut whole, mut samples, mut floats) = (0, 0, [0u64; 2]);
             let words = |halves: &[u64]| halves.iter().flat_map(|h| [*h as u32, (*h >> 32) as u32]).collect::<Vec<_>>();
             for round in 0..rounds {
                 let template = &templates[round as usize % 3];
@@ -1678,6 +1678,12 @@ mod tests {
                 let mut other = given;
                 other.0[4] = !given.0[4];
                 let z = go(first.base(), a, &other);
+                // Floats of xmm0 that differ: none of the two a number, which
+                // the order of a product's factors decides, or else.
+                let nan = |f: u32| f32::from_bits(f).is_nan();
+                for (f, g) in words(&x.0.0[2..4]).into_iter().zip(words(&y.0.0[2..4])).filter(|(f, g)| f != g) {
+                    floats[usize::from(!(nan(f) && nan(g)))] += 1;
+                }
                 if samples < 2 && x.0.0[2..4] != y.0.0[2..4] {
                     samples += 1;
                     println!("title+{:#x}: xmm0 {:08x?} and {:08x?}", m.old, words(&x.0.0[2..4]), words(&y.0.0[2..4]));
@@ -1699,7 +1705,8 @@ mod tests {
                 lists.entry("rax, rubbish in the original too").or_default().push(format!("{:x}", m.old));
             }
             if differ[1..3] != [0, 0] {
-                lists.entry("xmm0").or_default().push(format!("{:x}({})", m.old, bits(&differ[1..3])));
+                let [nans, other] = floats;
+                lists.entry("xmm0").or_default().push(format!("{:x}({}; {nans} floats NaN in both, {other} not)", m.old, bits(&differ[1..3])));
             }
             if differ[0] & !rubbish[0] != 0 && differ[1..3] != [0, 0] {
                 lists.entry("BOTH rax and xmm0").or_default().push(format!("{:x}", m.old));
