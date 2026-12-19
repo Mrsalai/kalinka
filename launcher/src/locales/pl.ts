@@ -1,4 +1,12 @@
 export default {
+  "Playtime": "Czas gry",
+  "Total time open": "Łączny czas uruchomienia",
+  "Active gameplay (est.)": "Aktywna gra (szacunkowo)",
+  "Current session": "Bieżąca sesja",
+  "Last session": "Ostatnia sesja",
+  "{0} open · {1} active": "{0} uruchomienia · {1} aktywnej gry",
+  "Playtime unavailable": "Czas gry niedostępny",
+  "Tracking playtime": "Rejestrowanie czasu gry",
   "Launcher and core builds differ. Shader preparation may fail.": "Launcher i rdzeń pochodzą z różnych kompilacji. Przygotowanie shaderów może się nie powieść.",
   "No matching bundled vodka.exe found.": "Nie znaleziono pasującego pliku vodka.exe w pakiecie.",
   "Use bundled vodka.exe": "Użyj dołączonego vodka.exe",

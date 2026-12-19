@@ -100,6 +100,7 @@ import {
 } from './types'
 import { navigationIndex } from './ui'
 import { invoke } from '@tauri-apps/api/core'
+import { connectPlaytime } from './playtime'
 import { listen } from '@tauri-apps/api/event'
 import './mods.css'
 import './theme.css'
@@ -569,6 +570,7 @@ async function main(): Promise<void> {
     await resolvePendingImport(app)
   }
   mountShell()
+  void connectPlaytime()
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([

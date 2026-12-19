@@ -1,6 +1,14 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Playtime": "플레이 시간",
+  "Total time open": "총 실행 시간",
+  "Active gameplay (est.)": "실제 플레이 시간(추정)",
+  "Current session": "현재 세션",
+  "Last session": "마지막 세션",
+  "{0} open · {1} active": "{0} 실행 · {1} 플레이",
+  "Playtime unavailable": "플레이 시간을 확인할 수 없음",
+  "Tracking playtime": "플레이 시간 추적 중",
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",
   "No matching bundled vodka.exe found.": "빌드가 일치하는 동봉된 vodka.exe를 찾지 못했습니다.",
   "Use bundled vodka.exe": "동봉된 vodka.exe 사용",
