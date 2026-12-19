@@ -217,7 +217,7 @@ pub(crate) enum Kind {
     /// The tables of a stage, by their lists of numbers (`crate::slotwords`).
     Lists,
 }
-const KINDS: usize = 6;
+pub(crate) const KINDS: usize = 6;
 const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles", "table lists"];
 /// By kind: the same, others, without a native source.
 static COUNTS: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
@@ -226,6 +226,13 @@ static SAID: AtomicU64 = AtomicU64::new(0);
 /// An argument bound natively, or not for want of a source.
 pub(crate) fn took(kind: Kind, native: bool) {
     COUNTS[kind as usize][if native { 0 } else { 2 }].fetch_add(1, Relaxed);
+}
+
+/// `n` arguments of the kind numbered `kind` bound natively.
+pub(crate) fn took_many(kind: usize, n: u64) {
+    if n != 0 {
+        COUNTS[kind][0].fetch_add(n, Relaxed);
+    }
 }
 
 /// One counted as the same is not.
@@ -307,6 +314,7 @@ pub(crate) fn report() {
         })
         .collect();
     tracing::info!("native arguments ({:?}):{line}", mode());
+    crate::draw::whole::report();
     let refused = crate::slotwords::refused();
     if !refused.is_empty() {
         tracing::info!("native arguments, stages whose table lists are made as before:{refused}");

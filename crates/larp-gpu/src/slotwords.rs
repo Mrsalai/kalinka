@@ -168,6 +168,11 @@ static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// A stage bound from the twin with the rest of its dispatch.
+pub(crate) fn took_whole() {
+    count_here(1, 0, 0);
+}
+
 /// The same for the report of the native arguments, by [`Why`].
 static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 

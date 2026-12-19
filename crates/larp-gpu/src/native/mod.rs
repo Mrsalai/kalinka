@@ -29,6 +29,11 @@ pub mod compute {
     pub use crate::list::thin::packet::{Packet, Run};
 }
 
+/// What the engine's draws become.
+pub mod graphics {
+    pub use crate::list::thin::packet::{Draw, Fixed, Packet};
+}
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};

@@ -13,6 +13,7 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
 use larp_hle::listcalls::Call;
+use larp_hle::native::graphics::{Fixed, Packet};
 
 use crate::compute::{SEND_BARRIERS, engine, get, list_of, method, put};
 
@@ -34,15 +35,25 @@ const BOTH: u64 = 0x70_0000_F0FF;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static WAY: AtomicU8 = AtomicU8::new(0);
 
-/// The list's methods, called, or only noted.
-struct Out {
+/// The list's methods, called, or only noted, or put into a draw's packet.
+struct Out<'a> {
     list: usize,
     noted: Option<Vec<Call>>,
+    packet: Option<&'a mut Packet>,
 }
 
-impl Out {
+impl Out<'_> {
     /// Method `at` with one value of up to 64 bits.
     unsafe fn value(&mut self, at: usize, name: &'static str, value: u64) {
+        if let Some(p) = &mut self.packet {
+            return match at {
+                0xA0 => p.topology(value as u32),
+                0xC0 => p.stencil(value as u32),
+                0xC8 => p.pipeline(value as usize),
+                0x470 => p.quad_mask(value),
+                _ => unreachable!("no packet has {name}"),
+            };
+        }
         match &mut self.noted {
             Some(n) => n.push(Call::Other(name, vec![value])),
             // SAFETY: the list's method with its argument.
@@ -51,13 +62,16 @@ impl Out {
     }
     /// Method `at` with nothing the layer acts on: not noted.
     unsafe fn hint(&mut self, at: usize, a: u64, b: usize) {
-        if self.noted.is_none() {
+        if self.noted.is_none() && self.packet.is_none() {
             // SAFETY: as above; a method of fewer arguments leaves the last.
             unsafe { method!(self.list, at, u64, usize)(self.list, a, b) };
         }
     }
     /// Method `at(count, items)`, or with `first` before them.
     unsafe fn items<T: Copy>(&mut self, at: usize, name: &'static str, first: Option<u32>, items: &[T]) {
+        if let Some(p) = &mut self.packet {
+            return p.fixed(fixed(at), items);
+        }
         // SAFETY: plain data; the list's method copies it.
         unsafe {
             match (&mut self.noted, first) {
@@ -69,6 +83,9 @@ impl Out {
     }
     /// Method `at(item or null)`.
     unsafe fn item<T: Copy>(&mut self, at: usize, name: &'static str, item: Option<&T>) {
+        if let Some(p) = &mut self.packet {
+            return p.fixed(fixed(at), item.map_or(&[], std::slice::from_ref));
+        }
         let p = item.map_or(std::ptr::null(), std::ptr::from_ref);
         // SAFETY: as above.
         unsafe {
@@ -79,11 +96,26 @@ impl Out {
         }
     }
     unsafe fn depth_bounds(&mut self, [from, to]: [f32; 2]) {
+        if let Some(p) = &mut self.packet {
+            return p.depth_bounds([from, to]);
+        }
         match &mut self.noted {
             Some(n) => n.push(Call::Other("depth_bounds", vec![u64::from(from.to_bits()), u64::from(to.to_bits())])),
             // SAFETY: as above.
             None => _ = unsafe { method!(self.list, 0x230, f32, f32)(self.list, from, to) },
         }
+    }
+}
+
+/// What the list's method at byte `at` sets.
+fn fixed(at: usize) -> Fixed {
+    match at {
+        0xA8 => Fixed::Viewports,
+        0xB0 => Fixed::Scissors,
+        0xB8 => Fixed::Blend,
+        0x178 => Fixed::Indices,
+        0x180 => Fixed::Vertices,
+        _ => unreachable!("no packet has the method at {at:#x}"),
     }
 }
 
@@ -294,11 +326,11 @@ extern "system" fn flush(context: usize, bits: u64) {
             original(context, bits);
             return;
         }
-        if WAY.load(Relaxed) != 1 {
+        if WAY.load(Relaxed) == 2 {
             compared(context, bits, original);
             return;
         }
-        let mut out = Out { list: list_of(context), noted: None };
+        let mut out = Out { list: list_of(context), noted: None, packet: None };
         let bits = state(context, bits, &mut out);
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
         barriers(context + 0x1_2780);
@@ -306,6 +338,30 @@ extern "system" fn flush(context: usize, bits: u64) {
             let bindings: extern "system" fn(usize, u64) = std::mem::transmute(engine(BINDINGS));
             bindings(context, bits);
         }
+    }
+}
+
+/// What [`flush`] and the bindings behind it state (or, without `all`, the
+/// bindings alone), into the packet of a draw on `list`. Where the targets
+/// change the engine's function states it on the list, before the packet.
+pub(crate) unsafe fn flush_packet(context: usize, list: usize, all: bool, bits: u64, packet: &mut Packet) {
+    // SAFETY: as in `flush`.
+    unsafe {
+        let mut bits = bits;
+        if all {
+            if bits & TARGETS != 0 {
+                let original: extern "system" fn(usize, u64) = std::mem::transmute(ORIGINAL.load(Acquire));
+                original(context, bits);
+                return;
+            }
+            bits = state(context, bits, &mut Out { list, noted: None, packet: Some(&mut *packet) });
+            let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
+            barriers(context + 0x1_2780);
+            if bits & BOTH == 0 {
+                return;
+            }
+        }
+        crate::graphics::tables_packet(context, bits, packet);
     }
 }
 
@@ -321,7 +377,7 @@ unsafe fn compared(context: usize, bits: u64, original: extern "system" fn(usize
     // SAFETY: as in `flush`; what is written is put back.
     unsafe {
         let before = fields(context);
-        let mut out = Out { list: 0, noted: Some(Vec::new()) };
+        let mut out = Out { list: 0, noted: Some(Vec::new()), packet: None };
         state(context, bits, &mut out);
         let ours = fields(context);
         put(context + 0x1_2310, before.0);
@@ -352,7 +408,7 @@ pub fn install(base: usize, way: u8) {
     // SAFETY: an offset of this exact image, whose bytes are compared first;
     // no title code runs yet.
     match unsafe { larp_loader::detour(base + STATE, &ENTRY, &[], flush as *const () as usize, &ORIGINAL) } {
-        Ok(()) => tracing::info!("native graphics: title+{STATE:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
+        Ok(()) => tracing::info!("native graphics: title+{STATE:#x} is {}", if way == 2 { "compared" } else { "replaced" }),
         Err(e) => tracing::error!("native graphics: title+{STATE:#x} not replaced: {e}"),
     }
 }
@@ -366,6 +422,25 @@ mod tests {
         assert_eq!(scissor([0, 0, 1920, 1080], [0.0, 0.0, 1280.0, 720.0]), [0, 0, 1280, 720]);
         assert_eq!(scissor([10, 20, 30, 40], [0.0, 0.0, 1280.0, 720.0]), [10, 20, 40, 60]);
         assert_eq!(scissor([0, 0, 50, 50], [100.5, 60.0, 200.0, 200.0]), [100, 60, 100, 60], "outside: empty");
+    }
+
+    #[test]
+    fn a_packet_takes_every_method_the_state_calls() {
+        let mut packet = Packet::draw();
+        let mut out = Out { list: 0, noted: None, packet: Some(&mut packet) };
+        // SAFETY: into a packet: no list is called.
+        unsafe {
+            for at in [0xA0, 0xC0, 0xC8, 0x470] {
+                out.value(at, "a value", 1);
+            }
+            out.hint(0x110, 1, 0);
+            out.items(0x180, "vertex_buffers", Some(0), &[View { address: 1, bytes: 2, kind: 3 }]);
+            out.items(0xB0, "scissors", None, &[[0i32; 4]]);
+            out.items(0xA8, "viewports", None, &[[0u32; 6]]);
+            out.item(0x178, "index_buffer", None::<&View>);
+            out.item(0xB8, "blend_factor", Some(&[0f32; 4]));
+            out.depth_bounds([0.0, 1.0]);
+        }
     }
 
     #[test]
