@@ -68,6 +68,33 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Output-to-internal scale of the upscaler last applied (f32 bits); DLSS
+/// Quality (2/3) until the scale option is seen.
+static SHARP_SCALE: AtomicU32 = AtomicU32::new(0x3f2a_aaab);
+/// True while `LARP_SHARPENING=auto` is in effect.
+static AUTO_SHARPEN: AtomicBool = AtomicBool::new(false);
+
+/// Sharpening strength for `LARP_SHARPENING=auto`: stronger when the upscaler
+/// renders fewer pixels, subtle at native (DLAA). 1.0 -> 0.15, 0.77 -> 0.39,
+/// 0.667 (Quality) -> 0.50, 0.58 (Balanced) -> 0.59, 0.5 (Performance) -> 0.68,
+/// 0.333 (Ultra Performance) -> 0.85.
+fn auto_sharpen_strength(scale: f64) -> f64 {
+    (0.15 + (1.0 - scale) * 1.05).clamp(0.15, 0.85)
+}
+
+fn current_scale() -> f64 {
+    f64::from(f32::from_bits(SHARP_SCALE.load(Ordering::Relaxed)))
+}
+
+/// `off`, a number from 0 to 1, or `auto` (`-1.0`: follows the upscaler scale).
+fn parse_sharpening_env(text: &str) -> Option<f64> {
+    match text.trim() {
+        t if t.eq_ignore_ascii_case("off") => Some(0.0),
+        t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
+        t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+    }
+}
+
 fn definitions() -> impl Iterator<Item = &'static Setting> {
     SETTINGS.iter().chain(panels::EXTRA)
 }
@@ -81,8 +108,21 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
 }
 
 impl Opt {
-    /// The number this run writes, if any.
+    /// The number this run writes, if any. `LARP_SHARPENING=auto` is reported
+    /// as the strength it works out to at the current upscaler scale.
     fn written(&self) -> Option<f64> {
+        self.raw_written().map(|v| {
+            if self.def.target == Target::Sharpening && v < 0.0 {
+                auto_sharpen_strength(current_scale())
+            } else {
+                v
+            }
+        })
+    }
+
+    /// The number as given (environment or the file), before derived values:
+    /// `-1` for `LARP_SHARPENING=auto`.
+    fn raw_written(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -270,11 +310,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" if s.target == Target::Upscaler => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // A strength from 0 to 1, or off.
-        Target::Sharpening => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
-            t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
-        },
+        // A strength from 0 to 1, off, or auto (the strength follows the upscaler scale).
+        Target::Sharpening => parse_sharpening_env(&text),
         // Upscaler sharpening filter: rcas (0), cas (1) or nis (2).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "rcas" => Some(0.0),
@@ -381,8 +418,24 @@ fn ours(def: &Setting, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::UpscalerScale => {
+            if let Some(scale) = value {
+                SHARP_SCALE.store((scale as f32).to_bits(), Ordering::Relaxed);
+            }
+            larp_gpu::dlss::ask_scale(value);
+            if AUTO_SHARPEN.load(Ordering::Relaxed) {
+                larp_gpu::sharpen::ask(auto_sharpen_strength(current_scale()));
+            }
+        }
+        Target::Sharpening => {
+            let auto = value.is_some_and(|v| v < 0.0);
+            AUTO_SHARPEN.store(auto, Ordering::Relaxed);
+            if auto {
+                larp_gpu::sharpen::ask(auto_sharpen_strength(current_scale()));
+            } else {
+                larp_gpu::sharpen::ask(value.unwrap_or(0.2));
+            }
+        }
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
@@ -571,7 +624,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let opts = options(&path, &file);
     for o in &opts {
-        ours(o.def, o.written());
+        ours(o.def, o.raw_written());
         if o.def.key == "frame_rate" {
             larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
             note_frame_cap(o.written());
@@ -1769,6 +1822,35 @@ mod tests {
         assert_eq!(parse(def, "NIS"), Some(Some(2)));
         assert_eq!(parse(def, "2"), Some(Some(2)));
         assert_eq!(parse(def, "3"), None);
+    }
+
+    #[test]
+    fn auto_sharpening_follows_upscaler_scale() {
+        let q = super::auto_sharpen_strength(2.0 / 3.0);
+        assert!((q - 0.5).abs() < 1e-9, "{q}");
+        assert!(super::auto_sharpen_strength(1.0) < q, "DLAA stays subtle");
+        assert!(super::auto_sharpen_strength(0.5) > q, "Performance is sharper");
+        assert!(super::auto_sharpen_strength(1.0 / 3.0) > super::auto_sharpen_strength(0.5));
+        assert_eq!(super::auto_sharpen_strength(0.0), 0.85);
+        assert_eq!(super::parse_sharpening_env("auto"), Some(-1.0));
+        assert_eq!(super::parse_sharpening_env(" AUTO "), Some(-1.0));
+        assert_eq!(super::parse_sharpening_env("off"), Some(0.0));
+        assert_eq!(super::parse_sharpening_env("0.5"), Some(0.5));
+        assert_eq!(super::parse_sharpening_env("auto2"), None);
+        assert_eq!(super::parse_sharpening_env("-1"), None);
+        // `auto` becomes the strength for the current scale (DLSS Quality
+        // until the scale option is applied).
+        let def = SETTINGS.iter().find(|d| d.target == Target::Sharpening).unwrap();
+        let opt = super::Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: Some(("auto".to_owned(), -1.0)),
+        };
+        assert_eq!(opt.raw_written(), Some(-1.0));
+        assert!((opt.written().unwrap() - 0.5).abs() < 1e-9, "{:?}", opt.written());
     }
 
     #[test]
