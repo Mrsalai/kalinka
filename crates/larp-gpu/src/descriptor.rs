@@ -2614,6 +2614,11 @@ extern "system" fn start(this: This) -> u64 {
     heap(this).start
 }
 
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("descriptor heap", FUNCTIONS.0.as_ptr(), 24)]
+}
+
 /// IUnknown 3, object 4, device child 1, heap 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<DESCRIPTOR_HEAP, 24>());

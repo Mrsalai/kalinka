@@ -129,6 +129,11 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
 
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("query heap", FUNCTIONS.0.as_ptr(), 24)]
+}
+
 /// IUnknown 3, object 4, device child 1.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<QUERY_HEAP, 24>());
