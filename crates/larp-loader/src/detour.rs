@@ -85,6 +85,7 @@ pub enum DetourError {
 /// that hold no relative branch; `hook` has the function's signature and
 /// lives as long as the process; no thread is executing those bytes (the
 /// write over them is not atomic: detours go in before the title runs).
+#[track_caller]
 pub unsafe fn detour(
     target: usize,
     displaced: &[u8],
@@ -173,6 +174,7 @@ pub unsafe fn detour(
         hook = format_args!("{hook:#x}"),
         "detour: placed"
     );
+    crate::rebuilt::hooked(target);
     Ok(())
 }
 
@@ -235,6 +237,7 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
 /// and does all the function did that its callers rely on, and lives as long
 /// as the process; no thread is executing those bytes (replacements go in
 /// before the title runs).
+#[track_caller]
 pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
     let len = entry.len();
     if crate::rebuilt::too_late(target) {
@@ -270,6 +273,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         hook = format_args!("{hook:#x}"),
         "replacement: placed"
     );
+    crate::rebuilt::hooked(target);
     Ok(())
 }
 
@@ -283,6 +287,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// `target` is a direct call in mapped code whose bytes are `old`; `hook`
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
+#[track_caller]
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
     if old[0] != 0xE8 {
         return Err(DetourError::OtherCode(target));
@@ -290,6 +295,9 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
         return Err(DetourError::OtherCode(target));
+    }
+    if crate::rebuilt::link_call(target, hook).map_err(|_| DetourError::Linked(target))? {
+        return Ok(());
     }
     let to = reach(target, hook)?;
     let mut new = [0xE8u8; 5];
@@ -313,6 +321,7 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
 /// `target` is mapped code whose bytes `old` are whole instructions, and
 /// `new` is code that may stand there; no thread is executing those bytes
 /// (patches go in before the title runs).
+#[track_caller]
 pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
     let len = old.len();
     if crate::rebuilt::too_late(target) {
@@ -335,6 +344,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
         VirtualProtect(target as *const _, len, before, &mut before);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
+    crate::rebuilt::hooked(target);
     Ok(())
 }
 
@@ -349,6 +359,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// `target` is mapped code whose bytes `old` are whole instructions that no
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
+#[track_caller]
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
