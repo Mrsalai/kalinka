@@ -2790,16 +2790,15 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some((limit, asked)) = kept_budget(crate::cardmem::figures(), kept_cap()) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = limit;
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -2859,6 +2858,13 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The kept-side ceiling and the free space to leave in the heaps.
+fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Option<(u64, u64)> {
+    let f = crate::cardmem::pressure_figures(figures)?;
+    let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+    Some((kept_limit(f.target(), cap), asked))
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -5124,6 +5130,19 @@ mod row_tests {
 mod kept_limit_tests {
     use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
+
+    #[test]
+    fn a_zero_card_budget_is_missing_even_with_a_kept_limit() {
+        let invalid = Figures { budget: 0, system: 0, used: 4 << 30 };
+        for cap in [None, Some(1024 << 20)] {
+            assert_eq!(super::kept_budget(None, cap), None);
+            assert_eq!(super::kept_budget(Some(invalid), cap), None);
+        }
+        // A real budget below the margin still has a valid (zero) target.
+        let small = Figures { budget: 128 << 20, system: 8 << 30, used: 64 << 20 };
+        assert_eq!(super::kept_budget(Some(small), None), Some((128 << 20, 320 << 20)));
+        assert_eq!(super::kept_budget(Some(small), Some(0)), Some((0, 320 << 20)));
+    }
 
     #[test]
     fn contended_trim_leaves_the_frame_available_for_a_split_submission() {
