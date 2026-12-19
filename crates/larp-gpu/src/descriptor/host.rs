@@ -721,7 +721,7 @@ const SINGLES: u32 = 1 << 17;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
-const STAGED: u32 = LIST_SLOTS - SINGLES;
+pub(super) const STAGED: u32 = LIST_SLOTS - SINGLES;
 
 const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
 

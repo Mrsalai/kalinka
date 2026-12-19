@@ -112,6 +112,7 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
 ///
 /// # Safety
 /// `at..at + bytes.len()` is mapped code no thread is running.
+#[track_caller]
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
     if crate::rebuilt::too_late(at) {
         bail!("the code at {at:#x} is off: the title runs from a rebuilt image already");
@@ -127,6 +128,7 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
         VirtualProtect(at as _, bytes.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
     }
+    crate::rebuilt::hooked(at);
     Ok(())
 }
 
@@ -144,6 +146,7 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
 ///
 /// # Safety
 /// `site` is mapped title code that no thread runs yet.
+#[track_caller]
 pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Result<()> {
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
@@ -151,6 +154,9 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
     let thunk = place(site, &before_thunk(before as usize, &[], target))?;
+    if crate::rebuilt::link_call(site, thunk)? {
+        return Ok(());
+    }
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
@@ -166,6 +172,7 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// # Safety
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
+#[track_caller]
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
@@ -176,6 +183,9 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
     let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    if let Some(linked) = crate::rebuilt::link(entry, thunk) {
+        return linked.map(drop);
+    }
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -188,6 +198,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
+#[track_caller]
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
