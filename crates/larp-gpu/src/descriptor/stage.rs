@@ -512,6 +512,8 @@ struct SetInner {
     ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+    /// Single slots its rows of copies lie in ([`bundle`]), and the heap they are of.
+    rows: Vec<(&'static super::host::HostHeap, u32, u32)>,
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -526,6 +528,47 @@ static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
 /// ([`changed`]).
 static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
+
+/// Slots in a row of `host`'s that show what `slots` do, in the calling thread's set
+/// for the frame: the first, the set ([`set_of`]), and whether they were made now.
+/// `keys`: what the slots show, each for itself, while no view has moved since
+/// `moved`: a slot of a set with its serial, any other alone.
+pub(crate) fn bundle(host: &'static super::host::HostHeap, keys: &[u64], slots: &[u32], moved: u64) -> Option<(u32, u64, bool)> {
+    const AT_ONCE: u32 = 64;
+    let heap = heap()?;
+    let n = slots.len() as u32;
+    with_mine(|m| {
+        m.begin();
+        let set = match m.rows.set {
+            Some(set) => set,
+            None => {
+                // A slot of its own says for the rows that the set stands.
+                let slot = m.slot(heap)?;
+                m.set.inner.lock().unwrap_or_else(|e| e.into_inner()).slots.push(slot);
+                heap.owner[slot as usize].store(m.set.serial, Release);
+                m.made += 1;
+                *m.rows.set.insert(u64::from(slot) << 46 | m.set.serial & SERIAL)
+            }
+        };
+        if m.rows.moved != moved {
+            m.rows.moved = moved;
+            m.rows.made.clear();
+        }
+        if let Some(&first) = m.rows.made.get(keys) {
+            return Some((first, set, false));
+        }
+        if m.rows.left.len() < n as usize {
+            let (first, taken) = host.dynamic_batch(n, AT_ONCE.max(n))?;
+            m.set.inner.lock().unwrap_or_else(|e| e.into_inner()).rows.push((host, first, taken));
+            m.rows.left = first..first + taken;
+        }
+        let first = m.rows.left.start;
+        m.rows.left.start += n;
+        host.copy_bundle(first, slots);
+        m.rows.made.insert(keys.into(), first);
+        Some((first, set, true))
+    })
+}
 
 /// A set's serial in a word beside one of its slots ([`set_of`]).
 const SERIAL: u64 = (1 << 46) - 1;
@@ -706,7 +749,10 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _, rows } = std::mem::take(inner);
+        for (host, first, n) in rows {
+            host.release(first, n);
+        }
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -3022,6 +3068,20 @@ struct Mine {
     /// `heap_told` reservations told.
     heap: Vec<(u64, u64)>,
     heap_told: u64,
+    /// Its set's rows of copies.
+    rows: Rows,
+}
+
+/// The rows of copies a thread made in its set ([`bundle`]).
+#[derive(Default)]
+struct Rows {
+    /// By what they are copies of, under the count `moved`.
+    made: HashMap<smallvec::SmallVec<[u64; 16]>, u32>,
+    moved: u64,
+    /// What is left of the slots taken last.
+    left: std::ops::Range<u32>,
+    /// One slot of the set, with the set's serial ([`set_of`]).
+    set: Option<u64>,
 }
 
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
@@ -3050,6 +3110,7 @@ impl Mine {
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
+            rows: Rows::default(),
         }
     }
 
@@ -3082,6 +3143,7 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
+        self.rows = Rows::default();
         self.set = FrameSet::new();
         count(N::Sets);
     }

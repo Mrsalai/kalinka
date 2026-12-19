@@ -575,6 +575,14 @@ impl State {
         steady_out: &mut bool,
         mut old: Option<(&crate::descriptor::Heap, &mut u64)>,
     ) -> Option<u32> {
+        use crate::native::bundles;
+        let at_fill = if bundles::mode() == bundles::Mode::Off { None } else { self.row_at_fill(list, compute, bundle, kind) };
+        if let Some((first, shifts)) = at_fill
+            && bundles::mode() == bundles::Mode::On
+        {
+            *shifts_out |= shifts;
+            return Some(first);
+        }
         let heap_key = self.view_heap_key();
         let mut inline: BundleSlots = [0; BUNDLE_INLINE];
         let mut wide = Vec::new();
@@ -590,12 +598,48 @@ impl State {
                 list, host, heap, heap_key, staged_here, compute, slot, entry, shape, kind, true, None, &mut false, steady,
             )
         });
+        if let Some((first, theirs)) = at_fill.filter(|_| all) {
+            row_checked(host, bundle, (first, theirs), slots, shifts);
+        }
         let first = if all { self.bundle_of(host, heap_key, kind, slots) } else { None };
         if first.is_some() {
             *shifts_out |= shifts;
             *steady_out &= steady;
         }
         first
+    }
+
+    /// The row of `bundle` as its table's fill made it (`crate::native::bundles`): its
+    /// first slot and the shifts of the stage. Where there is none, later fills of the
+    /// layout are told to make it.
+    fn row_at_fill(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        bundle: &crate::pipeline::host::BundlePlan,
+        kind: ResourceType,
+    ) -> Option<(u32, u32)> {
+        use crate::native::bundles::{self, Not};
+        let found = match bundles::row_of(bundle).filter(|_| kind == ResourceType::Srv) {
+            None => Err(Not::Kind),
+            Some((row, slot)) => {
+                let (index, table) = self.native_index(compute, slot, 0)?;
+                let found = crate::slotwords::row_at(index, crate::descriptor::stage::moved(), row.id);
+                if found == Err(Not::Made) {
+                    let at = self.table_slots[usize::from(compute)].get(usize::from(slot)).filter(|s| s.table == table);
+                    let layout = match at.map_or(Described::None, |s| s.described) {
+                        Described::Transient(layout) => layout,
+                        Described::Persistent(i) => crate::tablefill::persistent_layout(i),
+                        Described::None => 0,
+                    };
+                    bundles::wants().add(layout, row);
+                }
+                found
+            }
+        };
+        bundles::bound(found.map(|_| ()));
+        // (A view of it may be of the graphics heap, which the list holds once.)
+        found.ok().filter(|_| self.native_hold(list, Who::TableSrv))
     }
 
     /// With the check, before a bundle is bound as before: each entry's slot
@@ -744,6 +788,33 @@ fn fitting(shape: u8, shown: u8, arrays: bool) -> Fit {
         (11, 10) => Fit::Remade(Lack::Typed),
         (a, b) if a == UAV | 11 && b == UAV | 10 => Fit::Remade(Lack::Typed),
         _ => Fit::Other,
+    }
+}
+
+/// With the check: the row at `first`, and its shifts, beside the slots a look at each
+/// entry found.
+fn row_checked(
+    host: &crate::descriptor::host::HostHeap,
+    bundle: &crate::pipeline::host::BundlePlan,
+    (first, theirs): (u32, u32),
+    slots: &[u32],
+    shifts: u32,
+) {
+    use crate::descriptor::stage;
+    use crate::native::bundles;
+    for &(at, _, table, k, shape) in &bundle.entries {
+        let found = slots[usize::from(at)];
+        let source = bundles::source(first, at);
+        // (A view of nothing, and raw bytes of per-frame memory, have a slot of each list's own.)
+        let same = |s: u32| {
+            s == found
+                || stage::same_framed(s, found)
+                || host.slot_meta(s) == host.slot_meta(found) && !(stage::in_region(s) && stage::in_region(found))
+        };
+        let differs = !source.is_some_and(same) || theirs != shifts;
+        bundles::checked(differs.then(|| {
+            format!("register {at} at {first:#x}, table {table} entry {k} shape {shape:#x}: from {source:x?}, now {found:#x}, shifts {theirs:#x} {shifts:#x}")
+        }));
     }
 }
 
