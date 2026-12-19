@@ -28,6 +28,7 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -161,6 +162,8 @@ const ROW_EMS: f64 = 1.05;
 
 const WHITE: [u8; 4] = [0xFF; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+/// What a mouse icon picks out to press or move ([`mouse`]).
+const ORANGE: [u8; 4] = [0xFF, 0x80, 0x00, 0xFF];
 
 /// A position in ems, x right; y up from the baseline in a glyph, down from
 /// the first row's baseline once placed in a label.
@@ -706,6 +709,34 @@ fn draw_key_caps(
         let Some(keys) = controls(*number).and_then(labels) else {
             continue;
         };
+        // A mouse label alone is drawn as a mouse: what to press in orange
+        // in a third shape when the icon has one, else in the outline's
+        // black.
+        if let [only] = keys.as_slice()
+            && mouse::is_mouse(only)
+        {
+            let (outline, picked) = if rest.is_empty() {
+                (mouse::Drawing::one_colour(only), None)
+            } else {
+                match mouse::Drawing::two_colours(only) {
+                    Some(drawing) => (Some(drawing.outline), Some(drawing.picked)),
+                    None => (None, None),
+                }
+            };
+            let Some(drawn) = outline.and_then(|outline| gfx::shape(*front, BLACK, &outline)) else {
+                continue;
+            };
+            bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+            bodies.push(drawn);
+            for (index, &shape) in rest.iter().enumerate() {
+                let body = match (&picked, index) {
+                    (Some(picked), 0) => gfx::shape(shape, ORANGE, picked),
+                    _ => gfx::shape(shape, BLACK, &[]),
+                };
+                bodies.push(body.ok_or(Refusal::Unreadable)?);
+            }
+            continue;
+        }
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
@@ -1902,4 +1933,28 @@ mod tests {
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
     }
 
+    #[test]
+    fn a_mouse_label_is_a_mouse_picked_out_in_orange_when_a_shape_is_spare() {
+        use super::draw_key_caps;
+        const ORANGE_FILL: [u8; 8] = [1, 0, 0xFF, 0x80, 0, 0xFF, 0, 0x10];
+        let orange = |movie: &[u8]| {
+            shape_bodies(movie)
+                .iter()
+                .filter(|(_, body)| body.windows(8).any(|w| w == ORANGE_FILL))
+                .count()
+        };
+        let no_glyph = |_: char| None;
+        // Three shapes each: cap, black outline, orange part.
+        let three = draw_key_caps(&icon_movie(&known_icons()), &no_glyph, &|_| Some(vec!["LMB"])).unwrap();
+        assert_eq!(orange(&three), known_icons().len());
+        // Two shapes each: no shape to spare, nothing orange, still drawn.
+        let two: Vec<(u32, Vec<u16>)> = known_icons()
+            .into_iter()
+            .map(|(number, shapes)| (number, shapes[..2].to_vec()))
+            .collect();
+        let movie = icon_movie(&two);
+        let drawn = draw_key_caps(&movie, &no_glyph, &|_| Some(vec!["M\u{2191}"])).unwrap();
+        assert_eq!(orange(&drawn), 0);
+        assert_ne!(drawn, movie);
+    }
 }
