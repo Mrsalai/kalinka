@@ -468,6 +468,35 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
 }
 
 #[test]
+fn hdr_tone_mapping_follows_hdr_and_changes_live() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-tonemap-menu-{}.ini", std::process::id()));
+    let row = Some(Item::Option("hdr_tone_mapping"));
+    select(&mut s, Tab::Display, Item::Option("hdr"));
+    assert!(!s.menu.items.contains(&row));
+    press(&mut s, CONFIRM);
+    let after = s.menu.items.iter().position(|&i| i == Some(Item::Option("hdr_paper_white"))).unwrap();
+    assert_eq!(s.menu.items[after + 1], row);
+    s.menu.pending = None;
+
+    let i = s.opts.iter().position(|o| o.def.target == OptionTarget::HdrToneMapping).unwrap();
+    assert_eq!(s.opts[i].when(false), When::Now);
+    for (pick, text, status) in [
+        (Some(1), "on", "No effect while HDR10 is inactive."),
+        (Some(0), "off", ""),
+        (None, "default", ""),
+    ] {
+        change(&mut s, i, pick);
+        assert_eq!(crate::settings::ours_status(s.opts[i].def), status, "{text}");
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains(&format!("hdr_tone_mapping = {text}\n")), "{saved}");
+        assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, pick);
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn neural_rendering_round_trips_launcher_and_f10_choices() {
     if !isolated(&[]) { return }
     use crate::settings::options;

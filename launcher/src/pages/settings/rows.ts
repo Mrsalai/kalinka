@@ -97,7 +97,7 @@ function fields(keys: string[], filtering = false): string {
   return `<div class="flat-rows">${keys.map(key => {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
     if (!filtering) {
-      if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
+      if ((hdrSliderFields.includes(key) || key === 'hdr_tone_mapping') && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }

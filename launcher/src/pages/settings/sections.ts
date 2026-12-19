@@ -20,7 +20,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   ],
   display: [
     ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
-    ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
+    ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness', 'hdr_tone_mapping']],
     ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'hidePipelineBanner']],
   ],
   controls: [
