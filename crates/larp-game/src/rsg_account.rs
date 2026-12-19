@@ -73,7 +73,9 @@ pub const PATCHES: &[RewardPatch] = &[
 
 /// The writes for this exact build, or None for another executable.
 pub fn patches(blake3_hex: &str) -> Option<&'static [RewardPatch]> {
-    ORIGINAL_BUILD.eq_ignore_ascii_case(blake3_hex).then_some(PATCHES)
+    ORIGINAL_BUILD
+        .eq_ignore_ascii_case(blake3_hex)
+        .then_some(PATCHES)
 }
 
 #[cfg(test)]

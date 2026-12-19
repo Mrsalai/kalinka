@@ -32,7 +32,8 @@ unsafe fn install_patches(base: usize, patches: &[RewardPatch]) -> Result<()> {
             .checked_add(patch.rva)
             .context("RSG Account patch address overflow")?;
         // SAFETY: mapped entry of the verified build, by the caller's contract.
-        let found = unsafe { std::slice::from_raw_parts(address as *const u8, patch.pattern.len()) };
+        let found =
+            unsafe { std::slice::from_raw_parts(address as *const u8, patch.pattern.len()) };
         ensure!(
             found == patch.pattern,
             "RSG Account {} pattern differs; no reward patches installed",
@@ -49,8 +50,7 @@ unsafe fn install_patches(base: usize, patches: &[RewardPatch]) -> Result<()> {
                 // of checked write.
                 let _ = unsafe { larp_loader::patch(*done, new, old) };
             }
-            return Err(error)
-                .with_context(|| format!("RSG Account {} not patched", patch.name));
+            return Err(error).with_context(|| format!("RSG Account {} not patched", patch.name));
         }
         written.push((at, patch.expect(), patch.write));
     }
@@ -109,7 +109,11 @@ mod tests {
         image[0x30] ^= 0xFF;
         // SAFETY: readable local image; deliberately wrong bytes must be refused.
         assert!(unsafe { install_patches(image.as_mut_ptr() as usize, &patches()) }.is_err());
-        assert_eq!(image[0x12..0x14], CHECK_PATTERN[2..4], "the first site is left alone");
+        assert_eq!(
+            image[0x12..0x14],
+            CHECK_PATTERN[2..4],
+            "the first site is left alone"
+        );
     }
 
     #[test]
