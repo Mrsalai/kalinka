@@ -22,6 +22,7 @@ pub(crate) mod args;
 pub mod frameviews;
 pub(crate) mod drops;
 pub(crate) mod needs;
+pub(crate) mod ready;
 pub(crate) mod tally;
 pub mod texture;
 pub mod view;
@@ -41,6 +42,12 @@ pub mod graphics {
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+/// Whether what binds still do is counted ([`ready`]): the views' makers are
+/// asked for then.
+pub fn counts_readiness() -> bool {
+    ready::on()
+}
 
 pub fn level() -> u32 {
     static LEVEL: OnceLock<u32> = OnceLock::new();
@@ -137,6 +144,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 /// Called with the frame line, says it every thirty seconds.
 pub(crate) fn report() {
     drops::report();
+    ready::report();
     needs::report();
     args::report();
     frameviews::report();

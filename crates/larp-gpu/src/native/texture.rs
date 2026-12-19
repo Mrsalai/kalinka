@@ -496,22 +496,29 @@ pub fn watch(base: usize) {
 /// asked.
 static LOCKED: Mutex<BTreeMap<(String, [u32; 4]), u64>> = Mutex::new(BTreeMap::new());
 
-/// The engine maps `texture`.
-pub(crate) fn locked(texture: crate::object::This, at: u64) {
+/// The places in the engine this call comes from, the innermost first; none
+/// where its image is not known.
+pub(crate) fn asked_by<const N: usize>() -> Option<[u32; N]> {
     /// Where its code ends.
     const CODE: u64 = 0x700_0000;
     let base = IMAGE.load(Relaxed);
     if base == 0 {
-        return;
+        return None;
     }
     let mut frames = [std::ptr::null_mut(); 24];
     // SAFETY: room for the frames asked for.
     let n = unsafe { RtlCaptureStackBackTrace(1, 24, frames.as_mut_ptr(), std::ptr::null_mut()) };
-    let mut by = [0; 4];
+    let mut by = [0; N];
     let inside = frames[..usize::from(n)].iter().map(|&f| (f as u64).wrapping_sub(base)).filter(|&f| f < CODE);
     for (to, from) in by.iter_mut().zip(inside) {
         *to = from as u32;
     }
+    Some(by)
+}
+
+/// The engine maps `texture`.
+pub(crate) fn locked(texture: crate::object::This, at: u64) {
+    let Some(by) = asked_by::<4>() else { return };
     let what = format!("{}{}", if holds(at) { "native " } else { "" }, crate::resource::shape(texture));
     let mut locked = LOCKED.lock().unwrap_or_else(|e| e.into_inner());
     if locked.len() < 256 || locked.contains_key(&(what.clone(), by)) {

@@ -1510,7 +1510,11 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
+    let made = crate::native::ready::on().then(|| view.clone());
     let [i, generation] = words_for(view);
+    if let Some(view) = &made {
+        crate::native::ready::maker(view, i, generation);
+    }
     write_words(handle, i, generation, carried);
     true
 }
@@ -2271,6 +2275,7 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 fn event_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
+    crate::native::ready::maker(&host, i, generation);
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2333,6 +2338,7 @@ fn placed_record(handle: u64, view: &View) {
         return;
     }
     let [i, generation] = words_for_placed_normalized(view);
+    crate::native::ready::maker(view, i, generation);
     let carried = stage::carry(view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a

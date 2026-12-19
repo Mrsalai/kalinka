@@ -2729,6 +2729,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    crate::native::ready::view_made(&view, key);
     let kept = Arc::new(Kept {
         staged,
         view,
@@ -2930,6 +2931,7 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
+        crate::native::ready::view_made(&view, key);
         let framed = Framed {
             is_texture: super::host::is_texture_view(&view),
             view,
