@@ -277,6 +277,22 @@ fn shows_the_same(a: &View, b: &View) -> bool {
     }
 }
 
+/// Whether slot `index` shows the view of per-frame memory that record `r`
+/// names, in a set that has not ended, whichever thread's: for the list `live`
+/// the slot is that view's until the list ends, as its set can only end after
+/// the list went live.
+pub(crate) fn framed_as(index: u32, r: &Record, live: &Live) -> bool {
+    debug_assert!(live.serial() != 0, "a staged view looked at for a list not live");
+    let Some(heap) = heap() else { return false };
+    let Some(n) = numbered_in(heap.base, heap.slots, index) else { return false };
+    // The owner first: the view it found there is let go behind its set alone.
+    if heap.owner.get(n).is_none_or(|o| o.load(Acquire) == 0) {
+        return false;
+    }
+    let framed = heap.framed[n].load(Acquire).cast_const();
+    !framed.is_null() && live_ref(framed).key == u64::from(r.generation) << 32 | u64::from(r.i)
+}
+
 #[inline]
 pub(crate) fn in_region(index: u32) -> bool {
     REGION.get().is_some_and(|r| numbered_in(r.base, r.slots, index).is_some())
@@ -538,6 +554,8 @@ impl Drop for FrameSet {
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
     view: View,
+    /// The words of the record that names it, as the maps have them.
+    key: u64,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
@@ -2513,7 +2531,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
             return None;
         }
-        Some(match m.frame(heap, view, range) {
+        Some(match m.frame(heap, view, key, range) {
             Ok((framed, _)) => {
                 count(N::FallbackMade);
                 let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
@@ -2784,7 +2802,8 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if !within(&m.heap, range.0, range.1) {
             return [0; 5];
         }
-        let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let Ok((framed, position)) = m.frame(heap, view.clone(), key, range) else {
             return [0; 5];
         };
         count(N::Carried);
@@ -2881,7 +2900,7 @@ impl Mine {
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
     /// slot of the thread's set: it and its place in the set; what the
     /// list's entry is instead if it cannot.
-    fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
+    fn frame(&mut self, heap: &Heap, view: View, key: u64, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
             return Err(Got::Direct(Box::new(view)));
@@ -2914,6 +2933,7 @@ impl Mine {
         let framed = Framed {
             is_texture: super::host::is_texture_view(&view),
             view,
+            key,
             slot,
             index: heap.base + slot,
             range,
