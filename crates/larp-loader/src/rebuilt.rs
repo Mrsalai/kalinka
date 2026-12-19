@@ -36,6 +36,9 @@ use crate::PreparedImage;
 
 const SECTION: &str = ".larpmap";
 const MAGIC: &[u8; 8] = b"LARPMAP1";
+/// With a fourth number for each range: its length now, if its code is
+/// another than the original's, or 0.
+const WITH_OTHERS: &[u8; 8] = b"LARPMAP2";
 const PAGE: u32 = 0x1000;
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
@@ -48,6 +51,15 @@ struct Moved {
     old: u32,
     len: u32,
     new: u32,
+    /// How long it is now, if the rebuild put other code in its place. Then
+    /// only its begin means the same in both.
+    other: Option<u32>,
+}
+
+impl Moved {
+    fn new_len(&self) -> u32 {
+        self.other.unwrap_or(self.len)
+    }
 }
 
 /// Where the code of a rebuilt image went, as offsets in the image.
@@ -63,21 +75,27 @@ pub struct Map {
 
 impl Map {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let body = bytes.strip_prefix(MAGIC.as_slice()).context("not an address map")?;
+        let others = bytes.starts_with(WITH_OTHERS);
+        let magic = if others { WITH_OTHERS } else { MAGIC };
+        let body = bytes.strip_prefix(magic.as_slice()).context("not an address map")?;
         let (hash, body) = body.split_first_chunk::<32>().context("a short address map")?;
         let mut words = body.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
         let mut next = || words.next().context("a short address map");
         let (start, end, count) = (next()?, next()?, next()? as usize);
-        ensure!(count <= body.len() / 12, "a short address map");
+        ensure!(count <= body.len() / if others { 16 } else { 12 }, "a short address map");
         let moved = (0..count)
-            .map(|_| Ok(Moved { old: next()?, len: next()?, new: next()? }))
+            .map(|_| {
+                let (old, len, new) = (next()?, next()?, next()?);
+                let other = if others { Some(next()?).filter(|&len| len != 0) } else { None };
+                Ok(Moved { old, len, new, other })
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut back = moved.clone();
         back.sort_unstable_by_key(|m| m.new);
         let apart = |a: u32, len: u32, b: u32| a.checked_add(len).is_some_and(|end| end <= b);
         let sound = moved.iter().all(|m| m.len != 0 && m.old >= start && apart(m.old, m.len, end) && m.new >= end)
             && moved.windows(2).all(|w| apart(w[0].old, w[0].len, w[1].old))
-            && back.windows(2).all(|w| apart(w[0].new, w[0].len, w[1].new));
+            && back.windows(2).all(|w| apart(w[0].new, w[0].new_len(), w[1].new));
         ensure!(sound, "the address map's ranges overlap");
         Ok(Self { original: blake3::Hash::from_bytes(*hash), text: start..end, moved, back })
     }
@@ -88,13 +106,15 @@ impl Map {
     }
 
     fn to_new(&self, rva: u32) -> u32 {
-        self.unit(rva).map_or(rva, |m| m.new + (rva - m.old))
+        // The inside of a unit with other code is nowhere else.
+        let there = self.unit(rva).filter(|m| m.other.is_none() || rva == m.old);
+        there.map_or(rva, |m| m.new + (rva - m.old))
     }
 
     fn to_old(&self, rva: u32) -> u32 {
         let i = self.back.partition_point(|m| m.new <= rva);
-        let found = i.checked_sub(1).map(|i| self.back[i]).filter(|m| rva - m.new < m.len);
-        found.map_or(rva, |m| m.old + (rva - m.new))
+        let found = i.checked_sub(1).map(|i| self.back[i]).filter(|m| rva - m.new < m.new_len());
+        found.map_or(rva, |m| if m.other.is_some() { m.old } else { m.old + (rva - m.new) })
     }
 }
 
@@ -205,7 +225,7 @@ pub(crate) fn place(address: usize) -> Option<(&'static str, usize)> {
     let live = LIVE.get()?;
     let rva = live.rva(address)?;
     let map = &live.map;
-    let end = map.back.last().map_or(map.text.end, |m| m.new + m.len);
+    let end = map.back.last().map_or(map.text.end, |m| m.new + m.new_len());
     let what = if map.text.contains(&rva) {
         if map.unit(rva).is_some() { "old code" } else { "code that stayed" }
     } else if map.back.first().is_some_and(|m| (m.new..end).contains(&rva)) {
@@ -378,6 +398,12 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
         }
     }
     for unit in &changed {
+        // The tool leaves units alone that it is told of; this one it was not.
+        ensure!(
+            unit.other.is_none(),
+            "a hook changes title+{:#x}, which the rebuilt image has other code for: build it with that address in the list for --leave",
+            unit.old
+        );
         let at = (unit.old - map.text.start) as usize;
         let here = at..at + unit.len as usize;
         let to = live.base + unit.new as usize;
@@ -411,7 +437,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     }
     let mut stays = 0;
     let mut end = map.text.start;
-    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0 }]) {
+    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0, other: None }]) {
         // More than padding between two units: code that stayed.
         let between = &now[(end - map.text.start) as usize..(unit.old - map.text.start) as usize];
         if between.iter().any(|&b| b != 0xCC) {
@@ -531,8 +557,8 @@ fn aim(map: &Map, base: usize, page: &mut [u8]) -> usize {
         let field = at + 6..at + 14;
         let to = u64::from_le_bytes(page[field.clone()].try_into().expect("eight bytes"));
         let Some(rva) = to.checked_sub(base as u64).and_then(|rva| u32::try_from(rva).ok()) else { continue };
-        if let Some(unit) = map.unit(rva) {
-            let new = base as u64 + u64::from(unit.new + (rva - unit.old));
+        if map.unit(rva).is_some() {
+            let new = base as u64 + u64::from(map.to_new(rva));
             page[field].copy_from_slice(&new.to_le_bytes());
             count += 1;
         }
@@ -581,6 +607,12 @@ fn page_of_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Mov
     let end = start + bytes.len() as u32;
     let first = map.moved.partition_point(|m| m.old + m.len <= start);
     for m in map.moved[first..].iter().take_while(|m| m.old < end) {
+        if m.other.is_some() {
+            // Its copy says nothing about where instructions began.
+            let begin = m.old.max(start) - start;
+            bytes[begin as usize..((m.old + m.len).min(end) - start) as usize].fill(0xCC);
+            continue;
+        }
         instructions(copy(m), |at| {
             let rva = m.old + at as u32;
             if (start..end).contains(&rva) {
@@ -671,6 +703,10 @@ unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(live) = LIVE.get().filter(|_| executed) else { return EXCEPTION_CONTINUE_SEARCH };
     let Some(unit) = live.rva(at).and_then(|rva| live.map.unit(rva)) else { return EXCEPTION_CONTINUE_SEARCH };
     let rva = (at - live.base) as u32;
+    if unit.other.is_some() && rva != unit.old {
+        // Nowhere to go on: the report names the place.
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     FAULTS.fetch_add(1, Ordering::Relaxed);
     fill(live, (rva - live.map.text.start) / PAGE);
     {
@@ -730,6 +766,22 @@ mod tests {
             assert_eq!((map.to_new(old), map.to_old(new)), (new, old));
         }
         assert!(Map::parse(&MAGIC[..]).is_err());
+    }
+
+    #[test]
+    fn a_unit_with_other_code_is_known_by_its_begin_alone() {
+        let mut bytes = WITH_OTHERS.to_vec();
+        bytes.extend([0u8; 32]);
+        for v in [0x1000u32, 0x2000, 2, 0x1000, 32, 0x9100, 0x40, 0x1030, 8, 0x9000, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let map = Map::parse(&bytes).unwrap();
+        assert_eq!((map.to_new(0x1000), map.to_new(0x1004), map.to_new(0x1034)), (0x9100, 0x1004, 0x9004));
+        assert_eq!((map.to_old(0x9100), map.to_old(0x913F), map.to_old(0x9004)), (0x1000, 0x1000, 0x1034));
+        let mut page = vec![0x11u8; 0x1000];
+        page_of_traps(&map, 0x1000, &mut page, |m| &[0x90; 8][..m.len as usize]);
+        assert!(page[..0x20].iter().chain(&page[0x30..0x38]).all(|&b| b == 0xCC));
+        assert!(page[0x20..0x30].iter().all(|&b| b == 0x11));
     }
 
     #[test]
@@ -934,7 +986,8 @@ mod tests {
             .iter()
             .filter_map(|&m| only_computes(first.base() + m.old as usize, m.len as usize, &constants).map(|c| (m, c)))
             .collect();
-        println!("{} functions that only compute, {} of them with constants", found.len(), found.iter().filter(|f| f.1).count());
+        let others = found.iter().filter(|f| f.0.other.is_some()).count();
+        println!("{} functions that only compute, {} of them with constants, {others} with other code now", found.len(), found.iter().filter(|f| f.1).count());
         assert!(found.len() > 100);
 
         // One with a hook of ours, one with its first bytes replaced by a
@@ -960,7 +1013,7 @@ mod tests {
             }
             (len >= 5 && m.len as usize > len + 8).then(|| bytes[..len].to_vec())
         };
-        let mut hookable = found.iter().filter_map(|f| long(&f.0).map(|bytes| (f.0, bytes)));
+        let mut hookable = found.iter().filter(|f| f.0.other.is_none()).filter_map(|f| long(&f.0).map(|bytes| (f.0, bytes)));
         let (hooked, entry) = hookable.next().unwrap();
         let (patched, _) = hookable.next().unwrap();
         // SAFETY: mapped code nothing runs, of which the bytes are these.
@@ -1024,7 +1077,7 @@ mod tests {
                 // SAFETY: a unit of the mapped image.
                 let bytes = unsafe { std::slice::from_raw_parts((first.base() + m.old as usize) as *const u8, m.len as usize) };
                 let len = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE).decode().len() as u32;
-                (len >= 5 && m.len >= len + 5).then_some(m.old + len)
+                (m.other.is_none() && len >= 5 && m.len >= len + 5).then_some(m.old + len)
             })
             .collect();
         assert!(!inside.is_empty());
