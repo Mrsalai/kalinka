@@ -2946,6 +2946,9 @@ impl HostHeap {
             return (Mirrored::Resolved(view), entry, false);
         }
         if self.radeon_descriptor_holds && view.is_none() && crate::slotfree::waits(handle) {
+            if made.get() != 0 {
+                crate::faults::add(crate::faults::N::NullHeldBack, 1);
+            }
             return (Mirrored::Held, None, false);
         }
         let Some(view) = view else {
@@ -3024,6 +3027,11 @@ impl HostHeap {
                             (n, first)
                         });
                     }
+                }
+                if crate::faults::mode(crate::faults::Switch::DescriptorHolds).counts() && crate::slotfree::waits(handle) {
+                    use crate::faults::N;
+                    let buffer = self.mirrored_buffer(index);
+                    crate::faults::add(if buffer { N::BufferNulledEarly } else { N::OtherNulledEarly }, 1);
                 }
                 self.clear_stale(&mut made, index);
                 crate::texevents::not_shown(handle);

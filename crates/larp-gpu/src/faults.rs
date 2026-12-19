@@ -38,9 +38,13 @@ pub enum Switch {
     /// Cached views of a list that a later part of it, or a draw behind a
     /// write, would take again unread.
     CutCaches,
+    /// The host slot of a view slot the title freed, which is made null at
+    /// once but on AMD, where it waits for the lists that may read it
+    /// (`crate::vendor`, `radeon_descriptor_holds`).
+    DescriptorHolds,
 }
 
-const SWITCHES: [&str; 1] = ["LARP_CUT_CACHES"];
+const SWITCHES: [&str; 2] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS"];
 
 /// What `switch` is set to.
 #[inline]
@@ -54,11 +58,17 @@ pub fn mode(switch: Switch) -> Mode {
 pub enum N {
     ViewOfOtherPart,
     ViewBehindWrite,
+    BufferNulledEarly,
+    OtherNulledEarly,
+    NullHeldBack,
 }
 
-const NAMES: [&str; 2] = [
+const NAMES: [&str; 5] = [
     "cached views taken again by a later part of a cut list",
     "cached views taken again behind a write",
+    "slots of buffers made null while a list may read them",
+    "slots of other views made null while a list may read them",
+    "nulls held back (asked again while held)",
 ];
 
 static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];
