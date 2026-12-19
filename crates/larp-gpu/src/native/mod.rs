@@ -140,6 +140,7 @@ pub(crate) fn report() {
     view::report();
     texture::report();
     rt::report();
+    crate::rt::counted::report();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if level() == 0 {
         return;

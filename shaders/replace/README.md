@@ -209,7 +209,8 @@ A view declared with `positions` adds to the interface:
 - `u252 space1`, the counters: the replacement may add to the 16 dwords from byte 34000
   (`crate::rt::POSITION_COUNTS_AT`): per block b (0 to 3) at dword 3b lanes at its position test, 3b + 1 lanes
   with positions, 3b + 2 normals of length 0; at 12 lanes at the facing test, at 13 lanes passing it. The
-  diagnostics report prints them per frame.
+  diagnostics report prints them per frame. Behind them, from byte 34064, are the counters of
+  `scripts/count-rays.py` ("Counting the ray queries").
 
 All three are root UAVs (`RWByteAddressBuffer`), read only but the counters: the pool is written on one list
 and read on others, on both queues, so it stays in unordered access. Root views have no bounds: read an
@@ -256,6 +257,16 @@ translation over the wave's textures (the console compiler's loop that serves on
 
 Others started from the translation without an entry, its walks left in: the starting point of a replacement
 converted by hand, as `6d7fe7745ab9c6d8`'s was.
+
+## Counting the ray queries
+
+`python scripts/count-rays.py` compiles every replacement that traces once more, with `ray_counts.hlsli` before
+its source, into `target/shader-replace-counted`, beside copies of the other files. Run with
+`LARP_SHADER_REPLACE=<that folder>`: every 30 seconds the log has a line `ray queries, a frame over ...` with,
+for all and by program, the lanes that traced, those given a candidate, the candidates, the texture reads that
+test them and the commits. A candidate is a triangle that is not opaque; what a program forces opaque has none.
+The sources are not changed: the calls of a query are macros there, so write them plainly (`q.Proceed()`,
+`q.TraceRayInline(a, b, c, d)`). The counters cost time, so no times from such a run.
 
 ## Compiling
 
