@@ -103,7 +103,9 @@ pub(crate) enum Why {
     Buffer,
     /// Of no resource.
     Nothing,
-    /// The texture has no host texture yet, or the slot waits for its bytes.
+    /// The texture has no host texture yet ([`found_or_made`] makes it), or the
+    /// slot still shows what it did because a streamed texture's new levels are
+    /// not on the card: named now, a list could read them before their copy.
     Waiting,
     /// Unordered access to a depth texture: goes to its colour twin.
     Twin,
@@ -179,15 +181,43 @@ fn found(handle: u64) -> Result<u32, Why> {
     Ok(index)
 }
 
+/// [`found`], with the host texture of a resource object made if it is not yet,
+/// as a draw that reads the slot through a table makes it: its first use. What
+/// its memory holds goes up ahead of the next submission, so ahead of the list
+/// that is recorded now.
+fn found_or_made(handle: u64) -> Result<u32, Why> {
+    let first = found(handle);
+    if first != Err(Why::Waiting) {
+        return first;
+    }
+    let r = record(handle).ok_or(Why::Ended)?;
+    let waits = match descriptor::view_of_record(&r) {
+        Some(View::Shader(resource, _) | View::Unordered(resource, ..)) => {
+            resource != 0 && crate::resource::buffer_bytes(resource as This).is_none()
+        }
+        // (Streamed and placed: the slot is made when their bytes are there.)
+        _ => false,
+    };
+    let (host, index) = descriptor::mirror_of(handle).ok_or(Why::Ended)?;
+    if !waits {
+        return first;
+    }
+    MADE_AT_BIND.fetch_add(1, Relaxed);
+    host.mirror_by(index, handle, descriptor::host::By::Draw);
+    found(handle)
+}
+static MADE_AT_BIND: AtomicU64 = AtomicU64::new(0);
+
 /// The host slot of the view whose descriptor is at `handle` (+[`SLOT`] of the
 /// engine's view object), in the view heap shaders see: the same from the
-/// view's making to its end. `Err`: to be bound as before.
+/// view's making to its end. `Err`: to be bound as before. For a thread that
+/// records a list, not from inside a submission.
 ///
 /// The list that names it must still hold the texture and say how it uses it,
 /// as for any view.
 #[allow(dead_code)] // Taken by the binding of lists and bundles.
 pub(crate) fn slot(handle: u64) -> Result<u32, Why> {
-    if mode() == Mode::On { found(handle) } else { Err(Why::Waiting) }
+    if mode() == Mode::On { found_or_made(handle) } else { Err(Why::Waiting) }
 }
 
 /// [`slot`] of the engine's view object at `view`.
@@ -437,9 +467,10 @@ pub(crate) fn report() {
     });
     tracing::info!(
         "native views ({:?}): made since the start {shader} shader, {unordered} unordered, {targets} target, {depth} \
-         depth; live now {} with a fixed slot, without:{without}; targets with a descriptor {}, depth {}",
+         depth; live now {} with a fixed slot, {} made at a bind, without:{without}; targets with a descriptor {}, depth {}",
         mode(),
         seen.fixed,
+        MADE_AT_BIND.load(Relaxed),
         kept[0],
         kept[1],
     );
@@ -502,6 +533,19 @@ mod tests {
         let seen = look(&mut all, true);
         assert_eq!((seen.fixed, seen.compared), (2, [2, 0, 0]));
 
+        // Bound before anything else has used its texture.
+        let mut second = std::ptr::null();
+        let mut other = vec![0u8; 1 << 18];
+        let at = other.as_mut_ptr() as u64;
+        assert_eq!(crate::resource::create_at_address(null, at, desc.as_ptr().cast(), 0, null.cast(), iid, &mut second), 0);
+        let early = heap.handle(6).unwrap();
+        // SAFETY: as above.
+        unsafe { make(second as usize, shown.as_ptr().cast(), early, false) };
+        assert!(crate::resource::host_copy_made(second).is_none());
+        assert_eq!((found(early), found_or_made(early)), (Err(Why::Waiting), Ok(6)));
+        assert!(crate::resource::host_copy_made(second).is_some(), "the bind was its first use");
+        assert_eq!(found_or_made(buffer), Err(Why::Ended));
+
         // A target's descriptor: kept, another for another view, ended with the texture.
         let mut place = [0u64; 14];
         let handle = place.as_mut_ptr() as u64;
@@ -520,6 +564,7 @@ mod tests {
         unsafe {
             let release: extern "system" fn(This) -> u32 = std::mem::transmute(*(*texture).table().add(2));
             assert_eq!(release(texture), 0);
+            assert_eq!(release(second), 0);
         }
         assert_eq!((found(srv), found(uav)), (Err(Why::Ended), Err(Why::Ended)), "its views name nothing");
         assert!(look(&mut all, true).without.contains_key(&Why::Ended));
