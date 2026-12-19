@@ -11,6 +11,7 @@ import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
+import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
@@ -70,6 +71,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
+  Benchmark: { label: 'Benchmark', icon: icons.benchmark, page: benchmarkPage },
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
   Mods: { label: 'Mods', icon: icons.mods, page: modsPage },
   System: { label: 'System', icon: icons.setup, page: systemPage },
@@ -151,6 +153,8 @@ function getTopbarSubtitle(): string {
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
+    case 'Benchmark':
+      return t('Measure frame rates with VIrage and compare runs.')
     case 'Saves':
       return t('VODKA backs up your saves before every import or update.')
     case 'Logs':
@@ -402,7 +406,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
+const primary: Tab[] = ['Settings', 'Benchmark', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
   System: ['Health', 'Runtimes', 'Logs'],
 }
@@ -607,6 +611,7 @@ function normalizeTab(value: string): Tab {
     case 'Settings':
     case 'Saves':
     case 'Mods':
+    case 'Benchmark':
     case 'System':
     case 'Logs': return value
     default: return 'Settings'
