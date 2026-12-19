@@ -18,6 +18,11 @@
 //! - `CopyBufferRegion` reads zeros, and nobody says so.
 //!
 //! So views and copies name the placed buffers, and all else an address.
+//!
+//! The same holds for the PC's own memory the CPU has cached (a custom heap,
+//! write-back, pool L0): the card reads and writes it as a buffer of any
+//! use, and the CPU sees that through a pointer mapped once, after the fence.
+//! The pages say the first for no custom heap and leave the second open.
 
 #[cfg(test)]
 mod tests {
@@ -44,6 +49,15 @@ mod tests {
     }
 
     fn properties(kind: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
+        // The PC's memory, cached by the CPU, which the card reaches over the bus.
+        if kind == D3D12_HEAP_TYPE_CUSTOM {
+            return D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+        }
         D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }
     }
 
@@ -69,7 +83,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a D3D12 device with resizable BAR"]
-    fn one_reserved_buffer_takes_both_kinds_of_memory() {
+    fn one_reserved_buffer_takes_every_kind_of_memory() {
         // SAFETY: every object lives until the queue has finished.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;
@@ -174,7 +188,7 @@ mod tests {
             device.CreateReservedResource(&buffer(1 << bits, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut whole).unwrap();
             let whole = whole.unwrap();
             let base = whole.GetGPUVirtualAddress();
-            for kind in [D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_DEFAULT] {
+            for kind in [D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_CUSTOM] {
                 for at in [0, (1u64 << bits) / 2 + 5 * HEAP, (1 << bits) - HEAP] {
                     let heap = heap(kind);
                     let tiles = (HEAP / TILE) as u32;
@@ -217,13 +231,16 @@ mod tests {
                             panic!("device removed at {at:#x}, kind {kind:?}, submission {at_fence}");
                         }
                     };
+                    let mut map = std::ptr::null_mut();
+                    if kind != D3D12_HEAP_TYPE_DEFAULT {
+                        placed.Map(0, None, Some(&mut map)).unwrap();
+                    }
+                    let map = map.cast::<u32>();
                     for round in 1..=4u32 {
                         let (first, second) = (0x1234_0000 | round, 0xCAFE_0000 | round);
                         let address = base + at;
-                        if kind == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                            let mut map = std::ptr::null_mut();
-                            placed.Map(0, None, Some(&mut map)).unwrap();
-                            map.cast::<u32>().write_volatile(first);
+                        if !map.is_null() {
+                            map.write_volatile(first);
                         } else {
                             let w = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: address, Value: first };
                             run(&|list| list.WriteBufferImmediate(1, &w, None));
@@ -243,6 +260,10 @@ mod tests {
                         run(&|list| list.CopyBufferRegion(&back, 0, &placed, 0, 64));
                         let got = std::slice::from_raw_parts(seen.add(8), 4);
                         assert_eq!(got, [first, first, first, second], "kind {kind:?} at {at:#x}, round {round}");
+                        if !map.is_null() {
+                            let seen: [u32; 4] = std::array::from_fn(|i| map.add(8 + i).read_volatile());
+                            assert_eq!(seen, got, "by the CPU's pointer, mapped once: kind {kind:?} at {at:#x}, round {round}");
+                        }
                     }
                 }
             }
