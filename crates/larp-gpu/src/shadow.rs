@@ -2917,7 +2917,7 @@ impl Shadow {
                 None
             };
             let (buffer, object_direct, slab) = match direct {
-                Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+                Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map, len as usize))), None),
                 None => match crate::ownedslab::shadow_buffer(size, false) {
                     Some((buffer, placed)) => (buffer, None, Some(placed)),
                     None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
@@ -4767,13 +4767,14 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to `dst_at` in `copy.buffer` ahead of the
+/// from `offset` in `upload` to `dst_at + at` in `copy.buffer` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) dst_at: u64,
     pub(crate) offset: u64,
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4865,14 +4866,18 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
-    // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
-    // allow it (falls through to the queued upload otherwise).
-    if matches!(why, Upload::Written)
-        && shadow.object_direct.is_some()
-        && let Some(write) = objdirect::begin(&shadow, crate::bufobj::Sent::Close)
-    {
-        write.finish();
-        return;
+    // `LARP_OBJECT_DIRECT`: striped 4 KiB dirty-tracked close/open-use upload
+    // (skips unchanged stripes, writes free stripes in place, and queues only
+    // busy dirty sub-ranges); falls back to whole-object direct/queued when
+    // `LARP_OBJECT_STRIPED=0`.
+    if matches!(why, Upload::Written) && shadow.object_direct.is_some() {
+        if objdirect::close_striped(&shadow) {
+            return;
+        }
+        if let Some(write) = objdirect::begin(&shadow, crate::bufobj::Sent::Close) {
+            write.finish();
+            return;
+        }
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -4957,9 +4962,21 @@ fn owned_upload_held(
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
             // A post-cut fallback can race a reserved first write. Wait for
-            // its stores to drain before taking a later snapshot.
-            let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
-            write_object(object, why, into);
+            // its stores to drain before taking a later snapshot, and keep
+            // per-stripe content hashes synchronized for later striped closes.
+            let mut writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            if let Some(state) = writing.as_deref_mut().filter(|_| objdirect::striped_enabled()) {
+                objdirect::with_snapshot(into.len(), |snap| {
+                    if !crate::host::read_title(object.start as *const u8, snap) {
+                        snap.fill(0);
+                    }
+                    into.copy_from_slice(snap);
+                    state.record_full(snap);
+                    crate::bufobj::sent(object, why, snap);
+                });
+            } else {
+                write_object(object, why, into);
+            }
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -4985,8 +5002,8 @@ fn owned_upload_held(
     let dst_at = shadow.base_offset();
     // A close transfers its lookup reference to the queue. Only first use
     // needs another reference because lookup also returns the copy.
-    objdirect::queued(&shadow);
-    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
+    objdirect::queued(&shadow, 0, len);
+    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5007,7 +5024,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
-        objdirect::taken(&send.copy, number);
+        objdirect::taken(&send.copy, send.at, send.len, number);
     }
     sends
 }
