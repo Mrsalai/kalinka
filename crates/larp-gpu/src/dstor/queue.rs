@@ -121,7 +121,7 @@ pub(crate) static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// Bytes of each staging buffer: what one request can unpack at most, and
 /// what unpacking on the card works through at once.
-pub(crate) const STAGING: u32 = 128 << 20;
+pub(crate) const STAGING: u32 = larp_formats::texpack::MOST;
 
 impl Queue {
     pub(crate) fn new(device: *mut c_void) -> Result<Queue, String> {

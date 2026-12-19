@@ -8,6 +8,12 @@
 //! its own size (`04FB0330`). So only the choice of the start is ours: the
 //! next free run from the cursor on that starts on 256 bytes. With none
 //! left the engine's function chooses, as before.
+//!
+//! Why no lock is needed: the engine's own functions take none. The cursor
+//! changes hands by one compare-exchange, so units up to its new place belong
+//! to one caller only, and only that caller clears their bits. A free sets
+//! bits of units its block alone held. Both are locked instructions on single
+//! words, here as in the engine, so either side's change is whole for the other.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed}};
 

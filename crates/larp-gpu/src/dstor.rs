@@ -1,6 +1,7 @@
 //! Microsoft's DirectStorage for PC (`dstorage.dll`, `dstoragecore.dll`),
 //! loaded from the program's folder or `LARP_DIRECTSTORAGE`. Not linked:
-//! without it everything goes the old way.
+//! without it everything goes the old way. They are loaded as they are found,
+//! with no check of signature or version: name only a folder you trust.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
