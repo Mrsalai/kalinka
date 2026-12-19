@@ -529,11 +529,14 @@ pub fn build(list: usize, builds: &[Build]) {
 
 /// Where the CPU finds the 8 bytes at `offset` of the engine's buffer
 /// `resource`; 0 if they are not there.
+/// (A buffer of `LARP_NATIVE` is named by the card's address, where the CPU
+/// has nothing: it maps the bytes elsewhere.)
 pub fn read_back(resource: usize, offset: u64) -> u64 {
     if resource == 0 {
         return 0;
     }
-    crate::list::buffer_range(resource as crate::object::This, offset, 8).map_or(0, |at| at as u64)
+    let at = crate::list::buffer_range(resource as crate::object::This, offset, 8).map_or(0, |at| at as u64);
+    if crate::pieces::holds(at, 8) { crate::pieces::cpu_side(at).map_or(0, |cpu| cpu as u64) } else { at }
 }
 
 /// The bytes the host needs: the result, its scratch, an update's scratch. All
