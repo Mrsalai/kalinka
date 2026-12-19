@@ -66,6 +66,22 @@
 //! | Only read by shaders | Rewritten by the CPU (created by `0034BEB0`) or filled by a copy: the bytes come from the memory at the engine's events (`crate::texevents`). Stay: the writer needs a place to write to |
 //! | Depth | May own a reservation of its own, freed by address (`04FB04DD`), and has a colour twin here. Stay for now |
 //! | The rest: targets and textures shaders write, volumes among them | **Native** |
+//!
+//! # What native means here
+//!
+//! The texture has no memory of the console's: none is taken (`02474690` is not
+//! called) and none is read. Its D3D12 texture is made in the same call, in the
+//! layout the engine names, not at its first use. It keeps an address as a name
+//! ([`take`]), in a range with nothing behind it, so what compares addresses
+//! (views in a second format, a smaller target in the same place) finds it as
+//! before, and an access shows at once.
+//!
+//! `LARP_NATIVE_TEXTURES=1` makes them so. `check` makes everything as before and
+//! compares [`describe`] with the description of the resource the engine made.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// What a texture is bound as (+0x0E).
 const TARGET: u16 = 0x20;
@@ -211,6 +227,8 @@ pub enum Why {
     InRows,
     OnlyRead,
     Depth,
+    /// The host made no texture of it, or no address was left.
+    Refused,
 }
 
 impl Why {
@@ -225,6 +243,7 @@ impl Why {
             Why::InRows => "in rows",
             Why::OnlyRead => "only read by shaders",
             Why::Depth => "depth",
+            Why::Refused => "refused",
         }
     }
 }
@@ -244,6 +263,195 @@ pub fn way(a: &Asked) -> Result<(), Why> {
         (a.bind & DEPTH != 0, Why::Depth),
     ];
     rules.iter().find(|r| r.0).map_or(Ok(()), |r| Err(r.1))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Off,
+    On,
+    /// Made as before, and [`describe`] compared with what the device was given.
+    Check,
+}
+
+/// `LARP_NATIVE_TEXTURES`.
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_NATIVE_TEXTURES").as_deref().map(str::trim) {
+        Ok("1") => Mode::On,
+        Ok("check") => Mode::Check,
+        _ => Mode::Off,
+    })
+}
+
+/// Addresses that only name: handed out in steps of the console's 64 KiB.
+struct Room {
+    next: u64,
+    end: u64,
+    /// Given back, by start: the length.
+    free: BTreeMap<u64, u64>,
+    taken: BTreeMap<u64, u64>,
+}
+
+impl Room {
+    const STEP: u64 = 1 << 16;
+
+    fn take(&mut self, bytes: u64) -> Option<u64> {
+        let len = bytes.max(1).checked_next_multiple_of(Self::STEP)?;
+        let found = self.free.iter().find(|f| *f.1 >= len).map(|(&at, &room)| (at, room));
+        let at = match found {
+            Some((at, room)) => {
+                self.free.remove(&at);
+                if room > len {
+                    self.free.insert(at + len, room - len);
+                }
+                at
+            }
+            None => {
+                let at = self.next;
+                self.next = at.checked_add(len).filter(|&end| end <= self.end)?;
+                at
+            }
+        };
+        self.taken.insert(at, len);
+        Some(at)
+    }
+
+    /// Whether `at` was taken. Its neighbours join it.
+    fn give(&mut self, at: u64) -> bool {
+        let Some(mut len) = self.taken.remove(&at) else { return false };
+        let mut start = at;
+        if let Some(after) = self.free.remove(&(at + len)) {
+            len += after;
+        }
+        if let Some((&before, &room)) = self.free.range(..at).next_back()
+            && before + room == at
+        {
+            (start, len) = (before, room + len);
+        }
+        self.free.insert(start, len);
+        true
+    }
+}
+
+static ROOM: Mutex<Option<Room>> = Mutex::new(None);
+static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn room() -> MutexGuard<'static, Option<Room>> {
+    ROOM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The front end reserved `[base, base + len)` for the names, with no memory.
+pub fn open(base: usize, len: usize) {
+    let (base, len) = (base as u64, len as u64);
+    *room() = Some(Room { next: base, end: base + len, free: BTreeMap::new(), taken: BTreeMap::new() });
+    RANGE[0].store(base, Relaxed);
+    RANGE[1].store(len, Relaxed);
+}
+
+/// Whether `at` is in the range of names: no memory lies there.
+#[inline]
+pub fn holds(at: u64) -> bool {
+    at.wrapping_sub(RANGE[0].load(Relaxed)) < RANGE[1].load(Relaxed)
+}
+
+/// Buffers the engine made at a name.
+static BUFFERS: AtomicU64 = AtomicU64::new(0);
+
+/// The engine made a buffer at `at`. At a name it would be read where nothing
+/// lies: a use of a texture's memory this module does not know.
+pub(crate) fn buffer_at(at: u64, bytes: u64) {
+    if holds(at) && BUFFERS.fetch_add(1, Relaxed) < 16 {
+        tracing::error!("native textures: a buffer of {bytes} bytes is made at {at:#x}, a texture's address with no memory");
+    }
+}
+
+/// The engine gives back the memory at `at`. Whether it was a name, and nothing
+/// is left to do.
+pub fn freed(at: u64) -> bool {
+    if !holds(at) {
+        return false;
+    }
+    if !room().as_mut().is_some_and(|r| r.give(at)) {
+        tracing::warn!("native textures: {at:#x} is given back, but was not taken");
+    }
+    true
+}
+
+/// Makes the texture `asked` describes, in `layout` (D3D12's, as the engine
+/// names it), cleared to `clear` (a format, then the value) where it is a
+/// target: the resource object for the engine, or `None`.
+///
+/// # Safety
+/// `iid` is an interface id the engine asks resources for.
+pub unsafe fn make(asked: &Asked, layout: u32, clear: Option<[u32; 5]>, iid: *const u8) -> Option<usize> {
+    let desc = describe(&asked.shape, asked.bind);
+    let at = room().as_mut()?.take(crate::resource::placed_bytes(&desc)?)?;
+    let made = crate::resource::create_native(at, &desc, layout, clear.as_ref(), iid.cast());
+    if made.is_none() {
+        freed(at);
+    }
+    made.map(|r| r as usize)
+}
+
+/// Textures made and their bytes on the console, by what became of them, what
+/// they are bound as and whether they are volumes.
+type Counted = BTreeMap<(Option<Why>, u16, bool), [u64; 2]>;
+static MADE: Mutex<Counted> = Mutex::new(BTreeMap::new());
+/// Descriptions that are the engine's, and that are not.
+static COMPARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn counted(asked: &Asked, way: Result<(), Why>) {
+    let bytes = crate::resource::placed_bytes(&describe(&asked.shape, asked.bind)).unwrap_or(0);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = made.entry((way.err(), asked.bind, asked.shape.kind() == 3)).or_default();
+    (e[0], e[1]) = (e[0] + 1, e[1] + bytes);
+}
+
+/// `theirs`: the description of the resource the engine made of `asked`.
+pub fn compare(asked: &Asked, theirs: &[u32; WORDS]) {
+    let mut ours = describe(&asked.shape, asked.bind);
+    // (Padding.)
+    (ours[1], ours[13]) = (theirs[1], theirs[13]);
+    let differs = ours != *theirs;
+    if COMPARED[usize::from(differs)].fetch_add(1, Relaxed) < 16 && differs {
+        tracing::warn!(?asked, ?ours, ?theirs, "native textures: a description is not the engine's (the first 16 are said)");
+    }
+}
+
+/// Called with the frame line, says it every thirty seconds.
+pub(crate) fn report() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if mode() == Mode::Off {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l.elapsed().as_secs() < 30) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let line = |native: bool| -> String {
+        let of = made.iter().filter(|m| m.0.0.is_none() == native);
+        of.map(|((why, bind, volume), [n, bytes])| {
+            let why = why.map_or("", Why::name);
+            let volume = if *volume { " volumes" } else { "" };
+            format!(" [{why} {bind:#x}{volume}: {n}, {:.1} MB]", *bytes as f64 / 1e6)
+        })
+        .collect()
+    };
+    let live = room().as_ref().map_or((0, 0), |r| (r.taken.len(), r.taken.values().sum::<u64>()));
+    tracing::info!(
+        "native textures ({:?}), made since the start, with the console memory each would take:{}; as before:{}; live \
+         native {}, {:.1} MB; buffers made at their addresses {}; descriptions compared: same {}, differ {}",
+        mode(),
+        line(true),
+        line(false),
+        live.0,
+        live.1 as f64 / 1e6,
+        BUFFERS.load(Relaxed),
+        COMPARED[0].load(Relaxed),
+        COMPARED[1].load(Relaxed),
+    );
 }
 
 #[cfg(test)]
@@ -330,5 +538,140 @@ mod tests {
         assert_eq!(with(12, 0x10), Err(Why::EngineTiled));
         assert_eq!(with(8, 0), Err(Why::InRows));
         assert_eq!(with(6, 3), Ok(()), "a volume is as good");
+    }
+
+    #[test]
+    fn a_name_is_given_again_whole() {
+        let mut room = Room { next: 0x10_0000, end: 0x20_0000, free: BTreeMap::new(), taken: BTreeMap::new() };
+        let [a, b, c] = [1, 0x1_0001, 0x1_0000].map(|n| room.take(n).unwrap());
+        assert_eq!([a, b, c], [0x10_0000, 0x11_0000, 0x13_0000]);
+        assert!(room.give(a) && room.give(c));
+        assert!(!room.give(c) && !room.give(b + 0x1_0000), "only what was taken");
+        assert_eq!(room.free.len(), 2);
+        assert!(room.give(b));
+        assert_eq!(room.free, BTreeMap::from([(0x10_0000, 0x4_0000)]), "the three are one again");
+        assert_eq!(room.take(0x2_0000), Some(a));
+        assert_eq!(room.take(0x3_0000), Some(0x14_0000), "too large for what is left there");
+        assert_eq!(room.take(1 << 20), None);
+        assert_eq!(room.take(1), Some(0x12_0000), "a refusal takes nothing");
+    }
+
+    /// Made, cleared as a target and read back; nothing lies at its address.
+    #[test]
+    #[ignore = "requires an isolated D3D12 device with enhanced barriers"]
+    fn a_target_without_console_memory_is_drawn_to() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        const BASE: u64 = 0x70_0000_0000;
+        const RGBA8: u8 = 28;
+        const RENDER_TARGET: u32 = 2;
+        open(BASE as usize, 1 << 30);
+        let asked = Asked {
+            bind: TARGET | WRITTEN | READ,
+            mem_flags: 0x980,
+            shape: shape([64, 32, 1], 1, RGBA8, 0xFF, 0, 1, [0; 3]),
+            shares: false,
+            bytes: false,
+            memory: false,
+            finished: false,
+        };
+        assert_eq!(way(&asked), Ok(()));
+        let clear = [u32::from(RGBA8), 1f32.to_bits(), 0, 0, 1f32.to_bits()];
+        let iid = std::ptr::from_ref(&crate::resource::PAGEABLE_IIDS[0]).cast();
+        // SAFETY: a resource's interface id.
+        let this = unsafe { make(&asked, RENDER_TARGET, Some(clear), iid) }.expect("a texture") as crate::object::This;
+        assert!(crate::resource::texture_memory(this).is_none(), "nothing reads it");
+        assert!(crate::resource::texture_desc(this).is_some());
+        assert_eq!(crate::resource::object_at(BASE), Some(crate::resource::ObjectAt::HostWritten), "found by its name");
+        let copy = crate::resource::host_copy_made(this).expect("made in the same call");
+        assert_eq!(copy.layout_of(0), Some(RENDER_TARGET));
+
+        let mut place = [0u64; 14];
+        let handle = place.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(), this, std::ptr::null(), handle);
+        let target = crate::native::view::target(handle, false).expect("a descriptor");
+        let device = &crate::host::host().unwrap().device;
+        // SAFETY: every object lives until the fence has passed.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256 * 32,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut back: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .unwrap();
+            let back = back.unwrap();
+            list.ClearRenderTargetView(target, &[1.0, 0.0, 0.0, 1.0], None);
+            let barrier = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                pResource: std::mem::transmute_copy(&copy.texture),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+            }]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 64,
+                            Height: 32,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&copy.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            let mut map = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut map)).unwrap();
+            let row = |y: usize| std::slice::from_raw_parts(map.cast::<u32>().add(64 * y), 64);
+            assert!((0..32).all(|y| row(y).iter().all(|&t| t == 0xFF00_00FF)), "red everywhere");
+
+            drop(copy);
+            // Slot 2 is its Release.
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*(*this).table().add(2));
+            assert_eq!(release(this), 0);
+        }
+        assert_eq!(crate::resource::object_at(BASE), None);
+        assert!(freed(BASE) && !freed(BASE - 1));
+        assert!(room().as_ref().unwrap().taken.is_empty());
     }
 }
