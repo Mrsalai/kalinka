@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod native_args;
+use crate::native::args;
 use std::collections::hash_map::Entry as HashEntry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -749,6 +751,9 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
+    /// The large buffers of streamed memory the list of that number holds
+    /// (`native_args`).
+    native_pieces: (u64, smallvec::SmallVec<[u16; 8]>),
     /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
     /// Raw COM pointers already kept on `kept_list`.
@@ -5989,6 +5994,7 @@ impl State {
             input_copies,
             rect_indirect_cache,
             fed_held,
+            native_pieces,
             kept_list,
             kept_ptrs,
             noted_pipelines,
@@ -6104,6 +6110,7 @@ impl State {
         input_copies.clear();
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
+        *native_pieces = Default::default();
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
@@ -7358,6 +7365,9 @@ impl State {
         let promoted_cache_on = self.flags.promoted_stage_cache;
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_or_replaced = false;
+        if args::mode() != args::Mode::Off {
+            self.native_ready(compute);
+        }
         lap.to(crate::flushlog::SETUP);
         for stage in &p.stages {
             let t = stage.translated();
@@ -7491,7 +7501,9 @@ impl State {
             }
             if cached_promoted_slot.is_none() {
                 const PROMOTED_BATCH: usize = 24;
-                if !stage.promoted_srvs.is_empty() {
+                if !stage.promoted_srvs.is_empty()
+                    && !self.native_bytes(list, stage, compute, &mut promoted_srv_shifts, &mut pending_cache)
+                {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                     let (srv_records, srv_valid) = if stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
@@ -7532,6 +7544,18 @@ impl State {
                             return false;
                         };
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
+                        if args::mode() == args::Mode::Check {
+                            let native = self.native_place(compute, table_slot, entry);
+                            if native.and_then(|at| at.as_bytes(max_bytes.max(16))).is_none() {
+                                self.native_missing(args::Kind::Bytes, compute, table_slot, entry);
+                            }
+                            args::compared(
+                                args::Kind::Bytes,
+                                native.and_then(|at| at.as_bytes(max_bytes.max(16))).map(|n| n.0 + u64::from(n.1)),
+                                gpu + u64::from(bias),
+                                || format!("table {table_slot} entry {entry}, {max_bytes} bytes, {native:x?}"),
+                            );
+                        }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
                         }
@@ -7586,8 +7610,12 @@ impl State {
                         {
                             let mut steady = true;
                             let pre_read = (idx < 32 && tsrv_valid & (1u32 << idx) != 0).then(|| tsrv_records[idx]);
-                            let Some((handle, bias)) = self
-                                .promoted_table_view_slot(
+                            let native = self.native_view(
+                                list, host, staged_here, compute, table_slot, entry, encoded_shape, ResourceType::Srv, &mut steady,
+                            );
+                            let Some((handle, bias)) = match native.filter(|_| args::mode() == args::Mode::On) {
+                                Some(native) => Some(native),
+                                None => self.promoted_table_view_slot(
                                     list,
                                     host,
                                     heap,
@@ -7602,8 +7630,10 @@ impl State {
                                     pre_read,
                                     &mut seen_synced,
                                     &mut steady,
-                                )
-                                .map(|(slot, bias)| (host.gpu_handle(slot), bias))
+                                ),
+                            }
+                            .inspect(|&old| Self::native_view_was(args::Kind::View, native, old, (table_slot, entry, encoded_shape)))
+                            .map(|(slot, bias)| (host.gpu_handle(slot), bias))
                             else {
                                 self.scratch.made = made;
                                 once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
@@ -7681,22 +7711,31 @@ impl State {
                             let mut unused_steady = false;
                             let mut uav_synced = false;
                             let pre_read = (idx < 32 && tuav_valid & (1u32 << idx) != 0).then(|| tuav_records[idx]);
-                            let Some((slot, bias)) = self.promoted_table_view_slot(
-                                list,
-                                host,
-                                heap,
-                                heap_key,
-                                staged_here,
-                                compute,
-                                table_slot,
-                                entry,
-                                encoded_shape,
-                                ResourceType::Uav,
-                                false,
-                                pre_read,
-                                &mut uav_synced,
+                            let native = self.native_view(
+                                list, host, staged_here, compute, table_slot, entry, encoded_shape, ResourceType::Uav,
                                 &mut unused_steady,
-                            ) else {
+                            );
+                            let Some((slot, bias)) = match native.filter(|_| args::mode() == args::Mode::On) {
+                                Some(native) => Some(native),
+                                None => self.promoted_table_view_slot(
+                                    list,
+                                    host,
+                                    heap,
+                                    heap_key,
+                                    staged_here,
+                                    compute,
+                                    table_slot,
+                                    entry,
+                                    encoded_shape,
+                                    ResourceType::Uav,
+                                    false,
+                                    pre_read,
+                                    &mut uav_synced,
+                                    &mut unused_steady,
+                                ),
+                            }
+                            .inspect(|&old| Self::native_view_was(args::Kind::Unordered, native, old, (table_slot, entry, encoded_shape)))
+                            else {
                                 self.scratch.made = made;
                                 once!("draw: dropped, no free dynamic descriptor slot for promoted table UAV");
                                 return false;
@@ -7915,7 +7954,9 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
-            if !stage.promoted_cbvs.is_empty() {
+            if !stage.promoted_cbvs.is_empty()
+                && (cached_promoted_slot.is_some() || !self.native_constants(list, stage, compute, &mut pending_cache))
+            {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
@@ -7965,6 +8006,15 @@ impl State {
                         else {
                             return false;
                         };
+                        if args::mode() == args::Mode::Check {
+                            let native = self.native_place(compute, table_slot, entry);
+                            if native.and_then(args::Place::as_constants).is_none() {
+                                self.native_missing(args::Kind::Constants, compute, table_slot, entry);
+                            }
+                            args::compared(args::Kind::Constants, native.and_then(args::Place::as_constants), gpu, || {
+                                format!("table {table_slot} entry {entry}, {native:x?}")
+                            });
+                        }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
                         }

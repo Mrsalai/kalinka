@@ -1825,6 +1825,16 @@ mod tests {
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
 #[track_caller]
+/// The large buffer of `address`, one of the range, and its number.
+pub(crate) fn large_of(address: u64) -> Option<(u16, Arc<Shadow>)> {
+    let slot = u16::try_from(slot_of(address)).ok()?;
+    Some((slot, large(slot)?))
+}
+
+pub(crate) fn large(slot: u16) -> Option<Arc<Shadow>> {
+    SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(usize::from(slot))?.clone()
+}
+
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;

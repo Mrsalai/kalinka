@@ -128,7 +128,7 @@ pub(crate) fn checks() -> bool {
 /// Whether the title's fills are to tell ([`filled`], [`global_filled`]).
 #[inline]
 pub fn fills() -> bool {
-    on() || switches()[0] || crate::ab::compared(crate::ab::What::Bind)
+    on() || switches()[0] || crate::native::args::mode() != crate::native::args::Mode::Off || crate::ab::compared(crate::ab::What::Bind)
 }
 
 /// Why a stage's tables were not bound from the twin.
@@ -266,6 +266,11 @@ pub(crate) fn make(host: &HostHeap, table: u64, first: u32, slots: u32) {
             data: card.map_or(0, |c| c.data),
             slots: card.map_or(0, |c| c.slots),
             twin: TWIN.get().map_or(&[], |t| t),
+            places: if crate::native::args::mode() == crate::native::args::Mode::Off {
+                &[]
+            } else {
+                Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 2]).collect())
+            },
         });
     });
 }
@@ -299,6 +304,20 @@ fn kind_of(slot: u64) -> usize {
     ((slot >> 32 & 15) as usize).checked_sub(1).unwrap_or(NOT_FILLED)
 }
 
+/// Whether the number kept in `slot` may no longer be its entry's. A view the
+/// engine keeps moves with a count ([`STAMP`]). One of per-frame memory ends
+/// with its thread's set, which nothing counts, and its place in the heap is
+/// another view's afterwards: `stands` says of its number whether it is still
+/// its own.
+#[inline]
+fn asks_again(slot: u64, moved: u64, stands: impl FnOnce(u32) -> bool) -> bool {
+    match kind_of(slot) {
+        NOT_MADE => true,
+        VIEW => slot >> STAMP != moved & 0xFF_FFFF || slot & FRAMED != 0 && !stands(slot as u32),
+        _ => false,
+    }
+}
+
 /// Slot `index`, whose record is at `handle`, with `moved` the count of
 /// staged views moved (`stage::moved`) read before. A number taken under an
 /// older count is asked for again, and stored where it is another now: a
@@ -307,7 +326,13 @@ fn kind_of(slot: u64) -> usize {
 pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) -> Option<Entry> {
     let at = TWIN.get()?.get(index as usize)?;
     let mut slot = at.load(Acquire);
-    if kind_of(slot) == NOT_MADE || kind_of(slot) == VIEW && slot >> STAMP != moved & 0xFF_FFFF {
+    if asks_again(slot, moved, |word| {
+        // Its own slot, as long as its set has it: what the record carries is asked.
+        match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::quick(&r).is_some_and(|q| q.index == word),
+            _ => false,
+        }
+    }) {
         let record = crate::descriptor::record_words(handle);
         let (mut kind, mut word, mut flags) = number(host, record);
         // A view found by its record's words only, made now if none has been.
@@ -498,6 +523,16 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         return;
     }
     let twin = &f.twin[first..first + all];
+    let places = f.places.get(first..first + all).unwrap_or(&[]);
+    let keep = |k: usize, at: Option<crate::native::args::Place>| {
+        if let Some(place) = places.get(k) {
+            let [va, len] = crate::native::args::At::pack(at);
+            place[1].store(len, Relaxed);
+            place[0].store(va, Release);
+        }
+    };
+    // (What an earlier table left at slots this one has no entry for.)
+    (0..places.len()).for_each(|k| keep(k, None));
     let mut words: smallvec::SmallVec<[u32; 64]> = smallvec::smallvec![f.null; all];
     let mut shifted = words.clone();
     let mut at = layout + crate::flushlog::ENTRIES;
@@ -524,6 +559,9 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             };
             let (kind, word, flags) = number(host, record);
             (words[k], shifted[k]) = (word, packed(host, kind, word));
+            if !places.is_empty() {
+                keep(k, crate::native::args::At::of(record));
+            }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
         }
     }
@@ -538,6 +576,22 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     count_here(0, entries, since.map_or(0, |s| s.elapsed().as_nanos() as u64));
 }
 
+/// The slot of the view heap that `handle` names, once the twin is made.
+#[inline]
+pub(crate) fn index_of(handle: u64) -> Option<u32> {
+    let f = FIXED.get()?;
+    let at = handle.checked_sub(f.start)? / 32;
+    (at < f.twin.len() as u64).then_some(at as u32)
+}
+
+/// Where the entry at slot `index` lies on the card, as its fill knew.
+#[inline]
+pub(crate) fn place(index: u32) -> Option<crate::native::args::Place> {
+    let [va, len] = FIXED.get()?.places.get(index as usize)?;
+    let va = va.load(Acquire);
+    crate::native::args::At::unpack([va, len.load(Relaxed)])
+}
+
 /// What every fill reads and nothing writes once made, on lines of its own:
 /// beside the counters each read would fetch a line another thread wrote.
 #[repr(align(128))]
@@ -548,6 +602,9 @@ struct Fixed {
     data: usize,
     slots: usize,
     twin: &'static [AtomicU64],
+    /// With `LARP_NATIVE_ARGS`: where each slot's entry lies on the card
+    /// (`crate::native::args::At`).
+    places: &'static [[AtomicU64; 2]],
 }
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
@@ -707,4 +764,22 @@ pub(crate) fn report(frames: u64) {
     }
     let _ = write!(line, "; put off {:.1}; work owed {:.1}; uses of the table's list {:.0}, of a stage's own {:.0}", per(&DEFERRED), per(&OWED), per(&USES[0]), per(&USES[1]));
     tracing::info!("slot numbers, per frame over {frames} frames: {line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_per_frame_view_is_asked_for_again_once_its_set_has_ended() {
+        let kept = pack(VIEW, 7, 0, 0, 5);
+        let framed = pack(VIEW, 7, FRAMED, 0, 5);
+        let never = |_: u32| -> bool { panic!("a kept view is told by the count alone") };
+        assert!(!asks_again(kept, 5, never));
+        assert!(asks_again(kept, 6, never), "views have moved since");
+        assert!(!asks_again(framed, 5, |word| word == 7));
+        assert!(asks_again(framed, 5, |_| false), "nothing was counted, but the slot is another view's");
+        assert!(asks_again(pack(NOT_MADE, 0, 0, 0, 5), 5, never));
+        assert!(!asks_again(pack(BYTES, 7, 0, 2, 4), 5, never), "bytes of the graphics heap have no slot to lose");
+    }
 }
