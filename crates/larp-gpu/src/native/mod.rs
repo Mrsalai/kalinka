@@ -19,6 +19,7 @@
 
 pub(crate) mod address;
 pub(crate) mod args;
+pub(crate) mod drops;
 pub(crate) mod needs;
 pub mod texture;
 pub mod view;
@@ -133,6 +134,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 
 /// Called with the frame line, says it every thirty seconds.
 pub(crate) fn report() {
+    drops::report();
     needs::report();
     args::report();
     view::report();

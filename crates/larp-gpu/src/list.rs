@@ -2855,6 +2855,7 @@ fn execute_indirect_back(
     };
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
+    crate::native::drops::begin();
     let mut ran = false;
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
@@ -2868,6 +2869,9 @@ fn execute_indirect_back(
         // affect a query. In particular, offset == width needs no shadow.
         if max == 0 && records.is_some() {
             return;
+        }
+        if records.is_none() {
+            crate::native::drops::why("its records or their count lie outside the buffers");
         }
         #[cfg(feature = "diagnostics")]
         if records.is_none() {
@@ -2895,8 +2899,12 @@ fn execute_indirect_back(
 /// title's buffer at `base`, `width` bytes long (`thin::packet`): the run of
 /// [`execute_indirect_back`] with no signature and no resource to read it from.
 fn record_back(back: &mut Recorded, (kind, stride): (u32, u32), base: u64, width: u64, offset: u64) {
+    crate::native::drops::begin();
     let spec = (kind, stride, 1);
     let records = crate::indirect::records(spec, crate::indirect::Buffer { base, width, offset }, None);
+    if records.is_none() {
+        crate::native::drops::why("its record lies outside the buffer");
+    }
     let mut ran = false;
     with_back_state(back, |list, s| {
         if kind == thin::packet::DISPATCH {
@@ -2908,9 +2916,10 @@ fn record_back(back: &mut Recorded, (kind, stride): (u32, u32), base: u64, width
     });
     if !ran {
         INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = crate::native::drops::dropped(kind);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::warn!(kind, stride, base = format_args!("{base:#x}"), width, offset, "packet: an indirect command dropped (said once)")
+            tracing::warn!(why, kind, stride, base = format_args!("{base:#x}"), width, offset, "packet: an indirect command dropped (said once)")
         });
     }
 }
@@ -2933,6 +2942,10 @@ fn indirect_dropped(
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !matches!(args, [[_, ..]]) {
+        crate::native::drops::why("a signature of more than one argument");
+    }
+    let why = crate::native::drops::dropped(args.first().map_or(u32::MAX, |a| a[0]));
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
@@ -2948,6 +2961,7 @@ fn indirect_dropped(
     });
     if first {
         tracing::warn!(
+            why,
             stride,
             ?args,
             max,

@@ -1067,6 +1067,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Why [`host_pipeline`] has none, for a report.
+pub(crate) fn missing(this: This) -> &'static str {
+    if this.is_null() {
+        "no pipeline is bound"
+    } else if make::decided(&pipeline(this).host) {
+        "its host pipeline cannot be made"
+    } else {
+        "its host pipeline is still being made"
+    }
+}
+
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
 pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {

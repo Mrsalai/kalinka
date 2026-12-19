@@ -19,7 +19,7 @@
 
 use std::fmt::Write;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst, fence};
 use std::time::Instant;
 
 use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
@@ -380,20 +380,76 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
             flags = if taken.is_texture() { TEXTURE } else { 0 } | if framed { FRAMED } else { 0 };
         }
         let now = pack(kind, word, flags, (slot >> 37 & 3) as usize, moved);
-        if word != slot as u32 || kind != kind_of(slot) {
-            AGAIN.fetch_add(1, Relaxed);
-            let card = CARD.get()?.as_ref()?;
-            // SAFETY: an entry of the mapped twin and of its second half.
-            unsafe {
-                (card.data as *mut u32).add(index as usize).write_volatile(word);
-                (card.data as *mut u32).add(card.slots + index as usize).write_volatile(packed(host, kind, word));
+        // (A fill, or another bind, that stored a number meanwhile knew a record as new or newer.)
+        match at.compare_exchange(slot, now, AcqRel, Acquire) {
+            Err(theirs) => slot = theirs,
+            Ok(_) => {
+                if word != slot as u32 || kind != kind_of(slot) {
+                    AGAIN.fetch_add(1, Relaxed);
+                    let card = CARD.get()?.as_ref()?;
+                    follow(now, |n| {
+                        let word = n as u32;
+                        // SAFETY: an entry of the mapped twin and of its second half.
+                        unsafe {
+                            (card.data as *mut u32).add(index as usize).write_volatile(word);
+                            (card.data as *mut u32).add(card.slots + index as usize).write_volatile(packed(host, kind_of(n), word));
+                        }
+                        fence(SeqCst);
+                        at.load(Acquire)
+                    });
+                }
+                slot = now;
             }
         }
-        at.store(now, Release);
-        slot = now;
     }
     let (kind, word) = (kind_of(slot), slot as u32);
     Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, group: (slot >> 37 & 3) as u32 })
+}
+
+/// Writes `number` for the card by `write`, which says what is kept there
+/// then, until that is what it wrote: a fill stores its number before it writes
+/// it, and an older one must not come to lie over it.
+fn follow(mut number: u64, mut write: impl FnMut(u64) -> u64) {
+    loop {
+        let kept = write(number);
+        if kept as u32 == number as u32 {
+            return;
+        }
+        number = kept;
+    }
+}
+
+/// The number kept at slot `index`, as a shader reads it.
+pub(crate) fn word(host: &HostHeap, index: u32, shifts: bool) -> Option<u32> {
+    let slot = TWIN.get()?.get(index as usize)?.load(Acquire);
+    let word = slot as u32;
+    Some(if shifts { packed(host, kind_of(slot), word) } else { word })
+}
+
+/// Entries of lists bound by number that had none and were found in their
+/// records, by what the number kept there was.
+static OTHERS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The stages that had such entries.
+static OWN_LISTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn own_list(kinds: impl Iterator<Item = usize>) {
+    OWN_LISTS.fetch_add(1, Relaxed);
+    kinds.for_each(|kind| _ = OTHERS[kind].fetch_add(1, Relaxed));
+}
+
+/// Of those since it was last asked; nothing if there were none.
+pub(crate) fn own_lists() -> Option<String> {
+    let mut line = match OWN_LISTS.swap(0, Relaxed) {
+        0 => return None,
+        n => format!("{n} stages, their entries:"),
+    };
+    for (n, kind) in OTHERS.iter().zip(KINDS) {
+        match n.swap(0, Relaxed) {
+            0 => {}
+            n => _ = write!(line, " [{kind}: {n}]"),
+        }
+    }
+    Some(line)
 }
 
 /// The list the old way made for a table bound from slot `first` of the
@@ -572,6 +628,8 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     };
     // (What an earlier table left at slots this one has no entry for.)
     (0..places.len()).for_each(|k| keep(k, None));
+    // (Before any length: [`place`] sees a place that changes under it.)
+    fence(Release);
     let mut words: smallvec::SmallVec<[u32; 64]> = smallvec::smallvec![f.null; all];
     let mut shifted = words.clone();
     let mut at = layout + crate::flushlog::ENTRIES;
@@ -626,9 +684,11 @@ pub(crate) fn index_of(handle: u64) -> Option<u32> {
 /// Where the entry at slot `index` lies on the card, as its fill knew.
 #[inline]
 pub(crate) fn place(index: u32) -> Option<crate::native::args::Place> {
-    let [va, len] = FIXED.get()?.places.get(index as usize)?;
-    let va = va.load(Acquire);
-    crate::native::args::At::unpack([va, len.load(Relaxed)])
+    let [at, len] = FIXED.get()?.places.get(index as usize)?;
+    let va = at.load(Acquire);
+    let len = len.load(Acquire);
+    // A fill of these slots meanwhile: its address may not go with that length.
+    (at.load(Relaxed) == va).then(|| crate::native::args::At::unpack([va, len]))?
 }
 
 /// What every fill reads and nothing writes once made, on lines of its own:
@@ -808,6 +868,29 @@ pub(crate) fn report(frames: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fill stores its number and writes it while an older one is being
+    /// written: the last one written is the one kept.
+    #[test]
+    fn an_older_number_never_stays_over_a_fills() {
+        let (mut kept, mut card) = (5u64, 0u64);
+        let mut writes = 0;
+        follow(5, |n| {
+            writes += 1;
+            if writes == 1 {
+                // (The fill's own write for the card, which this one lands on.)
+                kept = 9;
+            }
+            card = n;
+            kept
+        });
+        assert_eq!((card, writes), (9, 2));
+        follow(9, |n| {
+            card = n;
+            kept
+        });
+        assert_eq!(card, 9);
+    }
 
     #[test]
     fn lists_go_with_the_arguments_unless_said_otherwise() {
