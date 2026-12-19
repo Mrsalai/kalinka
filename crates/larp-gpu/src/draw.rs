@@ -11607,13 +11607,15 @@ impl State {
         if kind != ResourceType::Uav || writes::mode() != writes::Mode::On {
             return false;
         }
-        let Some(told) = self.seen.still_told(n, e.texture, || list.uses_key().1) else { return false };
+        // (The entry's own word for a texture is said of views to read alone.)
+        let known = self.seen.still_told(n, false, || 0);
+        let Some(told) = known.or_else(|| self.seen.still_told(n, true, || list.uses_key().1)) else { return false };
         if let Told::Texture(resource) = told {
             // (As `readable` does at each write: for this command's reads of it.)
             CAST_USE_DIRTY.set(true);
             CAST_USE.with_borrow_mut(|c| c.wrote(resource));
         }
-        writes::known(e.texture);
+        writes::known(matches!(told, Told::Texture(_)));
         true
     }
 
