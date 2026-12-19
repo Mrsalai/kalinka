@@ -14,7 +14,9 @@
 //! works: the first one on a page faults and the page is filled with jumps
 //! to the copies, where units began; the first one to a place inside a unit
 //! (where a hook of ours goes on behind its site) faults and puts a jump
-//! there. The faults are counted and the places named.
+//! there. The faults are counted and the places named. Only the first byte
+//! of each instruction becomes a trap: some of our code reads the numbers in
+//! the engine's instructions, and finds them as they were.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -280,6 +282,76 @@ fn carried(map: &Map, base: usize, unit: Moved, before: &[u8], bytes: &[u8], cop
     Ok(out)
 }
 
+/// Runs of bytes that differ, a run ending where one is the same again.
+fn changed_ranges(before: &[u8], now: &[u8]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (page, (a, b)) in before.chunks(PAGE as usize).zip(now.chunks(PAGE as usize)).enumerate() {
+        if a == b {
+            continue;
+        }
+        for at in (0..a.len()).filter(|&i| a[i] != b[i]).map(|i| page * PAGE as usize + i) {
+            match out.last_mut() {
+                Some(last) if last.end == at => last.end = at + 1,
+                _ => out.push(at..at + 1),
+            }
+        }
+    }
+    out
+}
+
+/// Reads a carried unit again: each instruction that hooks changed has to be
+/// the same one in the copy, with the same bytes but for a field that names
+/// something by its distance, which has to name the same thing. Gives the
+/// number of changed ranges found that way.
+fn same_effect(map: &Map, base: usize, unit: Moved, before: &[u8], now: &[u8], copy: &[u8]) -> Result<usize> {
+    let ranges = changed_ranges(before, now);
+    let mut seen = vec![false; now.len()];
+    let at_old = base as u64 + u64::from(unit.old);
+    let at_new = base as u64 + u64::from(unit.new);
+    let mut places = Vec::new();
+    instructions(now, |at| places.push(at));
+    for (n, &at) in places.iter().enumerate() {
+        let end = places.get(n + 1).copied().unwrap_or(now.len());
+        if before[at..end] == now[at..end] {
+            continue;
+        }
+        seen[at..end].fill(true);
+        let name = || format!("the change at title+{:#x} is another in the moved code", unit.old as usize + at);
+        if now[at..].starts_with(&JUMP) && end - at >= JUMP.len() + 8 {
+            ensure!(now[at..end] == copy[at..end], name());
+            continue;
+        }
+        let read = |bytes: &[u8], ip: u64| {
+            let mut d = Decoder::with_ip(64, &bytes[at..end], ip + at as u64, DecoderOptions::NONE);
+            let i = d.decode();
+            let offsets = d.get_constant_offsets(&i);
+            let named = if i.is_ip_rel_memory_operand() {
+                Some((i.ip_rel_memory_address(), offsets.displacement_offset()))
+            } else if i.op_count() > 0 && i.op0_kind() == OpKind::NearBranch64 {
+                Some((i.near_branch_target(), offsets.immediate_offset())).filter(|_| offsets.immediate_size() == 4)
+            } else {
+                None
+            };
+            (i.code(), named)
+        };
+        let ((code, a), (other, b)) = (read(now, at_old), read(copy, at_new));
+        ensure!(code == other, name());
+        let field = match (a, b) {
+            (Some((a, field)), Some((b, _))) => {
+                let rva = a.checked_sub(base as u64).and_then(|rva| u32::try_from(rva).ok());
+                ensure!(rva.map_or(a, |rva| base as u64 + u64::from(map.to_new(rva))) == b, name());
+                field..field + 4
+            }
+            (None, None) => 0..0,
+            _ => bail!(name()),
+        };
+        let same = |i: usize| field.contains(&i) || now[at + i] == copy[at + i];
+        ensure!((0..end - at).all(same), name());
+    }
+    ensure!(ranges.iter().all(|r| seen[r.clone()].iter().all(|&s| s)), "a change of title+{:#x} was not read", unit.old);
+    Ok(ranges.len())
+}
+
 /// Writes every unit that changed since the image was mapped into its copy
 /// and takes the old code out of use. Nothing for an image not rebuilt.
 ///
@@ -291,6 +363,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     let before = std::mem::take(&mut *live.before.lock().unwrap_or_else(|e| e.into_inner()));
     let now = live.old_code();
     let mut changed: Vec<Moved> = Vec::new();
+    let mut ranges = 0;
     let mut kept = 0usize;
     for (page, (a, b)) in before.chunks(PAGE as usize).zip(now.chunks(PAGE as usize)).enumerate() {
         if a == b {
@@ -315,11 +388,18 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
         // SAFETY: the unit's copy in the mapped image; no title code runs.
         unsafe {
             let copy = std::slice::from_raw_parts(to as *const u8, unit.len as usize);
-            let bytes = carried(map, live.base, *unit, &before[here.clone()], &now[here], copy)?;
+            let bytes = carried(map, live.base, *unit, &before[here.clone()], &now[here.clone()], copy)?;
             write(to, &bytes)?;
+            ranges += same_effect(map, live.base, *unit, &before[here.clone()], &now[here], copy)?;
         }
     }
+    // Every changed range of the old code is in one of those units, or in
+    // code that stays and runs where it was changed.
+    let all = changed_ranges(&before, now);
+    let stayed = all.iter().filter(|r| map.unit(map.text.start + r.start as u32).is_none()).count();
+    ensure!(ranges + stayed == all.len(), "{} changed places of the old code, {ranges} in the new and {stayed} in what stays", all.len());
     drop(before);
+    let checked = ranges;
     let aimed = crate::tls::pages_of_ours(|page| aim(map, live.base, page))?;
     crate::after::aim(to_new);
 
@@ -349,6 +429,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     tracing::info!(
         units = map.moved.len(),
         carried = changed.len(),
+        changed_places_checked = checked,
         jumps_back = aimed,
         bytes_in_code_that_stays = kept,
         pages_that_stay = stays,
@@ -422,18 +503,43 @@ unsafe fn write(to: usize, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What a page of the old code becomes: traps, a jump to the copy where a
-/// unit began, and the code that stayed as it was.
-fn page_of_jumps(map: &Map, start: u32, bytes: &mut [u8]) {
+/// Calls `each` with the place of every instruction of a unit, read from its
+/// copy, whose instructions have the same lengths.
+fn instructions(copy: &[u8], mut each: impl FnMut(usize)) {
+    let mut decoder = Decoder::new(64, copy, DecoderOptions::NONE);
+    let mut i = iced_x86::Instruction::default();
+    while decoder.can_decode() {
+        let at = decoder.position();
+        each(at);
+        decoder.decode_out(&mut i);
+        if copy[at..].starts_with(&JUMP) {
+            // A jump of ours, its address behind it.
+            let behind = (at + JUMP.len() + 8).min(copy.len());
+            if decoder.set_position(behind).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// What a page of the old code becomes: a trap where an instruction began,
+/// a jump to the copy where a unit did, and the code that stayed as it was.
+/// `copy` gives the copy of a unit.
+fn page_of_jumps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
     let end = start + bytes.len() as u32;
     let first = map.moved.partition_point(|m| m.old + m.len <= start);
     for (i, m) in map.moved.iter().enumerate().skip(first).take_while(|(_, m)| m.old < end) {
-        let range = m.old.max(start) - start..(m.old + m.len).min(end) - start;
-        bytes[range.start as usize..range.end as usize].fill(0xCC);
+        instructions(copy(m), |at| {
+            let rva = m.old + at as u32;
+            if (start..end).contains(&rva) {
+                bytes[(rva - start) as usize] = 0xCC;
+            }
+        });
         let room = map.moved.get(i + 1).map_or(end, |next| next.old).min(end);
         // Where five bytes are not free the trap does the same, slower.
         let free = m.old >= start && m.old + 5 <= room && {
-            let behind = range.end as usize..((m.old - start) as usize + 5).max(range.end as usize);
+            let behind = (m.old + m.len).min(end) - start;
+            let behind = behind as usize..((m.old - start) as usize + 5).max(behind as usize);
             bytes[behind].iter().all(|&b| b == 0xCC)
         };
         if free {
@@ -460,7 +566,8 @@ fn fill(live: &Live, page: u32) {
         if VirtualProtect(at as *const _, len, PAGE_READWRITE, &mut was) == 0 {
             return;
         }
-        page_of_jumps(&live.map, start, std::slice::from_raw_parts_mut(at as *mut u8, len));
+        let copy = |m: &Moved| std::slice::from_raw_parts((live.base + m.new as usize) as *const u8, m.len as usize);
+        page_of_jumps(&live.map, start, std::slice::from_raw_parts_mut(at as *mut u8, len), copy);
         VirtualProtect(at as *const _, len, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
     }
@@ -469,10 +576,15 @@ fn fill(live: &Live, page: u32) {
 }
 
 /// Puts a jump to the copy at `rva`, inside `unit`, on a page that is filled
-/// and may be running: five traps become one, its first byte last. Whether
-/// there was room.
+/// and may be running: its first byte, a trap until then, last. Whether
+/// there was room: not over another jump.
 fn jump_inside(live: &Live, unit: Moved, rva: u32) -> bool {
     let (end, page) = (rva + 5, (rva - live.map.text.start) / PAGE);
+    let count = ENTRY_COUNT.load(Ordering::Relaxed);
+    let near = |e: &Entry| e.2.load(Ordering::Relaxed) && e.0.load(Ordering::Relaxed).abs_diff(rva as usize) < 5;
+    if count == ENTRIES.len() || rva < unit.old + 5 || ENTRIES[..count].iter().any(near) {
+        return false;
+    }
     if end > unit.old + unit.len || (end - 1 - live.map.text.start) / PAGE != page {
         return false;
     }
@@ -484,7 +596,7 @@ fn jump_inside(live: &Live, unit: Moved, rva: u32) -> bool {
     // runs the trap or the whole jump: the displacement is seen by every
     // processor before the first byte changes.
     unsafe {
-        if std::slice::from_raw_parts(at, 5) != [0xCC; 5] {
+        if *at != 0xCC {
             return false;
         }
         if VirtualProtect(at.cast(), 5, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
@@ -534,7 +646,13 @@ pub fn runs() -> bool {
 /// Whether the title runs a rebuilt image already: a hook placed now would
 /// go into code that is off.
 pub(crate) fn too_late(target: usize) -> bool {
-    LIVE.get().is_some_and(|live| live.started.load(Ordering::Acquire) && live.rva(target).is_some_and(|rva| live.map.text.contains(&rva)))
+    let late = LIVE.get().is_some_and(|live| {
+        live.started.load(Ordering::Acquire) && live.rva(target).is_some_and(|rva| live.map.text.contains(&rva))
+    });
+    if late {
+        tracing::error!(place = %crate::locate(target), "rebuilt image: a hook or patch after the start is refused");
+    }
+    late
 }
 
 /// Names a page with code of ours whose jumps (`jmp [rip+0]` and the address)
@@ -589,6 +707,14 @@ mod tests {
         assert_eq!(0x910A + field(6), 0x5000_0000);
         assert_eq!(0x9111 + field(13), 0x3000);
         assert_eq!(out[17..], code[17..]);
+        // And the check reads it so, but not one that names another place.
+        let before = [0; 32];
+        assert_eq!(same_effect(&map, BASE, map.moved[0], &before, &code, &out).unwrap(), changed_ranges(&before, &code).len());
+        for at in [1, 6, 13, 24] {
+            let mut wrong = out.clone();
+            wrong[at] ^= 4;
+            assert!(same_effect(&map, BASE, map.moved[0], &before, &code, &wrong).is_err(), "{at}");
+        }
     }
 
     #[test]
@@ -623,10 +749,16 @@ mod tests {
     fn an_old_page_jumps_on_and_keeps_what_stayed() {
         let mut page = vec![0x11u8; 0x1000];
         page[0x38..].fill(0x22);
-        page_of_jumps(&map(), 0x1000, &mut page);
+        // mov r8d, 0x100; a run of one-byte instructions.
+        let mut copy = vec![0x90u8; 32];
+        copy[8..14].copy_from_slice(&[0x41, 0xB8, 0, 1, 0, 0]);
+        page[..32].copy_from_slice(&copy);
+        page_of_jumps(&map(), 0x1000, &mut page, |m| &copy[..m.len as usize]);
         assert_eq!(page[0], 0xE9);
         assert_eq!(0x1005 + i32::from_le_bytes(page[1..5].try_into().unwrap()), 0x9100);
-        assert!(page[5..0x20].iter().all(|&b| b == 0xCC));
+        // The number in the instruction can still be read, behind a trap.
+        assert_eq!(page[8..14], [0xCC, 0xB8, 0, 1, 0, 0]);
+        assert!(page[5..8].iter().chain(&page[14..0x20]).all(|&b| b == 0xCC));
         assert!(page[0x20..0x30].iter().all(|&b| b == 0x11));
         assert_eq!(page[0x30], 0xE9);
         assert!(page[0x38..].iter().all(|&b| b == 0x22));
@@ -823,6 +955,10 @@ mod tests {
             }
         }
         assert!(SEEN.load(Ordering::Relaxed) >= 64);
+
+        // What our code patched can be read in the old code, whatever runs.
+        // SAFETY: the old code stays readable.
+        assert_eq!(unsafe { ((second.base() + patched.old as usize + 1) as *const u32).read_unaligned() }, 0x539);
 
         // By the old address: one fault a page, then jumps.
         let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched).collect();
