@@ -6,6 +6,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && [
   'profileLabel', 'profileEditBlocked', 'profileError', 'isBusyProcess', 'editProfile', 'runProfileAction',
+  'showProfileEditor',
   'flushPendingWrites', 'forkDefaultProfile', 'saveConfig', 'isLaunchModified', 'flushSettingWrites',
   'reportSaveFailure',
 ].includes(node.name.text))
@@ -151,4 +152,18 @@ test('a profile swap waits for a machine-local DLL path still being validated on
   await swap
   assert.equal(path, 'new-local.dll')
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('renaming an automatic profile starts from its stored name, not the localized label', () => {
+  const app = fixture()
+  app.config.activeProfile = 'Profile 1'
+  app.t = (text, ...args) => text === 'Profile {0}' ? `Profil ${args[0]}` : text
+  const form = { dataset: {}, hidden: true }
+  const input = { value: '', setAttribute() {}, focus() {}, select() {} }
+  app.el = id => id === 'new-profile' ? form : input
+  app.showProfileEditor('rename')
+  assert.equal(form.hidden, false)
+  // Submitting unchanged must stay a rename to the same stored name. Prefilling
+  // the label would store "Profil 1", which no longer localizes or forks cleanly.
+  assert.equal(input.value, 'Profile 1')
 })
