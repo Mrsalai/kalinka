@@ -61,15 +61,18 @@ pub enum Switch {
     /// Blocks of the engine's material constants taken again early. `engine`
     /// (that is, on) leaves their placing to the engine.
     MaterialPool,
+    /// Pointers the engine frees that are no addresses.
+    FreeCheck,
 }
 
-const SWITCHES: [&str; 6] = [
+const SWITCHES: [&str; 7] = [
     "LARP_CUT_CACHES",
     "LARP_DESCRIPTOR_HOLDS",
     "LARP_TEXTURE_FILL",
     "LARP_PIECE_REST",
     "LARP_LATE_READS",
     "LARP_MATERIAL_POOL",
+    "LARP_FREE_CHECK",
 ];
 
 /// What `switch` is set to.
@@ -96,9 +99,10 @@ pub enum N {
     PieceRoused,
     MaterialTaken,
     MaterialTakenEarly,
+    OddFree,
 }
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 15] = [
     "cached views taken again by a later part of a cut list",
     "cached views taken again behind a write",
     "slots of buffers made null while a list may read them",
@@ -113,12 +117,28 @@ const NAMES: [&str; 14] = [
     "pieces that could not rest, for room",
     "material blocks taken that were freed before",
     "material blocks taken while submissions from before their return run",
+    "pointers freed by the engine that are no addresses",
 ];
 
 static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];
 
 pub fn add(n: N, by: u64) {
     COUNTS[n as usize][0].fetch_add(by, Relaxed);
+}
+
+/// Where the calls that led here return to, the nearest first.
+pub fn calls() -> Vec<usize> {
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: room for as many frames of this thread's own stack.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    frames[..usize::from(n)].iter().map(|&f| f as usize).collect()
 }
 
 /// The last submission begun, and the last the card has finished.
