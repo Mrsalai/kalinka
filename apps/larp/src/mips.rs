@@ -521,7 +521,7 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
     tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
-    std::process::abort()
+    larp_loader::stop(&format!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed"))
 }
 
 /// The size each small whole handle was counted at.

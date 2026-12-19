@@ -270,7 +270,7 @@ fn worker() {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
-            std::process::abort();
+            crate::host::give_up("submit ahead: a queued title call panicked");
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
