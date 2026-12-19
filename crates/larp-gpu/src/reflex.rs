@@ -477,10 +477,8 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 {
-        if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-            NOT_BEGUN.fetch_add(1, Relaxed);
-        }
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+        NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
 

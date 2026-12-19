@@ -3406,10 +3406,10 @@ impl Shadow {
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(&outside(from, to, busy.clone()))
+        {
+            return bytes;
         }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
@@ -4947,27 +4947,27 @@ pub(crate) fn try_find_with_span(
     // Fast read-lock lookup returning the full valid span when already materialized.
     {
         let map = buffers();
-        if let Some((_, entry, from)) = holding_entry(&map, address, end) {
-            if let Some(shadow) = &entry.shadow {
-                if entry.object.is_none() {
-                    let until = next_start_above(&map, address);
-                    if shadow.fed {
-                        #[cfg(feature = "diagnostics")]
-                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                        keep(Kept {
-                            opened: OPENED.load(Ordering::Acquire),
-                            from,
-                            until,
-                            end: entry.end,
-                            copy: std::rc::Rc::new(shadow.clone()),
-                        });
-                    }
-                    note_small(shadow);
-                    return Ok(Some((shadow.clone(), from, until, entry.end)));
+        if let Some((_, entry, from)) = holding_entry(&map, address, end)
+            && let Some(shadow) = &entry.shadow
+        {
+            if entry.object.is_none() {
+                let until = next_start_above(&map, address);
+                if shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened: OPENED.load(Ordering::Acquire),
+                        from,
+                        until,
+                        end: entry.end,
+                        copy: std::rc::Rc::new(shadow.clone()),
+                    });
                 }
-                if let Some(object) = &entry.object && object.in_class() {
-                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
-                }
+                note_small(shadow);
+                return Ok(Some((shadow.clone(), from, until, entry.end)));
+            }
+            if let Some(object) = &entry.object && object.in_class() {
+                return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
             }
         }
     }

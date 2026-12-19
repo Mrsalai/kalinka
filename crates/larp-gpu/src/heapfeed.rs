@@ -1969,7 +1969,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             } = &mut **guard;
             if !queued.is_empty() {
                 take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
-                feed_queued.extend(queued.drain(..));
+                feed_queued.append(queued);
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
                 }
@@ -1978,7 +1978,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                sc.writes.append(pending_small);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;

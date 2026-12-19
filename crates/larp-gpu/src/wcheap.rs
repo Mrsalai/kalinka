@@ -674,16 +674,15 @@ pub fn locked(lock: Lock) {
     if lock.mode == 1 {
         if let Some(resource) = lock.resource
             && is_taken(&resource)
+            && READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0
         {
-            if READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    memory = format_args!("{:#x}", resource.memory),
-                    len = resource.len,
-                    bind = format_args!("{:#x}", resource.bind),
-                    "a read lock on a buffer the GPU owns: the title reads GPU output that \
-                     title memory does not hold (said once; counted)"
-                );
-            }
+            tracing::warn!(
+                memory = format_args!("{:#x}", resource.memory),
+                len = resource.len,
+                bind = format_args!("{:#x}", resource.bind),
+                "a read lock on a buffer the GPU owns: the title reads GPU output that \
+                 title memory does not hold (said once; counted)"
+            );
         }
         return;
     }

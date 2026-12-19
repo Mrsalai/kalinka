@@ -90,7 +90,7 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    (u32::from(info_cache()) * INFO_CACHE) | (u32::from(narrow_search()) * NARROW_SEARCH)
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can

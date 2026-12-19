@@ -962,8 +962,7 @@ fn srvs_of(text: &str) -> Result<(u32, Vec<(u8, u8, u32, u32)>), String> {
         let t_reg = u8::try_from(t_reg)
             .ok()
             .filter(|&r| {
-                r >= larp_shader::emit::PROMOTED_SRV_BASE
-                    && r < larp_shader::emit::PROMOTED_SRV_BASE + 16
+                (larp_shader::emit::PROMOTED_SRV_BASE..larp_shader::emit::PROMOTED_SRV_BASE + 16).contains(&r)
                     && r < larp_shader::emit::sites::SLOT_RTAS
             })
             .ok_or_else(|| bad("t_reg out of promoted SRV range"))?;
@@ -1394,7 +1393,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     if !with.promoted_srvs.is_empty() || !with.promoted_table_srvs.is_empty() {
         with.root_srvs.retain(|&s| {
-            !(s >= larp_shader::emit::PROMOTED_SRV_BASE && s < larp_shader::emit::sites::SLOT_RTAS)
+            !(larp_shader::emit::PROMOTED_SRV_BASE..larp_shader::emit::sites::SLOT_RTAS).contains(&s)
         });
         with.user_data.retain(|u| u.root != RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS));
         if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
@@ -1470,9 +1469,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = file.bindings.iter().find(|&b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+        unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))
     });
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);

@@ -61,7 +61,7 @@ impl Mark {
 
     pub(crate) fn recent(&self, frame: u64) -> bool {
         let state = self.0.load(Relaxed);
-        state > SPILLED && state != INELIGIBLE && state >= frame + 1
+        state > SPILLED && state != INELIGIBLE && state > frame
     }
 }
 

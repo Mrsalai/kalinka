@@ -555,7 +555,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
-            picks.entry(at).or_insert_with(Picks::default);
+            picks.entry(at).or_default();
         }
     }
     drop(heaps);
@@ -9408,7 +9408,7 @@ impl State {
             && self.in_upload_block(address)
             && let Some((offset, gpu, block_left)) = self.upload_view_left(list, address)
         {
-            let view_len = u64::from(len);
+            let view_len = len;
             let bias = (offset & 15) as u32;
             if view_len >= need && block_left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias) {
                 let ans = (gpu - u64::from(bias), bias);
@@ -10013,9 +10013,7 @@ impl State {
         let mut already_readable = false;
         let mut raw_reinterpreted_srv = false;
         let fallback_view = if let Some((base, slots)) = staged_here {
-            let Some(take) = promoted_take(stage::take(&r, &self.live), steady_out) else {
-                return None;
-            };
+            let take = promoted_take(stage::take(&r, &self.live), steady_out)?;
             match take {
                 PromotedTake::Staged(taken) => {
                     let index = taken.index();
@@ -10123,7 +10121,7 @@ impl State {
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;
-                let avail = u64::from(len).min(block_left);
+                let avail = len.min(block_left);
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     // Both fallback raw paths share table_srv_slot_cache with bundles.

@@ -481,7 +481,7 @@ impl Shader {
         let slot: &'static OnceLock<Option<Translated>> = {
             let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
             let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+            map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
         };
         if let Some(t) = slot.get() {
             return t.as_ref();

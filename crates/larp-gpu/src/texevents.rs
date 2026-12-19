@@ -3785,12 +3785,12 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     // events said of the bytes there says nothing of this one's (seen in a run:
     // streamed textures created where another object had been filled by an
     // event were taken as filled at their making).
-    if kind != crate::resource::Creation::PlacedView {
-        if let Some((memory, _)) = crate::resource::texture_memory(resource) {
-            with_objects(|o| {
-                o.filled.remove(&(memory as u64));
-            });
-        }
+    if kind != crate::resource::Creation::PlacedView
+        && let Some((memory, _)) = crate::resource::texture_memory(resource)
+    {
+        with_objects(|o| {
+            o.filled.remove(&(memory as u64));
+        });
     }
     #[cfg(feature = "diagnostics")]
     {

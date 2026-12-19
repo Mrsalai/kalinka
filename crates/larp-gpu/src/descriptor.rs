@@ -1923,7 +1923,7 @@ fn read_records_batch<T>(
                 *words = [0; 4];
             } else if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                *words = unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read(handle)) };
             }
         }
         // Pair with writing()'s release fence before validating every counter.
@@ -1935,7 +1935,7 @@ fn read_records_batch<T>(
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_striped(handle, || read(handle))) };
+                *words = unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_striped(handle, || read(handle))) };
             }
         }
     }

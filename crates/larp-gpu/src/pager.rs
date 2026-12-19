@@ -1210,7 +1210,7 @@ impl State {
             return FreedSlots::default();
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || address % SLOT != 0 {
+        if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
