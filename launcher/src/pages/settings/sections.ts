@@ -32,7 +32,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['General', ['gameLanguage', 'skipIntro']],
     ['Camera', ['first_person', 'first_person_fov']],
     ['Fixes', ['weatherFix', 'rainFix', 'rain_fix']],
-    ['Owned content', ['ultimateEdition', 'viceCityPack']],
+    ['Owned content', ['ultimateEdition', 'viceCityPack', 'rsgAccount']],
   ],
   launcher: [
     ['Appearance', ['language', 'uiScale', 'theme', 'palette']],
