@@ -44,6 +44,7 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    crate::defaults::set(&hash);
     // The same title with its code at other addresses, made of this very file.
     if let Some(path) = std::env::var_os("LARP_REBUILT_IMAGE").filter(|p| !p.is_empty()) {
         let path = Path::new(&path);

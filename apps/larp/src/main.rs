@@ -9,6 +9,7 @@ mod asyncuse;
 mod census;
 mod copyback;
 mod creation;
+mod defaults;
 mod evidence;
 mod first_person_fov;
 mod compute;
