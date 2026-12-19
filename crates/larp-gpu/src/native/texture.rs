@@ -78,6 +78,51 @@
 //! where shaders read it, and with a colour twin where they write it
 //! (`crate::resource::Twin`), which a split barrier of the engine's fills.
 //!
+//! # The memory a frame's passes share
+//!
+//! **Who gets what.** `02473850` goes over the groups (their number at
+//! `075EAEC0`, the members of each in a list at `075EAE98`, 0x48 bytes a
+//! group). A member names its texture or buffer (+0), and the first and the last
+//! pass that use it (+0x10, +0x14: `024740BA`, `02474109`). `02473E20` then
+//! - measures all and rounds each to the largest alignment (`01A0DA90`), and
+//!   reserves addresses for their sum (`02473EE9`), so no two share an address;
+//! - goes through the passes in order. A member whose first pass it is takes as
+//!   many 64 KiB pages as it is large, the next free ones round a table
+//!   (`02473FFF` to `02474058`); they are mapped one by one (`02474074`) and the
+//!   resource is made there (`024740D0`). After its last pass they are free again
+//!   (`02474134`);
+//! - lists for each member all others that had one of its pages (`02474187` to
+//!   `024742AF`) and keeps that with the texture: the attribute of kind 2, its
+//!   number at +0x14, the textures from +0x18 (`0146F230`).
+//!
+//! **What the order of use is.** When a list takes such a texture into use
+//! (`04DBF3C0`, from `04DBF5EF`), each one on its list that the recording still
+//! has in use gets a barrier to state 0x1C first (`04DBF6E7`; layout UNDEFINED,
+//! `04DBFFD6`). Then comes its own, from UNDEFINED, with the discard flag unless
+//! it goes to 0x1D or 0x1E (`04DBF4CC` to `04DBF504`): a target or depth that a
+//! clear follows. So for textures the engine's records say everything D3D12 asks:
+//! who shares, who ends, who begins, and that the contents begin anew.
+//!
+//! **What there is.** `crate::poolheap` packs the host textures into one heap by
+//! the same pages, where the card is short of memory, and passes these barriers
+//! on. With room each has memory of its own, which is always right.
+//!
+//! **What a native pool needs, and why it is not built.** It would take the pages
+//! from `02473E20` in place of asking which are mapped, make the textures there
+//! at once, and map no console memory. What it would save is that memory alone.
+//! Missing for it:
+//! 1. The buffers of the pool. They are members like the textures, but who reads
+//!    their memory with the CPU or by address, and whether the barriers above
+//!    reach them, is not followed. Without pages behind it such a read fails.
+//! 2. Whether the engine's pair of barriers is enough for D3D12 in one call. The
+//!    specification (read 2026-12-19) forbids the discard flag where the barrier
+//!    of a resource before it changes its layout or flushes writes, and asks for a
+//!    separate discard, clear or copy then. It also says that barriers on
+//!    different subresources have no order by themselves. The engine's first barrier
+//!    does leave a layout. Offline, with the debug layer, this can be decided.
+//! 3. What else runs at the pool's end and new beginning (`02473690`, `02473560`)
+//!    while lists of the old one are in flight.
+//!
 //! # What native means here
 //!
 //! The texture has no memory of the console's: none is taken (`02474690` is not
