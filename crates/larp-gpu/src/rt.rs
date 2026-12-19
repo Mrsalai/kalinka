@@ -3741,6 +3741,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Those are where the title's CPU reads it, not the staging buffer it would copy it from.
+    read_back: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -3771,7 +3773,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let dest = read::<u64>(d).unwrap_or(0);
         let posts = if dest == 0 { Vec::new() } else { post_asks(d) };
-        Order { dest, scratch: read::<u64>(d + 0x28).unwrap_or(0), posts, inputs: Inputs::Console(d + 8), update: false }
+        Order { dest, scratch: read::<u64>(d + 0x28).unwrap_or(0), posts, read_back: false, inputs: Inputs::Console(d + 8), update: false }
     };
     build(list, (0..count).map(order).collect());
 }
@@ -3788,6 +3790,8 @@ pub(crate) struct Order {
     pub(crate) dest: u64,
     pub(crate) scratch: u64,
     pub(crate) posts: Vec<u64>,
+    /// `posts` are where the CPU reads the size.
+    pub(crate) read_back: bool,
     pub(crate) inputs: Inputs,
     /// An update, if the description does not say so itself.
     pub(crate) update: bool,
@@ -3807,7 +3811,7 @@ pub(crate) fn build(list: usize, orders: Vec<Order>) {
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let keep_compaction = crate::vendor::policy().keep_blas_compaction;
     let mut jobs = Vec::new();
-    for (i, Order { dest, posts, inputs, update, .. }) in orders.into_iter().enumerate() {
+    for (i, Order { dest, posts, read_back, inputs, update, .. }) in orders.into_iter().enumerate() {
         if dest == 0 {
             continue;
         }
@@ -3815,7 +3819,7 @@ pub(crate) fn build(list: usize, orders: Vec<Order>) {
             if update {
                 job.flags |= PERFORM_UPDATE;
             }
-            job.posts = posts;
+            (job.posts, job.read_back) = (posts, read_back);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -4640,6 +4644,7 @@ fn job(dest: u64, inputs: &Inputs) -> Option<Job> {
         reuse_slab: false,
         scratch: None,
         posts: Vec::new(),
+        read_back: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -5219,18 +5224,31 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             );
         });
     }
+    let described = header(inputs).and_then(|h| {
+        let geometries = if h.top { 0 } else { u64::from(h.count.min(MOST_GEOMETRIES)) };
+        let of = (0..geometries).map(|i| describe(h.descs + i * 56, ready.empty_gpu).map(|d| d.desc));
+        Ok((of.collect::<Result<Vec<_>, _>>()?, h))
+    });
+    Some(sizes(ready, described))
+}
+
+/// [`prebuild`] of a structure described by the engine's rows.
+pub(crate) fn sizes_typed(s: &crate::native::rt::Structure) -> Option<[u64; 3]> {
+    let ready = ready().filter(|_| !off())?;
+    let geometries = if s.top() { 0 } else { s.count().min(MOST_GEOMETRIES) };
+    let of = (0..geometries as usize)
+        .map(|i| s.geometry(i).ok_or(Refusal::Procedural).and_then(|t| described(t, ready.empty_gpu)).map(|d| d.desc));
+    let head = Header { top: s.top(), flags: s.flags, count: s.count(), descs: 0 };
+    Some(sizes(ready, of.collect::<Result<Vec<_>, _>>().map(|of| (of, head))))
+}
+
+fn sizes(ready: &Ready, described: Result<(Vec<D3D12_RAYTRACING_GEOMETRY_DESC>, Header), Refusal>) -> [u64; 3] {
     let stand_in = ready.empty_gpu;
-    let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
-        }
+    let sized = described.map(|(geometries, h)| {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
-        Ok((h.top, h.top.then_some(h.count), info))
+        (h.top, h.top.then_some(h.count), info)
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -5245,11 +5263,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            [result, scratch, info.UpdateScratchDataSizeInBytes]
         }
         Err(r) => {
             r.zero();
-            Some([0; 3])
+            [0; 3]
         }
     }
 }
@@ -6655,6 +6673,14 @@ fn give_sizes(
             continue;
         };
         for &dest in &job.posts {
+            // As [`size_copied`] puts it there.
+            if job.read_back {
+                let from = post.data as usize + 8 * slot.index as usize;
+                l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
+                l.hold(Box::new(post.clone()));
+                C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // In the card's own memory (`crate::pieces::make_card`): the card
             // puts it there, and the title's copy of it finds it there.
             if crate::pieces::holds(dest, 8) {

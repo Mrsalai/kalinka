@@ -484,7 +484,8 @@ pub struct Build {
     pub place: u64,
     pub update: bool,
     pub scratch: u64,
-    /// Where the compacted size goes; 0: not asked for.
+    /// Where the compacted size goes; 0: not asked for. With ours in place it
+    /// is where the CPU reads it ([`read_back`]).
     pub size_to: u64,
 }
 
@@ -520,10 +521,32 @@ pub fn build(list: usize, builds: &[Build]) {
         dest: b.place,
         scratch: b.scratch,
         posts: if b.size_to == 0 { Vec::new() } else { vec![b.size_to] },
+        read_back: true,
         inputs: inputs(b.record),
         update: b.update,
     };
     crate::rt::build(list, builds.iter().map(order).collect());
+}
+
+/// Where the CPU finds the 8 bytes at `offset` of the engine's buffer
+/// `resource`; 0 if they are not there.
+pub fn read_back(resource: usize, offset: u64) -> u64 {
+    if resource == 0 {
+        return 0;
+    }
+    crate::list::buffer_range(resource as crate::object::This, offset, 8).map_or(0, |at| at as u64)
+}
+
+/// The bytes the host needs: the result, its scratch, an update's scratch. All
+/// 0 for what it does not build.
+pub fn sizes(structure: &Structure) -> [u64; 3] {
+    crate::rt::sizes_typed(structure).unwrap_or_default()
+}
+
+/// What the engine asks of geometry `i` of a record, to see whether another
+/// is like it: vertices, indices, opaque. All 0 if there is none.
+pub fn likeness(record: usize, i: u32) -> (u32, u32, bool) {
+    known(record).and_then(|s| s.geometry(i as usize)).map_or((0, 0, false), |t| (t.vertices, t.indices, t.flags == 1))
 }
 
 /// Builds the structures the engine would unpack, each a record and its place.
