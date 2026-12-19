@@ -24,6 +24,20 @@ impl Object {
     }
 }
 
+impl Object {
+    /// The object a call answered with. A tool that stands between (Nsight
+    /// Graphics 2026.4) says yes to an interface it does not know and gives
+    /// none: that is a no.
+    fn given(hr: i32, out: *mut c_void) -> Result<Object, i32> {
+        const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
+        match (hr < 0, out.is_null()) {
+            (true, _) => Err(hr),
+            (false, true) => Err(NO_INTERFACE),
+            (false, false) => Ok(Object(out)),
+        }
+    }
+}
+
 impl Drop for Object {
     fn drop(&mut self) {
         type Release = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -159,8 +173,9 @@ impl Queue {
             };
             let failed = queue.f::<Event>(9)(queue.0);
             let mut support = Support(0);
-            if queue.f::<Query>(0)(queue.0, &QUEUE2, &mut out) >= 0 {
-                let queue2 = Object(out);
+            out = std::ptr::null_mut();
+            let hr = queue.f::<Query>(0)(queue.0, &QUEUE2, &mut out);
+            if let Ok(queue2) = Object::given(hr, out) {
                 support = Support(queue2.f::<Supports>(13)(queue2.0, 1));
             }
             Ok(Queue { factory, queue, failed, support, declared })
@@ -181,18 +196,16 @@ impl Queue {
         let mut out = std::ptr::null_mut();
         // SAFETY: dstorage.h's functions and structures.
         unsafe {
-            if factory.f::<Query>(0)(factory.0, &FACTORY1, &mut out) < 0 {
-                return Err(queue);
-            }
-            let factory1 = Object(out);
+            let hr = factory.f::<Query>(0)(factory.0, &FACTORY1, &mut out);
+            let Ok(factory1) = Object::given(hr, out) else { return Err(queue) };
+            out = std::ptr::null_mut();
             let desc = QueueDesc1 { queue, format: super::GDEFLATE, shuffled: 0 };
             let hr = factory1.f::<Create1>(8)(factory1.0, &desc, &QUEUE, &mut out);
-            if hr < 0 {
+            Object::given(hr, out).map_err(|hr| {
                 tracing::warn!("DirectStorage: no queue for GDeflate alone ({hr:#010x}), one for every format instead");
-                return Err(desc.queue);
-            }
+                desc.queue
+            })
         }
-        Ok(Object(out))
     }
 
     pub(crate) fn open(&self, path: &std::path::Path) -> Result<Object, String> {
@@ -426,6 +439,18 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::core::Interface;
+
+    #[test]
+    fn a_yes_without_an_object_is_a_no() {
+        let none = std::ptr::null_mut();
+        assert_eq!(Object::given(0, none).err(), Some(0x8000_4002_u32 as i32));
+        assert_eq!(Object::given(-5, none).err(), Some(-5));
+        let mut word = 0u64;
+        let object = Object::given(0, (&raw mut word).cast()).ok().unwrap();
+        assert_eq!(object.0, (&raw mut word).cast());
+        // (No COM object: not to be released.)
+        std::mem::forget(object);
+    }
 
     /// `LARP_DIRECTSTORAGE=<folder> cargo test ... -- --ignored a_packed_texture`
     #[test]
