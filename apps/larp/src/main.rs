@@ -9,8 +9,11 @@ mod copyback;
 mod evidence;
 mod first_person_fov;
 mod compute;
+mod copies;
 mod draws;
 mod drawstate;
+#[cfg(test)]
+mod enginetest;
 mod flush;
 mod graphics;
 mod listsync;

@@ -35,9 +35,9 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static WAY: AtomicU8 = AtomicU8::new(0);
 
 /// The list's methods, called, or only noted.
-struct Out {
-    list: usize,
-    noted: Option<Vec<Call>>,
+pub(crate) struct Out {
+    pub(crate) list: usize,
+    pub(crate) noted: Option<Vec<Call>>,
 }
 
 impl Out {
@@ -50,14 +50,14 @@ impl Out {
         }
     }
     /// Method `at` with nothing the layer acts on: not noted.
-    unsafe fn hint(&mut self, at: usize, a: u64, b: usize) {
+    pub(crate) unsafe fn hint(&mut self, at: usize, a: u64, b: usize) {
         if self.noted.is_none() {
             // SAFETY: as above; a method of fewer arguments leaves the last.
             unsafe { method!(self.list, at, u64, usize)(self.list, a, b) };
         }
     }
     /// Method `at(count, items)`, or with `first` before them.
-    unsafe fn items<T: Copy>(&mut self, at: usize, name: &'static str, first: Option<u32>, items: &[T]) {
+    pub(crate) unsafe fn items<T: Copy>(&mut self, at: usize, name: &'static str, first: Option<u32>, items: &[T]) {
         // SAFETY: plain data; the list's method copies it.
         unsafe {
             match (&mut self.noted, first) {

@@ -3018,6 +3018,8 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("heaps", unsafe { crate::listcalls::words(items, count as usize) }));
     let f = front(this);
     if count > 0 {
         // SAFETY: the title passes `count` descriptor heap pointers.
@@ -3105,6 +3107,8 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    // SAFETY: as below.
+    crate::listcalls::made(|| unsafe { crate::listcalls::targets(count as u32, handles, one_range, depth) });
     let mut records = [0u64; RECORD * 9];
     let mut present = 0u64;
     for i in 0..count {
@@ -3129,6 +3133,8 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     if crate::producers::on() {
         crate::producers::call("clear_rtv", this, &[]);
     }
+    // SAFETY: the title passes a colour.
+    crate::listcalls::made(|| crate::listcalls::clear_rtv(handle, unsafe { *color }, if rects.is_null() { 0 } else { count }));
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
     front(this).put_with(
@@ -3152,6 +3158,7 @@ extern "system" fn clear_dsv(
     if crate::producers::on() {
         crate::producers::call("clear_dsv", this, &[]);
     }
+    crate::listcalls::made(|| crate::listcalls::clear_dsv(handle, flags, depth, stencil, if rects.is_null() { 0 } else { count }));
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
     front(this).put_with(
@@ -3175,6 +3182,8 @@ extern "system" fn copy_texture_region(
     if crate::producers::on() {
         crate::producers::call("copy_texture_region", this, &[]);
     }
+    // SAFETY: checked non-null; the title passes copy locations and a box or null.
+    crate::listcalls::made(|| unsafe { crate::listcalls::copy_texture(dst.cast(), [x, y, z], src.cast(), source_box) });
     let f = front(this);
     // SAFETY: checked non-null; the title passes copy locations.
     unsafe {

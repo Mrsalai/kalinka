@@ -71,6 +71,7 @@ pub fn install(hash: &str, base: usize) {
         Err(e) => tracing::error!("native graphics: title+{TABLES:#x} not replaced: {e}"),
     }
     crate::drawstate::install(base, way);
+    crate::copies::install(base, way);
     if way == 1 {
         crate::draws::install(base);
         crate::listsync::install(base);
