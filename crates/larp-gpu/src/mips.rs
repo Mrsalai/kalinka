@@ -2782,7 +2782,10 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        self.trim_at(crate::frame::current(), crate::cardmem::figures);
+    }
+
+    fn trim_at(&mut self, frame: u64, read: impl FnOnce() -> Option<crate::cardmem::Figures>) {
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -2790,7 +2793,7 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some((limit, asked)) = kept_budget(crate::cardmem::figures(), kept_cap()) else {
+        let Some((limit, asked)) = kept_budget(read(), kept_cap()) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
@@ -5142,6 +5145,37 @@ mod kept_limit_tests {
         let small = Figures { budget: 128 << 20, system: 8 << 30, used: 64 << 20 };
         assert_eq!(super::kept_budget(Some(small), None), Some((128 << 20, 320 << 20)));
         assert_eq!(super::kept_budget(Some(small), Some(0)), Some((0, 320 << 20)));
+    }
+
+    #[test]
+    fn a_zero_budget_drops_kept_textures_and_enforces_zero_on_later_releases() {
+        let mut store = super::Store::default();
+        let bytes = 1 << 20;
+        // Seed a kept texture without creating a device. The tested path
+        // only consumes the store's byte count and the hosted reference.
+        let keep = |store: &mut super::Store, tick| {
+            let name = super::Name { path: 1, index: tick as u32, first: 0 };
+            store.by_name.insert(name, super::Stored {
+                hosted: super::Hosted::for_compaction_test(1),
+                key: [0; 14],
+                users: 0,
+                since: tick,
+                bytes,
+                hashes: None,
+            });
+            store.kept.insert(tick, name);
+            store.kept_bytes += bytes;
+        };
+        keep(&mut store, 1);
+        store.limit = 2 * bytes;
+        store.trim_at(10, || Some(Figures { budget: 0, system: 0, used: 4 << 30 }));
+        assert_eq!(store.limit, 0);
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        keep(&mut store, 2);
+        store.trim_at(10, || panic!("must reuse this frame's zero limit"));
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * bytes);
     }
 
     #[test]
