@@ -516,6 +516,11 @@ fn inputs(record: usize) -> crate::rt::Inputs {
 /// Records `builds` on the title's list `list`.
 pub fn build(list: usize, builds: &[Build]) {
     count(BUILT, builds.len());
+    if crate::cardzones::times() {
+        // (Bit 31 of a record's number: it lives for a frame.)
+        let frames = builds.iter().filter_map(|b| crate::rt::read::<u32>(b.record as u64 + 0x18)).filter(|n| n >> 31 != 0);
+        frames.for_each(|_| crate::cardzones::rays::for_a_frame());
+    }
     let order = |b: &Build| crate::rt::Order {
         dest: b.place,
         scratch: b.scratch,
