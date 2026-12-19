@@ -101,6 +101,10 @@ unsafe impl Send for Queue {}
 // SAFETY: as above.
 unsafe impl Sync for Queue {}
 
+/// A test's wish for a queue as before 1.4.
+#[cfg(test)]
+pub(crate) static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Bytes of each staging buffer: what one request can unpack at most, and
 /// what unpacking on the card works through at once.
 pub(crate) const STAGING: u32 = 128 << 20;
@@ -170,6 +174,10 @@ impl Queue {
         type Create1 = unsafe extern "system" fn(*mut c_void, *const QueueDesc1, *const GUID, *mut *mut c_void) -> i32;
         const FACTORY1: GUID = GUID::from_u128(0x1e0da17e_b6d9_4c17_91b0_e57ae9bda12e);
         const QUEUE: GUID = GUID::from_u128(0xcfdbd83f_9e06_4fda_8ea5_69042137f49b);
+        #[cfg(test)]
+        if PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(queue);
+        }
         let mut out = std::ptr::null_mut();
         // SAFETY: dstorage.h's functions and structures.
         unsafe {

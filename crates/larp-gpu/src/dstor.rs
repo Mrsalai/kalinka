@@ -10,6 +10,8 @@ use windows::core::GUID;
 pub mod ahead;
 mod queue;
 pub(crate) use queue::{Object, Queue, STAGING};
+#[cfg(test)]
+pub(crate) use queue::PLAIN;
 
 /// `DSTORAGE_COMPRESSION_FORMAT_GDEFLATE`.
 const GDEFLATE: u8 = 1;

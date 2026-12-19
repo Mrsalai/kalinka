@@ -525,3 +525,201 @@ fn a_job_gets_its_number_with_its_last_load() {
     unsafe { job_issued(at, 9) };
     assert_eq!(number.load(Relaxed), 9);
 }
+
+#[cfg(test)]
+mod on_the_card {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::core::Interface;
+
+    /// Loads a pack's textures through DirectStorage into memory full of other
+    /// bytes, again and again in the same heap, reads them back from the card
+    /// and compares them with what the CPU unpacks:
+    /// `LARP_DIRECTSTORAGE=<folder> LARP_TEST_PACK=<pack> cargo test ... -- --ignored --nocapture what_the_card_unpacks`
+    #[test]
+    #[ignore = "requires DirectStorage, a texture pack and a D3D12 device"]
+    fn what_the_card_unpacks_is_what_the_cpu_does() {
+        let path = PathBuf::from(std::env::var_os("LARP_TEST_PACK").unwrap());
+        let most: usize = std::env::var("LARP_TEST_TEXTURES").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+        let pack = open_one(&path).unwrap();
+        let mut textures: Vec<Texture> = pack.pack.textures.iter().copied().filter(|t| t.units != 0).collect();
+        let step = (textures.len() / most).max(1);
+        textures = textures.into_iter().step_by(step).take(most).collect();
+        // SAFETY: every object lives until the fences have passed.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let direct: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut value = 0;
+            const HEAP: u64 = 256 << 20;
+            let mut heap: Option<ID3D12Heap> = None;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: HEAP,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 64 << 10,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            };
+            device.CreateHeap(&desc, &mut heap).unwrap();
+            let heap = heap.unwrap();
+            let mut back: Option<ID3D12Resource> = None;
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 2 * HEAP,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .unwrap();
+            let back = back.unwrap();
+            let mut seen = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut seen)).unwrap();
+            let seen = seen as usize;
+
+            for plain in [true, false] {
+                crate::dstor::PLAIN.store(plain, Relaxed);
+                let queue = crate::dstor::Queue::new(device.as_raw()).unwrap();
+                assert_eq!(queue.declared, !plain);
+                let file = queue.open(&path).unwrap();
+                let (mut units, mut wrong, mut bytes, mut rounds) = (0u64, 0u64, 0u64, 0u32);
+                let mut left = &textures[..];
+                while !left.is_empty() {
+                    // As many as the heap holds, loaded at once.
+                    let (mut at, mut to) = (0u64, 0u64);
+                    let mut made = Vec::new();
+                    while let Some((t, rest)) = left.split_first() {
+                        let r = &t.record;
+                        let block = larp_formats::texture::format(r.format()).unwrap().block;
+                        let volume = r.dimension() == larp_formats::texture::Dimension::Tex3d;
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: if volume { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+                            Width: u64::from(r.width().next_multiple_of(block)),
+                            Height: r.height().next_multiple_of(block),
+                            DepthOrArraySize: r.depth() as u16,
+                            MipLevels: r.mips() as u16,
+                            Format: DXGI_FORMAT(r.format() as i32),
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let info = device.GetResourceAllocationInfo(0, &[desc]);
+                        let begin = at.next_multiple_of(info.Alignment.max(1));
+                        if info.SizeInBytes > HEAP {
+                            left = rest;
+                            continue;
+                        }
+                        if begin + info.SizeInBytes > HEAP {
+                            break;
+                        }
+                        left = rest;
+                        at = begin + info.SizeInBytes;
+                        let mut texture: Option<ID3D12Resource> = None;
+                        device.CreatePlacedResource(&heap, begin, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture).unwrap();
+                        let texture = texture.unwrap();
+                        for unit in pack.pack.units_of(t) {
+                            let levels = r.levels_of(u32::from(unit.entry));
+                            let first = levels.start + u32::from(unit.slice) * r.mips();
+                            queue.read(&file, unit.at, unit.packed, unit.size, texture.as_raw(), first, levels.len() as u32);
+                            let n = levels.len();
+                            let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+                            let (mut rows, mut row_bytes, mut total) = (vec![0u32; n], vec![0u64; n], 0u64);
+                            device.GetCopyableFootprints(
+                                &desc,
+                                first,
+                                n as u32,
+                                0,
+                                Some(places.as_mut_ptr()),
+                                Some(rows.as_mut_ptr()),
+                                Some(row_bytes.as_mut_ptr()),
+                                Some(&mut total),
+                            );
+                            assert!(total <= u64::from(unit.size) + 256, "the unit's layout");
+                            made.push((texture.clone(), *unit, *r, first, places, rows, row_bytes, to));
+                            to = (to + total).next_multiple_of(512);
+                        }
+                    }
+                    value += 1;
+                    queue.signal(fence.as_raw(), value);
+                    queue.submit();
+                    fence.SetEventOnCompletion(value, Default::default()).unwrap();
+                    assert_eq!(queue.failures(), None);
+
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    for (texture, _, _, first, places, _, _, to) in &made {
+                        for (i, place) in places.iter().enumerate() {
+                            let mut place = *place;
+                            place.Offset += to;
+                            let side = |resource: &ID3D12Resource, kind, side| D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(resource),
+                                Type: kind,
+                                Anonymous: side,
+                            };
+                            list.CopyTextureRegion(
+                                &side(&back, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place }),
+                                0,
+                                0,
+                                0,
+                                &side(
+                                    texture,
+                                    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: first + i as u32 },
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                    list.Close().unwrap();
+                    direct.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    value += 1;
+                    direct.Signal(&fence, value).unwrap();
+                    fence.SetEventOnCompletion(value, Default::default()).unwrap();
+                    device.GetDeviceRemovedReason().unwrap();
+
+                    for (_, unit, r, first, places, rows, row_bytes, to) in &made {
+                        let cpu = unpack(&pack, unit).unwrap();
+                        let mut off = 0u64;
+                        for ((place, rows), row_bytes) in places.iter().zip(rows).zip(row_bytes) {
+                            let f = &place.Footprint;
+                            for row in 0..u64::from(*rows) * u64::from(f.Depth) {
+                                let at = place.Offset + row * u64::from(f.RowPitch);
+                                let got = std::slice::from_raw_parts((seen as u64 + to + at) as *const u8, *row_bytes as usize);
+                                if got != &cpu[at as usize..][..*row_bytes as usize] {
+                                    off += 1;
+                                }
+                            }
+                        }
+                        units += 1;
+                        bytes += u64::from(unit.size);
+                        if off != 0 {
+                            wrong += 1;
+                            if wrong <= 12 {
+                                println!("wrong: {off} rows, unit {unit:?}, first {first}, {}x{}x{} mips {} format {}", r.width(), r.height(), r.depth(), r.mips(), r.format());
+                            }
+                        }
+                    }
+                    rounds += 1;
+                }
+                println!(
+                    "queue {}: {units} units, {:.0} MB in {rounds} rounds, {wrong} wrong",
+                    if plain { "for all formats" } else { "for GDeflate" },
+                    bytes as f64 / 1e6
+                );
+                assert_eq!(wrong, 0);
+            }
+        }
+    }
+}
