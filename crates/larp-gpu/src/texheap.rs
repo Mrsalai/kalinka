@@ -109,10 +109,12 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match crate::cardmem::pressure_figures(figures) {
-        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
+        // The size bands classify the card itself (review note 2): the
+        // planning budget must not move them across 10/12 GiB.
+        Some(f) if f.system < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        Some(f) if f.system > 12 << 30 => BLOCK_STREAMING,
         _ => BLOCK,
     }
 }

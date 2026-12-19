@@ -226,8 +226,31 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 /// classifications and the account's over-budget line judge by it, so
 /// only planning moves.
 pub(crate) fn effective_budget(system: u64) -> u64 {
-    capped_budget(fitted_budget(system), ASKED.load(Relaxed))
+    let planning = capped_budget(fitted_budget(system), asked_ceiling(ASKED.load(Relaxed), system));
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    clamp_to_physical(planning, dedicated)
 }
+
+/// `--card-budget` takes the place of the system's budget only where it is
+/// lower (see [`ask`]): a higher ask never lifts the planning budget.
+fn asked_ceiling(asked: u64, system: u64) -> u64 {
+    if asked == 0 { 0 } else { asked.min(system) }
+}
+
+/// The planning budget never reaches the card's physical memory: WDDM and
+/// the desktop need the top of it. Keep [`PHYSICAL_HEADROOM`] below
+/// `DedicatedVideoMemory` (unknown, 0: plan as fitted). The fit's cap alone
+/// does not bound this on cards whose DXGI budget sits at 94-95% of
+/// physical (review note 1).
+fn clamp_to_physical(planning: u64, dedicated: u64) -> u64 {
+    if dedicated == 0 {
+        planning
+    } else {
+        planning.min(dedicated.saturating_sub(PHYSICAL_HEADROOM))
+    }
+}
+
+const PHYSICAL_HEADROOM: u64 = 256 << 20;
 
 fn capped_budget(system: u64, asked: u64) -> u64 {
     if asked == 0 { system } else { system.min(asked) }
@@ -1115,9 +1138,27 @@ mod tests {
     fn effective_budget_applies_the_fit() {
         // The wiring, not just the arithmetic (review note 3): reverting
         // `effective_budget` to `capped_budget(system, asked)` fails here.
-        // Assumes the default (fit on: `LARP_BUDGET_FIT` unset in tests).
+        // Tolerates `LARP_BUDGET_FIT=0` in the test shell (review note):
+        // with the fit off the seam passes the system's budget through.
         let mib = 1 << 20;
-        assert_eq!(super::effective_budget(5152 * mib), 5635 * mib);
+        let expected = if super::fit_off() { 5152 * mib } else { 5635 * mib };
+        assert_eq!(super::effective_budget(5152 * mib), expected);
+    }
+
+    #[test]
+    fn planning_never_reaches_physical_memory() {
+        let mib = 1 << 20;
+        assert_eq!(super::clamp_to_physical(5635 * mib, 6144 * mib), 5635 * mib);
+        assert_eq!(super::clamp_to_physical(7951 * mib, 8192 * mib), 7936 * mib);
+        assert_eq!(super::clamp_to_physical(5635 * mib, 0), 5635 * mib);
+    }
+
+    #[test]
+    fn card_budget_only_lowers() {
+        let mib = 1 << 20;
+        assert_eq!(super::asked_ceiling(0, 5152 * mib), 0);
+        assert_eq!(super::asked_ceiling(4800 * mib, 5152 * mib), 4800 * mib);
+        assert_eq!(super::asked_ceiling(6000 * mib, 5152 * mib), 5152 * mib);
     }
 
     #[test]

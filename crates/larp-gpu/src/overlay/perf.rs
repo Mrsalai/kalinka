@@ -142,10 +142,14 @@ fn settings_samples_only_the_intervals_while_open() {
 }
 
 fn vram([budget, used, ..]: [u64; 4]) -> larp_overlay::Vram {
+    let figures = crate::cardmem::figures();
     larp_overlay::Vram {
         used,
-        target: crate::cardmem::figures().map(|f| f.target()),
-        budget,
+        target: figures.map(|f| f.target()),
+        // The planning budget, so the bar's scale matches the target marker
+        // when the automatic budget adjustment is on (falls back to the
+        // system's raw budget where no figures are sampled yet).
+        budget: figures.map(|f| f.budget).unwrap_or(budget),
         pools: pools(&crate::hostmem::now(), used),
     }
 }
