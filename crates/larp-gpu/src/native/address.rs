@@ -9,15 +9,21 @@
 //! a `GPU_UPLOAD` heap, nor whether the CPU may write through the one buffer
 //! while the card reads through the other. The test here asks the driver and
 //! the debug layer. On an RTX 4070, in a range of 1 TiB, at its start, middle
-//! and end, both kinds work **by address**: root views read and write there,
-//! and what the CPU wrote is seen by the next submission. What names a place
-//! by an offset in the buffer does not work past 4 GiB:
+//! and end (on an RTX 5080 in one of 512 GiB), both kinds work **by address**:
+//! root views read and write there, and what the CPU wrote is seen by the next
+//! submission. What names a place by an offset in the buffer does not work past
+//! 4 GiB:
 //!
 //! - `CreateShaderResourceView` is refused by the debug layer, and the device
 //!   is removed;
 //! - `CopyBufferRegion` reads zeros, and nobody says so.
 //!
 //! So views and copies name the placed buffers, and all else an address.
+//!
+//! **The range is 512 GiB at most.** The driver of the RTX 5080 (621.47) says
+//! it has 40 address bits for a resource, as the 4070's does, but a reserved
+//! buffer of 1 TiB removes the device (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+//! `LARP_TEST_BITS` sets another size for the test.
 //!
 //! The same holds for the PC's own memory the CPU has cached (a custom heap,
 //! write-back, pool L0): the card reads and writes it as a buffer of any
@@ -183,9 +189,12 @@ mod tests {
                 })
                 .unwrap();
 
-            let bits = 40u32;
+            let bits: u32 = std::env::var("LARP_TEST_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(39);
             let mut whole: Option<ID3D12Resource> = None;
-            device.CreateReservedResource(&buffer(1 << bits, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut whole).unwrap();
+            if let Err(e) = device.CreateReservedResource(&buffer(1 << bits, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut whole) {
+                said(&messages);
+                panic!("no reserved buffer of 2^{bits} bytes: {e}, removed: {:?}", device.GetDeviceRemovedReason());
+            }
             let whole = whole.unwrap();
             let base = whole.GetGPUVirtualAddress();
             for kind in [D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_CUSTOM] {
