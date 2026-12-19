@@ -8111,6 +8111,28 @@ mod filled_tests {
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
     }
+
+    #[test]
+    fn take_or_leave_placed_matches_takes_and_skips_buffers_and_uavs() {
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = super::BUFFER;
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3; // Texture2D
+        let mut desc = [0u32; 16];
+        // Distinct unbacked test address (no host texture object registered).
+        let unbacked = 0x7FFF_EE00_1000u64;
+        desc[10] = unbacked as u32;
+        desc[11] = (unbacked >> 32) as u32;
+
+        let buf_srv = crate::descriptor::View::Placed(false, buf_res, desc);
+        let tex_uav = crate::descriptor::View::Placed(true, tex_res, desc);
+        let tex_srv = crate::descriptor::View::Placed(false, tex_res, desc);
+
+        assert!(!super::take_or_leave_placed(&buf_srv));
+        assert!(!super::take_or_leave_placed(&tex_uav));
+        assert!(super::take_or_leave_placed(&tex_srv));
+        assert_eq!(super::take_or_leave_placed(&tex_srv), super::takes(&tex_srv));
+    }
 }
 
 #[cfg(test)]
