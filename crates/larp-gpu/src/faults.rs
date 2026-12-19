@@ -7,6 +7,10 @@
 //! it). Every thirty seconds, with any of them set:
 //! `picture faults [switches]: <what>: since the last line (since the start)`.
 
+mod fill;
+
+pub(crate) use fill::fresh;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -42,9 +46,13 @@ pub enum Switch {
     /// once but on AMD, where it waits for the lists that may read it
     /// (`crate::vendor`, `radeon_descriptor_holds`).
     DescriptorHolds,
+    /// What a new texture in a heap holds before its first upload: the
+    /// texture that lay there before. `1` fills it with one colour
+    /// ([`fill`]).
+    TextureFill,
 }
 
-const SWITCHES: [&str; 2] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS"];
+const SWITCHES: [&str; 3] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS", "LARP_TEXTURE_FILL"];
 
 /// What `switch` is set to.
 #[inline]
@@ -61,14 +69,24 @@ pub enum N {
     BufferNulledEarly,
     OtherNulledEarly,
     NullHeldBack,
+    Filled,
+    NotFilled,
+    ViewWhileLoading,
+    UploadWhileLoading,
+    LetGoWhileLoading,
 }
 
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 10] = [
     "cached views taken again by a later part of a cut list",
     "cached views taken again behind a write",
     "slots of buffers made null while a list may read them",
     "slots of other views made null while a list may read them",
     "nulls held back (asked again while held)",
+    "new textures filled with the colour",
+    "new textures of a kind that is not filled",
+    "views made of a texture DirectStorage still writes",
+    "uploads queued into a texture DirectStorage still writes",
+    "textures let go by all but their load",
 ];
 
 static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];

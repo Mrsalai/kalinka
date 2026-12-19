@@ -449,6 +449,8 @@ pub(crate) struct Hosted {
     sent: AtomicU64,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
+    /// Loads of DirectStorage's into it under way (`crate::texload`).
+    loads: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
     /// at its address): a slot held for it is decided again ([`due`]). A
     /// mip handle's texture may be the entry of several handles at once, and
@@ -698,6 +700,7 @@ impl Hosted {
             unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
+            loads: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
             early: Early::new(),
@@ -937,6 +940,19 @@ impl Hosted {
 
     pub(crate) fn unlanded(&self) -> bool {
         self.unlanded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A load of DirectStorage's into it begins, or has ended.
+    pub(crate) fn load(&self, begins: bool) {
+        if begins {
+            self.loads.fetch_add(1, Relaxed);
+        } else {
+            self.loads.fetch_sub(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.loads.load(Relaxed) != 0
     }
 
     pub(crate) fn set_unlanded(&self, value: bool) {

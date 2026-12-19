@@ -5318,6 +5318,9 @@ fn make_event_found(
     };
     let prepare = || {
         let ready = hosted.ready();
+        if hosted.loading() {
+            crate::faults::add(crate::faults::N::ViewWhileLoading, 1);
+        }
         if !ready {
             crate::mips::VIEWS_BEFORE_COPY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if hosted.unlanded() {
