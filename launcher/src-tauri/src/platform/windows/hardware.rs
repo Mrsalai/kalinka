@@ -1,4 +1,4 @@
-use crate::hardware::{AdditionalAdapter, Hardware, architecture};
+use crate::hardware::{AdditionalAdapter, Hardware, architecture_for};
 #[cfg(test)]
 #[path = "../linux/hardware.rs"]
 mod linux_tests;
@@ -7,6 +7,7 @@ pub(super) struct Adapter {
     pub(super) luid: windows::Win32::Foundation::LUID,
     pub gpu: String,
     pub vendor: u32,
+    pub device: u32,
     pub vram: usize,
     pub umd: Option<u64>,
 }
@@ -58,6 +59,7 @@ pub(super) fn adapters() -> Vec<Adapter> {
                         .trim_end_matches('\0')
                         .to_owned(),
                     vendor: desc.VendorId,
+                    device: desc.DeviceId,
                     vram: desc.DedicatedVideoMemory,
                     umd,
                 })
@@ -114,6 +116,8 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         .map(|card| AdditionalAdapter {
             driver_version: driver_versions(&card).1,
             gpu: card.gpu,
+            vendor_id: Some(card.vendor),
+            device_id: Some(card.device),
             vram_bytes: card.vram,
         })
         .collect();
@@ -121,8 +125,13 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         driver,
         driver_version,
         additional_adapters,
-        arch: architecture(primary.as_ref().map(|card| card.gpu.as_str())),
+        arch: architecture_for(
+            primary.as_ref().map(|card| card.vendor),
+            primary.as_ref().map(|card| card.device),
+            primary.as_ref().map(|card| card.gpu.as_str()),
+        ),
         vendor_id: primary.as_ref().map(|card| card.vendor),
+        device_id: primary.as_ref().map(|card| card.device),
         vram_bytes: primary.as_ref().map(|card| card.vram),
         gpu: primary.map(|card| card.gpu),
         display_width: None,
@@ -157,6 +166,7 @@ mod tests {
             luid: Default::default(),
             gpu: format!("GPU {vendor:x}"),
             vendor,
+            device: 0,
             vram: 8 << 30,
             umd,
         }
@@ -216,5 +226,22 @@ mod tests {
         assert!(hw.additional_adapters[1].driver_version.is_none());
         let empty = describe(vec![], "Windows".into());
         assert!(empty.gpu.is_none() && empty.driver_version.is_none());
+    }
+
+    #[test]
+    fn renamed_nvidia_adapter_uses_pci_device_id_for_architecture() {
+        let mut spoofed_3060 = card(0x10de, None);
+        spoofed_3060.device = 0x2520;
+        spoofed_3060.gpu = "NVIDIA GeForce RTX 5060 Laptop GPU".into();
+        let mut spoofed_secondary = card(0x10de, None);
+        spoofed_secondary.device = 0x2684;
+        spoofed_secondary.gpu = "NVIDIA GeForce RTX 5090".into();
+        let hw = describe(vec![spoofed_3060, spoofed_secondary], "Windows 11".into());
+        assert_eq!(hw.vendor_id, Some(0x10de));
+        assert_eq!(hw.device_id, Some(0x2520));
+        assert_eq!(hw.arch, "ampere");
+        assert_eq!(hw.additional_adapters.len(), 1);
+        assert_eq!(hw.additional_adapters[0].vendor_id, Some(0x10de));
+        assert_eq!(hw.additional_adapters[0].device_id, Some(0x2684));
     }
 }

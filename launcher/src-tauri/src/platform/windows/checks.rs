@@ -735,6 +735,7 @@ mod tests {
             },
             gpu: format!("Card {id}"),
             vendor,
+            device: 0,
             vram: 8 << 30,
             umd,
         };
@@ -768,6 +769,7 @@ mod tests {
             luid: LUID { LowPart: id, HighPart: 0 },
             gpu: format!("Card {id}"),
             vendor,
+            device: 0,
             vram: 8 << 30,
             umd: Some((32u64 << 48) | (15 << 16) | 7242),
         };

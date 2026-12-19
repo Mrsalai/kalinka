@@ -259,6 +259,7 @@ mod tests {
             arch: architecture(Some(name)),
             gpu: Some(name.into()),
             vendor_id: None,
+            device_id: None,
             vram_bytes: (memory > 0.0).then_some((memory * 1_073_741_824.0) as usize),
             display_width: None,
             display_height: None,

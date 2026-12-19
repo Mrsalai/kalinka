@@ -10,6 +10,7 @@ fn hardware_fixture() -> hardware::Hardware {
         additional_adapters: vec![],
         gpu: Some("Test GPU".into()),
         vendor_id: None,
+        device_id: None,
         vram_bytes: Some(8 << 30),
         display_width: None,
         display_height: None,
@@ -26,6 +27,8 @@ fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
     hw.driver_version = Some("32.0.15.7242 (NVIDIA 572.42)".into());
     hw.additional_adapters.push(hardware::AdditionalAdapter {
         gpu: "AMD Radeon RX 6750 XT".into(),
+        vendor_id: None,
+        device_id: None,
         vram_bytes: 12 << 30,
         driver_version: Some("32.0.21001.9024".into()),
     });
@@ -51,6 +54,22 @@ fn startup_and_report_stamp_each_adapter_with_its_own_driver() {
     hw.gpu = Some("Test GPU\nInjected".into());
     assert!(!startup_gpu_lines(&hw)[0].contains('\n'));
     assert!(build(&hw).contains("Driver: 32.0.15.7 (NVIDIA 500.07)"));
+
+    hw.additional_adapters.push(hardware::AdditionalAdapter {
+        gpu: "NVIDIA GeForce RTX 5060 Laptop GPU".into(),
+        vendor_id: Some(0x10de),
+        device_id: Some(0x2520),
+        vram_bytes: 12 << 30,
+        driver_version: None,
+    });
+    assert!(
+        startup_gpu_lines(&hw)
+            .last()
+            .unwrap()
+            .contains("Additional GPU: NVIDIA GeForce RTX 5060 Laptop GPU | Arch: ampere |"),
+        "{:?}",
+        startup_gpu_lines(&hw)
+    );
 }
 
 #[test]

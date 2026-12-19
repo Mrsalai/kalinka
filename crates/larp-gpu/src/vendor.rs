@@ -48,6 +48,31 @@ pub(crate) enum GpuFamily {
     Other,
 }
 
+/// Known NVIDIA client/workstation microarchitectures from PCI device ID
+/// (`0x10de`, verified against `pciutils/pciids`). Unrecognized IDs return
+/// `None` so callers fall back to adapter-name parsing for future SKUs and
+/// synthetic test fixtures. Keep in sync with `launcher/src-tauri/src/hardware.rs`.
+///
+/// Excludes HD Audio / bridge blocks (`0x2280..=0x22ff`, `0x2f80..=0x2fff`),
+/// datacenter-only `GA100` (`0x2080..=0x20ff`), and Hopper `GH100`
+/// (`0x2300..=0x23ff`).
+pub(crate) fn nvidia_arch_name(vendor_id: u32, device_id: u32) -> Option<&'static str> {
+    if Vendor::from(vendor_id) != Vendor::Nvidia {
+        return None;
+    }
+    match device_id {
+        // TU102/TU104/TU106/TU117 and TU116
+        0x1e00..=0x1fff | 0x2180..=0x21ff => Some("turing"),
+        // GA102 and GA103/GA104/GA106/GA107
+        0x2200..=0x227f | 0x2400..=0x25ff => Some("ampere"),
+        // AD102/AD103/AD104/AD106/AD107
+        0x2680..=0x28ff => Some("ada"),
+        // GB202/GB203, GB206/GB207/GB20B, and GB205
+        0x2b80..=0x2c7f | 0x2d00..=0x2e7f | 0x2f00..=0x2f7f => Some("blackwell"),
+        _ => None,
+    }
+}
+
 impl GpuFamily {
     fn detect(vendor: Vendor, device: u32, name: &str) -> Self {
         match vendor {
@@ -59,7 +84,12 @@ impl GpuFamily {
                 id if emit::rdna2_device(id) => Self::Rdna2,
                 _ => Self::Other,
             },
-            Vendor::Nvidia if blackwell(name) => Self::NvidiaBlackwell,
+            Vendor::Nvidia => match nvidia_arch_name(NVIDIA, device) {
+                Some("blackwell") => Self::NvidiaBlackwell,
+                Some(_) => Self::Other,
+                None if blackwell(name) => Self::NvidiaBlackwell,
+                None => Self::Other,
+            },
             _ => Self::Other,
         }
     }
@@ -753,6 +783,63 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_pci_device_id_overrides_renamed_adapter_strings() {
+        use GpuFamily::*;
+        // #4324: RTX 3060 Laptop (GA106M, 10DE:2520) renamed to an RTX 50-series string
+        // must not classify as Blackwell or enable the Blackwell shadow workaround.
+        let spoofed_3060 = HostPolicy::defaults(
+            Vendor::Nvidia,
+            0x2520,
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            false,
+            || Some((32u64 << 48) | (16 << 16) | 1692),
+        );
+        assert_eq!(spoofed_3060.family, Other);
+        assert!(!spoofed_3060.shadow_od);
+        assert_eq!(nvidia_arch_name(NVIDIA, 0x2520), Some("ampere"));
+
+        for (device, arch, expected_family) in [
+            (0x1e04, Some("turing"), Other),
+            (0x21c4, Some("turing"), Other),
+            (0x2204, Some("ampere"), Other),
+            (0x2484, Some("ampere"), Other),
+            (0x2520, Some("ampere"), Other),
+            (0x2582, Some("ampere"), Other),
+            (0x2684, Some("ada"), Other),
+            (0x2882, Some("ada"), Other),
+            (0x2b85, Some("blackwell"), NvidiaBlackwell),
+            (0x2c02, Some("blackwell"), NvidiaBlackwell),
+            (0x2d04, Some("blackwell"), NvidiaBlackwell),
+            (0x2d83, Some("blackwell"), NvidiaBlackwell),
+            (0x2e03, Some("blackwell"), NvidiaBlackwell),
+            (0x2f04, Some("blackwell"), NvidiaBlackwell),
+        ] {
+            assert_eq!(nvidia_arch_name(NVIDIA, device), arch, "{device:#06x}");
+            assert_eq!(
+                GpuFamily::detect(Vendor::Nvidia, device, "NVIDIA GeForce RTX 5090"),
+                expected_family,
+                "{device:#06x} with Blackwell name"
+            );
+            assert_eq!(
+                GpuFamily::detect(Vendor::Nvidia, device, "Custom Display Adapter"),
+                expected_family,
+                "{device:#06x} with neutral name"
+            );
+            assert_eq!(nvidia_arch_name(AMD, device), None, "AMD {device:#06x}");
+            assert_eq!(nvidia_arch_name(INTEL, device), None, "Intel {device:#06x}");
+        }
+        // Excluded / non-client IDs return None and fall back to name detection.
+        for excluded in [0x0000, 0x2080, 0x22e8, 0x2330, 0x2f80, 0x73df] {
+            assert_eq!(nvidia_arch_name(NVIDIA, excluded), None, "{excluded:#06x}");
+            assert_eq!(
+                GpuFamily::detect(Vendor::Nvidia, excluded, "NVIDIA GeForce RTX 5080"),
+                NvidiaBlackwell,
+                "{excluded:#06x} fallback"
+            );
+        }
+    }
+
+    #[test]
     fn startup_journal_follows_the_selected_adapter() {
         for pci in [AMD, NVIDIA, 0x8086, 0x1234] {
             for wine in [false, true] {
@@ -1231,7 +1318,7 @@ mod tests {
             ),
             (
                 "dlss/nr/runtime.rs",
-                "let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)",
+                "let card = card_for_adapter(desc.VendorId, desc.DeviceId, crate::host::on_wine(), &model)",
             ),
             ("drivercache.rs", "if crate::host::on_wine() {"),
             (
