@@ -397,6 +397,10 @@ mod tests {
         pool.state().left = 3;
         let made = AtomicUsize::new(0);
         let held: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+        // (Three held at once, so that all are made however the threads below fall.)
+        let all = [(); 3].map(|()| pool.take(|| made.fetch_add(1, Relaxed) + 1).0);
+        assert_eq!(all, [1, 2, 3], "one that is held is not given again");
+        all.into_iter().for_each(|c| pool.give(c));
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
