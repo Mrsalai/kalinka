@@ -180,7 +180,7 @@ fn asked() -> u32 {
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
-    asked() > 0
+    !crate::host::dual_gpu() && asked() > 0
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the

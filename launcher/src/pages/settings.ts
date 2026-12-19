@@ -135,7 +135,7 @@ function renderSettings(): string {
 
 export function syncSettingsCounts(): void {
   if (!el('settings-content')) return
-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined)
   const changed = changedSettings(sections)
   const filtering = !!state.search.trim() || state.changedOnly
   el('changed-count')!.textContent = String(changed.size)
@@ -185,7 +185,7 @@ function drawSettingsTabContent(): void {
   if (input && input.value !== state.search) input.value = state.search
   const terms = searchTerms(state.search)
   const filtering = terms.length > 0 || state.changedOnly
-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined)
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const fragment = document.createDocumentFragment()
   const fit = currentFit()

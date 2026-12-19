@@ -331,6 +331,7 @@ impl Context {
             return Err(format!("the context is not asked for: {why}"));
         }
         let mut backend = ffx::backend().ok_or("no host device")?;
+        backend.device = crate::host::host().ok_or("no host device")?.nr_device().as_raw();
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {

@@ -1,6 +1,14 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Manual": "手動",
+  "Dual GPU (Experimental)": "雙 GPU（實驗性）",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "可使用兩款不同型號的 NVIDIA GPU。如需使用 DLSS INT8 畫格生成，請使用現有的 INT8 和畫格生成設定。",
+  "Render GPU": "算繪 GPU",
+  "Display GPU": "顯示 GPU",
+  "No active display": "無啟用中的顯示器",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "將使用單一 GPU。自動模式需要剛好兩個 NVIDIA GPU，且只能有一個連接啟用中的顯示器。",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "無法啟動。請選擇兩個不同的 GPU，並確保顯示 GPU 已連接啟用中的顯示器。",
   "Settings profile": "設定檔",
   "Manage profiles": "管理設定檔",
   "Choose the settings to use next time you play.": "選擇下次啟動遊戲時要使用的設定。",

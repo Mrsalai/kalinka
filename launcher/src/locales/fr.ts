@@ -1,6 +1,14 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Manual": "Manuel",
+  "Dual GPU (Experimental)": "Deux GPU (expérimental)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "Les deux GPU NVIDIA peuvent être de modèles différents. Pour la génération d’images DLSS INT8, utilisez les réglages INT8 et de génération d’images existants.",
+  "Render GPU": "GPU de rendu",
+  "Display GPU": "GPU d’affichage",
+  "No active display": "Aucun écran actif",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "Un seul GPU sera utilisé. Le mode auto exige exactement deux GPU NVIDIA, dont un seul relié à des écrans actifs.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "Démarrage impossible. Sélectionnez deux GPU différents et un écran actif sur le GPU d’affichage.",
   "Settings profile": "Profil de réglages",
   "Manage profiles": "Gérer les profils",
   "Choose the settings to use next time you play.": "Choisissez les réglages à utiliser au prochain lancement du jeu.",

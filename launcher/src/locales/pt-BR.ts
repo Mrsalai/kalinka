@@ -1,4 +1,12 @@
 export default {
+  "Manual": "Manual",
+  "Dual GPU (Experimental)": "Duas GPUs (experimental)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "As duas GPUs NVIDIA podem ser de modelos diferentes. Para gerar quadros com DLSS INT8, use as configurações de INT8 e geração de quadros existentes.",
+  "Render GPU": "GPU de renderização",
+  "Display GPU": "GPU de exibição",
+  "No active display": "Nenhuma tela ativa",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "Será usada uma GPU. O modo automático exige exatamente duas GPUs NVIDIA, apenas uma delas com telas ativas.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "Não foi possível iniciar. Escolha duas GPUs diferentes e uma tela ativa na GPU de exibição.",
   "Settings profile": "Perfil de configurações",
   "Manage profiles": "Gerenciar perfis",
   "Choose the settings to use next time you play.": "Escolha as configurações para a próxima vez que jogar.",

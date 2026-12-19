@@ -459,7 +459,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
-    DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+    DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
@@ -480,6 +480,10 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 child.env(key, "stale");
             }
             child.env("larp_hdr", "mixed case");
+            child
+                .env("vodka_dual_gpu", "1")
+                .env("VODKA_GPU_SUBSYSTEMS", "stale")
+                .env("VODKA_GPU_PCI", "stale");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -515,6 +519,11 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                if kind != Kind::Profile {
+                    for key in ["VODKA_DUAL_GPU", "VODKA_GPU_SUBSYSTEMS", "VODKA_GPU_PCI"] {
+                        expected.insert(key.into(), None);
+                    }
+                }
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),

@@ -1,6 +1,14 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Manual": "수동",
+  "Dual GPU (Experimental)": "듀얼 GPU(실험적)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "서로 다른 NVIDIA GPU 모델 두 개를 사용할 수 있습니다. DLSS INT8 프레임 생성은 기존 INT8 및 프레임 생성 설정을 사용하세요.",
+  "Render GPU": "렌더링 GPU",
+  "Display GPU": "디스플레이 GPU",
+  "No active display": "활성 디스플레이 없음",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "GPU 하나를 사용합니다. 자동 모드에는 NVIDIA GPU가 정확히 두 개 있어야 하며 한쪽에만 활성 디스플레이가 있어야 합니다.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "시작할 수 없습니다. 서로 다른 GPU 두 개를 선택하고 디스플레이 GPU에 활성 디스플레이를 연결하세요.",
   "Settings profile": "설정 프로필",
   "Manage profiles": "프로필 관리",
   "Choose the settings to use next time you play.": "다음에 게임을 시작할 때 사용할 설정을 선택하세요.",

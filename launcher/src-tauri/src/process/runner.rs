@@ -154,6 +154,10 @@ impl Runner {
             for line in crate::diagnostics::startup_gpu_lines(&hardware) {
                 output.note(line);
             }
+            #[cfg(windows)]
+            if let Some(warning) = &ctx.gpu_warning {
+                output.note(warning.as_str());
+            }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play
                 && config.launch.auto_minimize

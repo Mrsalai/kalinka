@@ -7,15 +7,15 @@ import { bindingDefaults } from './bindings'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
 
-export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = []): Section[] {
+export function settingsSections(definitions: Iterable<Definition>, linuxPins?: readonly string[]): Section[] {
   const sections: Record<SettingsTab, string[]> = {
-    graphics: graphicsTabFields,
+    graphics: linuxPins ? graphicsTabFields : [...graphicsTabFields, 'dualGpuMode', 'renderGpuPci', 'displayGpuPci'],
     upscaling: upscalingTabFields,
     quality: worldFields,
     effects: postfxFields,
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
     controller: [...dualsenseFields, ...stickFields],
-    game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...overrides.map(id => 'runner-' + id), ...gameTabLaunchFields],
+    game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...(linuxPins ?? []).map(id => 'runner-' + id), ...gameTabLaunchFields],
     folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
     experimental: [...definitions].filter(def => def.advanced).map(def => def.key),

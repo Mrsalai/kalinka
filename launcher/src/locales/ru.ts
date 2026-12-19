@@ -1,5 +1,13 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Manual": "Вручную",
+  "Dual GPU (Experimental)": "Две видеокарты (экспериментально)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "Можно использовать две разные модели NVIDIA. Для генерации кадров DLSS INT8 используйте существующие настройки INT8 и генерации кадров.",
+  "Render GPU": "Видеокарта рендеринга",
+  "Display GPU": "Видеокарта вывода",
+  "No active display": "Нет активного дисплея",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "Используется одна видеокарта. Для автовыбора нужны ровно две видеокарты NVIDIA, причём активные дисплеи должны быть только у одной из них.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "Запуск невозможен. Выберите две разные видеокарты и активный дисплей на видеокарте вывода.",
   "Settings profile": "Профиль настроек",
   "Manage profiles": "Управление профилями",
   "Choose the settings to use next time you play.": "Выберите настройки для следующего запуска игры.",

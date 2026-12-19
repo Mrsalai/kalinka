@@ -224,6 +224,9 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
+    if crate::host::dual_gpu() {
+        return if crate::streamline::display_int8_fg() { Generator::Dlss } else { Generator::Fsr };
+    }
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
@@ -360,6 +363,10 @@ fn wanted() -> (Generator, u32) {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
+    let requested = ASKED_GENERATOR.load(Relaxed);
+    if crate::host::dual_gpu() && requested != 0 && requested != generator.index() as u32 + 1 {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
@@ -591,6 +598,21 @@ fn take_submitted() -> Option<Inputs> {
     submitted.flatten()
 }
 
+type DisplayGuides = (u64, ID3D12Resource, ID3D12Resource);
+
+fn presentation_inputs(transferred: Option<DisplayGuides>) -> Option<Inputs> {
+    let mut inputs = take_submitted()?;
+    if crate::host::dual_gpu() {
+        // Never pair a later camera dispatch with an earlier bridge copy.
+        let (serial, depth, vectors) = transferred?;
+        if serial != inputs.serial {
+            return None;
+        }
+        inputs.copies = Arc::new(InputCopies { depth, vectors, made_for: inputs.copies.made_for });
+    }
+    Some(inputs)
+}
+
 /// `None` means no earlier dispatch. A failed copy, like an explicit cut,
 /// breaks continuity even if a later dispatch supplies usable resources.
 fn carry_reset<T>(
@@ -635,12 +657,11 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
-    let host = crate::host::host()?;
+fn texture(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
-    match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
+    match unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
         Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -683,8 +704,8 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         CopySlot::New => None,
     };
     let made = Arc::new(InputCopies {
-        depth: texture(&made_for[0], INPUT_REST)?,
-        vectors: texture(&made_for[1], INPUT_REST)?,
+        depth: texture(&crate::host::host()?.device, &made_for[0], INPUT_REST)?,
+        vectors: texture(&crate::host::host()?.device, &made_for[1], INPUT_REST)?,
         made_for,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
@@ -794,7 +815,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // COPIED resets at each diagnostics report and cannot identify a frame.
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
-    let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
+    let serial = if nr_epoch != 0 || crate::host::dual_gpu() { SERIAL.fetch_add(1, Relaxed) + 1 } else { 0 };
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -1372,7 +1393,7 @@ static WAITING: Condvar = Condvar::new();
 impl Presenting {
     fn new(owner: Generator, host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
-        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let fence = unsafe { host.nr_device().CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             owner,
             swap_chain: swap_chain.clone(),
@@ -1452,9 +1473,9 @@ impl Presenting {
                 // SAFETY: plain object creation.
                 let made = unsafe {
                     (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let allocator: ID3D12CommandAllocator = host.nr_device().CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                         let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                            host.nr_device().CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
                         Ok(OwnList { allocator, list, sent: 0 })
                     })()
@@ -1494,7 +1515,12 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        let submitted = if crate::host::dual_gpu() {
+            host.run_nr(&own.list, &self.fence, next)
+        } else {
+            host.run_own(&own.list, &self.fence, next)
+        };
+        if let Err(error) = submitted {
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1552,7 +1578,7 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
-                if crate::overlay::shown() {
+                if !crate::host::dual_gpu() && crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
@@ -1576,6 +1602,13 @@ impl Presenting {
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
             GENERATED_PRESENTED.fetch_add(1, Relaxed);
+            if crate::host::dual_gpu() {
+                static SUCCESS: AtomicU64 = AtomicU64::new(0);
+                let count = SUCCESS.fetch_add(1, Relaxed) + 1;
+                if count == 1 || count % 300 == 0 {
+                    tracing::info!(count, "dual GPU: FSR generated frame presented on display adapter");
+                }
+            }
         }
         match hr.0 {
             0 => &PRESENTED,
@@ -1666,8 +1699,9 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let device = crate::host::host()?.nr_device();
+        let kept = texture(device, &desc, PICTURE_REST)?;
+        let generated = (0..count).map(|_| texture(device, &desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1676,7 +1710,7 @@ impl Presenting {
             .map(|(mut desc, plane)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                Some((texture(device, &desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1732,9 +1766,13 @@ pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
+pub(crate) fn display_proxy_failed() {
+    give_up(Generator::Dlss, format_args!("display swap chain has no Streamline proxy"));
+}
+
 fn give_up(generator: Generator, why: std::fmt::Arguments) {
     if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
-        let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
+        let after = if !crate::host::dual_gpu() && ASKED_GENERATOR.load(Relaxed) == 0 {
             "the other generator takes over where it can"
         } else {
             "the title's frames are presented as they are"
@@ -1902,6 +1940,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    transferred: Option<DisplayGuides>,
 ) -> bool {
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
@@ -1935,7 +1974,7 @@ pub(crate) fn present(
         return false;
     }
     if target.0 == Generator::Dlss {
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1, transferred);
     }
     let mut presenting = held(&PRESENTING);
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
@@ -1964,7 +2003,7 @@ pub(crate) fn present(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let step = p.cadence.arrive(arrival, focused_window(swap_chain));
-    let inputs = take_submitted();
+    let inputs = presentation_inputs(transferred);
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
@@ -2255,7 +2294,7 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
+    let t = texture(&crate::host::host()?.device, &desc, PICTURE_REST)?;
     // The one made before may still be read by lists in flight.
     if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
         side.retire(Box::new(old));
@@ -2291,6 +2330,7 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    transferred: Option<DisplayGuides>,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     if running() != Some(Generator::Dlss) {
@@ -2311,7 +2351,7 @@ fn streamline_frame(
         );
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = take_submitted();
+    let inputs = presentation_inputs(transferred);
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
@@ -2393,7 +2433,9 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
+    let hudless: Option<ID3D12Resource> = if crate::host::dual_gpu() {
+        None
+    } else if size == window {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)

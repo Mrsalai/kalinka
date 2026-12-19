@@ -5,6 +5,9 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+#[cfg(windows)]
+#[path = "../../../crates/larp-gpu/src/host/dual_detect.rs"]
+mod dual_detect;
 mod first_run;
 mod hardware;
 mod instance;
@@ -65,10 +68,20 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
     result.map_err(|error| format!("{error:#}"))
 }
 
+#[cfg(windows)]
+#[derive(Serialize)]
+struct DualGpuAdapter {
+    pci: String,
+    name: String,
+    outputs: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     platform: platform::Capabilities,
+    #[cfg(windows)]
+    dual_gpu_adapters: Vec<DualGpuAdapter>,
     first_run: bool,
     app_version: String,
     system_language: Option<String>,
@@ -112,6 +125,16 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     };
     Ok(Bootstrap {
         platform: platform::capabilities(&state.base, &config),
+        #[cfg(windows)]
+        dual_gpu_adapters: dual_detect::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|card| DualGpuAdapter {
+                pci: card.pci,
+                name: card.name,
+                outputs: card.outputs,
+            })
+            .collect(),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),

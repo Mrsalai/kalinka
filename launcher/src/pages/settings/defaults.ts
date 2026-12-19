@@ -66,7 +66,7 @@ function confirmSection(label: string): Promise<boolean> {
 }
 
 export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined)
   const section = sections.find(item => item.id === state.settingsTab)!
   if (state.search.trim() || state.changedOnly || !await confirmSection(section.label)) return
   if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return

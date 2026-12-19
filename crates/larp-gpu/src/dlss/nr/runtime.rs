@@ -556,7 +556,13 @@ fn selection(host: &Host) -> Result<&'static Selection, &'static str> {
 }
 
 pub(super) fn check(host: &Host) -> Result<&'static Evidence, &'static str> {
-    selection(host).map(|s| &s.evidence)
+    let evidence = &selection(host)?.evidence;
+    // The global NGX session belongs to the render GPU. Only the direct
+    // backend accepts a separate device for the display-side NR session.
+    if crate::host::dual_gpu() && evidence.route != Route::OpenNrDirect {
+        return Err("Dual GPU currently requires the openNR direct runtime");
+    }
+    Ok(evidence)
 }
 
 pub(super) struct Calls {
@@ -596,7 +602,7 @@ impl Backend {
                 if selection.evidence.blocked() {
                     return Ok(None);
                 }
-                let (calls, session) = direct::Session::open(compat, &host.device, ngx)?;
+                let (calls, session) = direct::Session::open(compat, host.nr_device(), ngx)?;
                 Ok(Some(Self::OpenNrDirect(calls, session)))
             }
         }

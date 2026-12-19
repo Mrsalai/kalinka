@@ -15,7 +15,8 @@ fn playtest_export_matches_full_and_play_without_writing() {
         let mut normal = cfg.clone();
         normal.launch.prepare_mode = "full".into();
         configure_for_vendor(&mut normal, kind, Some(0x10de)).unwrap();
-        let live = planned(&LaunchContext, &normal, root, kind, false).unwrap();
+        let ctx = LaunchContext::new(&mut normal, kind).unwrap();
+        let live = planned(&ctx, &normal, root, kind, false).unwrap();
         assert_eq!(dry.get_program(), live.get_program());
         assert_eq!(dry.get_current_dir(), live.get_current_dir());
         assert!(dry.get_args().eq(live.get_args()));
@@ -42,7 +43,8 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         assert_eq!(fs::read(&path).unwrap(), original);
         let mut gui = Config::load(root).unwrap();
         configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
-        let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
+        let ctx = LaunchContext::new(&mut gui, Kind::Play).unwrap();
+        let live = planned(&ctx, &gui, root, Kind::Play, false).unwrap();
         assert_eq!(dry.get_program(), live.get_program());
         assert!(dry.get_args().eq(live.get_args()));
         assert!(dry.get_envs().eq(live.get_envs()));
@@ -206,6 +208,67 @@ fn child_env<'a>(child: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> 
         .get_envs()
         .find(|(key, _)| *key == name)
         .and_then(|(_, value)| value)
+}
+
+#[test]
+fn dual_gpu_routes_play_and_preparation_without_mfg() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    for (dir, name) in [
+        ("streamline", "sl.interposer.dll"),
+        ("mfg", "MFGUnlocker.dll"),
+    ] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join(name), b"fixture").unwrap();
+    }
+    config.launch.dual_gpu_mode = "manual".into();
+    config.launch.render_gpu_pci = "02:00.0".into();
+    config.launch.display_gpu_pci = "01:00.0".into();
+    for (kind, mode, int8, fg) in [
+        (Kind::Play, "full", "m-int8", "1"),
+        (Kind::Play, "full", "off", "0"),
+        (Kind::Shaders, "full", "m-int8", "0"),
+        (Kind::Shaders, "balanced", "m-int8", "0"),
+    ] {
+        let mut effective = config.clone();
+        effective.launch.dlss_int8 = int8.into();
+        effective.launch.prepare_mode = mode.into();
+        let ctx = LaunchContext::with_selector(&mut effective, kind, |manual| {
+            assert_eq!(manual, Some(("02:00.0", "01:00.0")));
+            Ok("02:00.0,01:00.0".into())
+        })
+        .unwrap();
+        let child = build(&ctx, &effective, root, kind, None, true).unwrap();
+        for (key, value) in [
+            ("VODKA_DUAL_GPU", "1"),
+            ("VODKA_GPU_PCI", "02:00.0,01:00.0"),
+            ("LARP_DLSS_INT8_FG", fg),
+        ] {
+            assert_eq!(child_env(&child, key), Some(std::ffi::OsStr::new(value)));
+        }
+        assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
+        assert!(!root.join(MFG_UI_INI).exists());
+    }
+}
+
+#[test]
+fn ambiguous_auto_warns_and_preserves_single_gpu_but_invalid_manual_fails() {
+    let mut config = Config::default();
+    config.launch.dual_gpu_mode = "auto".into();
+    let ctx = LaunchContext::with_selector(&mut config, Kind::Play, |manual| {
+        assert_eq!(manual, None);
+        Err("ambiguous outputs".into())
+    })
+    .unwrap();
+    assert!(ctx.gpu_warning.unwrap().contains("ambiguous outputs"));
+    assert!(config.launch.use_mfg_unlocker);
+    config.launch.dual_gpu_mode = "manual".into();
+    let error =
+        LaunchContext::with_selector(&mut config, Kind::Shaders, |_| Err("missing output".into()))
+            .err()
+            .unwrap();
+    assert!(error.to_string().contains("missing output"));
 }
 
 #[test]
