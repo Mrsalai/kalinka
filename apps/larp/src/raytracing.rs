@@ -83,11 +83,11 @@ fn describe_moved(given: usize, a: u64, b: u64, c: u64) -> u64 {
 /// `buffer`. One pool has two addresses: where the CPU has it, its bytes, and
 /// where the card has it.
 fn address(buffer: u64, offset: u32) -> u64 {
-    const POOL: usize = 0x9E1_DAC0;
     let at = larp_hle::pieces::written_address(buffer as usize).unwrap_or(buffer).wrapping_add(u64::from(offset));
     // SAFETY: three globals of this image.
     in_pool(at, unsafe { get(engine(POOL)) })
 }
+const POOL: usize = 0x9E1_DAC0;
 
 fn in_pool(at: u64, [cpu, bytes, card]: [u64; 3]) -> u64 {
     let from = at.wrapping_sub(cpu);
@@ -403,8 +403,26 @@ extern "system" fn compact<const SIDE: usize>(holder: usize, sources: usize, pla
     }
 }
 
-/// The engine's leaves out what its console header does not call packed. The
-/// header is not looked at here: nothing on the PC ever unpacks one.
+/// Whether the prebuilt structure at `source` still is as it was on the disk,
+/// by the engine's own test (`0249_0AB6` to `0249_0AED`): +0x20 less +0x28 is
+/// where its second head lies (0x38 should that be below 0), whose byte 3 has
+/// bit 0 set. One that is not packed is not handed over, so it is not built
+/// here either.
+unsafe fn is_packed(source: u64) -> bool {
+    // SAFETY: a prebuilt structure the engine looks at in the same way, at the
+    // place the CPU has it if it lies in the pool.
+    unsafe {
+        let [cpu, bytes, card] = get::<[u64; 3]>(engine(POOL));
+        let at = in_pool(source, [card, bytes, cpu]);
+        let head = second_head(get(at as usize + 0x20), get(at as usize + 0x28));
+        get::<u8>(at.wrapping_add(head) as usize + 3) & 1 != 0
+    }
+}
+
+fn second_head(end: u64, after: u64) -> u64 {
+    end.checked_sub(after).unwrap_or(0x38)
+}
+
 extern "system" fn unpack<const SIDE: usize>(
     holder: usize, sources: usize, places: usize, records: usize, number: u32,
 ) -> u64 {
@@ -417,7 +435,10 @@ extern "system" fn unpack<const SIDE: usize>(
         if number == 0 || !rt::takes() {
             return original();
         }
-        let there = (0..number as usize).filter(|i| get::<u64>(sources + 8 * i) != 0 && get::<u64>(places + 8 * i) != 0);
+        let there = (0..number as usize).filter(|i| {
+            let source = get::<u64>(sources + 8 * i);
+            source != 0 && get::<u64>(places + 8 * i) != 0 && is_packed(source)
+        });
         let wanted: Vec<(usize, u64)> = there.map(|i| (get(records + 8 * i), get(places + 8 * i))).collect();
         if rt::mode() == Mode::Check {
             let of = |&(record, place): &(usize, u64)| Build { record, place, update: false, scratch: 0, size_to: 0 };
@@ -512,11 +533,29 @@ mod tests {
         assert_eq!(scratch_places([4096, 1], Some(1024)), [(0, true), (0, true)], "one that never fits");
     }
 
+    /// A prebuilt structure in memory of ours, outside any pool.
+    #[test]
+    fn a_structure_is_packed_by_the_bit_of_its_second_head() {
+        static NO_POOL: [u64; 3] = [0; 3];
+        crate::compute::based((NO_POOL.as_ptr() as usize).wrapping_sub(POOL));
+        let mut blob = [0u64; 16];
+        let packed = |blob: &[u64; 16]| unsafe { is_packed(std::hint::black_box(blob).as_ptr() as u64) };
+        (blob[4], blob[5]) = (0x50, 0x10);
+        assert!(!packed(&blob));
+        blob[8] = 1 << 24;
+        assert!(packed(&blob), "the head is at 0x40");
+        blob[5] = 0x51;
+        assert!(!packed(&blob), "below 0: at 0x38");
+        blob[7] = 1 << 24;
+        assert!(packed(&blob));
+    }
+
     #[test]
     fn only_the_pool_has_two_addresses() {
         let pool = [0x1000, 0x100, 0x9000];
         assert_eq!([0xFFF, 0x1000, 0x10FF, 0x1100].map(|at| in_pool(at, pool)), [0xFFF, 0x9000, 0x90FF, 0x1100]);
         assert_eq!(in_pool(5, [0; 3]), 5, "no pool yet");
+        assert_eq!(in_pool(0x9010, [0x9000, 0x100, 0x1000]), 0x1010, "and back");
     }
 
     #[test]
