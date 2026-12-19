@@ -10,6 +10,7 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | +<seconds>s since the line was read
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -21,6 +22,10 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! A line `follow` keeps the file open for more: whole lines added to it
+//! during the run are read within a tenth of a second and played. Who adds
+//! them sees the game and reacts to it. A bad line added is said and left out.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -53,6 +58,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// After the line was read.
+    After(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,15 +105,21 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
+        let (seconds, kind): (&str, fn(Duration) -> When) = match seconds.strip_prefix('+') {
+            Some(after) => (after, When::After),
+            None => (seconds, When::Seconds),
+        };
         seconds
             .parse::<f64>()
             .ok()
             .filter(|s| *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
+            .map(kind)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!(
+            "`{word}` is no time (`<seconds>s`, `+<seconds>s` or `f<frame>`)"
+        ))
     }
 }
 
@@ -152,19 +165,79 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+/// The steps of a script and whether it is followed, or the first bad line
+/// (from 1) and what is wrong.
+fn parse(text: &str) -> Result<(Vec<Step>, bool), (usize, String)> {
     let mut steps = Vec::new();
+    let mut follow = false;
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
+        if words == ["follow"] {
+            follow = true;
+            continue;
+        }
         let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
-    Ok(steps)
+    Ok((steps, follow))
+}
+
+/// A script that grows during the run.
+struct Followed {
+    path: std::path::PathBuf,
+    /// The bytes read so far, all whole lines.
+    read: u64,
+    looked: Instant,
+}
+
+impl Followed {
+    const EVERY: Duration = Duration::from_millis(100);
+
+    /// The steps of the whole lines added since the last look.
+    fn more(&mut self, now: Instant) -> Vec<Step> {
+        use std::io::{Read, Seek, SeekFrom};
+        if now.saturating_duration_since(self.looked) < Self::EVERY {
+            return Vec::new();
+        }
+        self.looked = now;
+        let mut added = Vec::new();
+        let read = std::fs::File::open(&self.path).and_then(|mut f| {
+            f.seek(SeekFrom::Start(self.read))?;
+            f.read_to_end(&mut added)
+        });
+        // (Being written: at the next look.)
+        let Some(end) = read
+            .ok()
+            .and_then(|_| added.iter().rposition(|&b| b == b'\n'))
+        else {
+            return Vec::new();
+        };
+        self.read += end as u64 + 1;
+        String::from_utf8_lossy(&added[..=end])
+            .lines()
+            .flat_map(|line| match parse(line) {
+                Ok((steps, _)) => steps,
+                Err((_, e)) => {
+                    tracing::warn!("input script: `{line}` left out: {e}");
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+}
+
+/// `steps` as read at `elapsed`: none is left that counts from its reading.
+fn from_now(mut steps: Vec<Step>, elapsed: Duration) -> Vec<Step> {
+    for step in &mut steps {
+        if let When::After(after) = step.when {
+            step.when = When::Seconds(elapsed + after);
+        }
+    }
+    steps
 }
 
 /// The host's input with the script's pad on host slot 0.
@@ -173,6 +246,7 @@ struct Scripted {
     started: Instant,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
+    followed: Option<Followed>,
     buttons: u32,
     /// A press's release: when, and the button.
     releases: Vec<(Instant, u32)>,
@@ -193,14 +267,18 @@ impl Scripted {
             }
             !due
         });
+        let elapsed = now.saturating_duration_since(self.started);
+        if let Some(followed) = &mut self.followed {
+            self.pending.extend(from_now(followed.more(now), elapsed));
+        }
         if self.pending.is_empty() {
             return;
         }
-        let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::After(_) => true,
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -318,18 +396,24 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
         }
     };
     match parse(&text) {
-        Ok(steps) => {
+        Ok((steps, follow)) => {
             let started = process_start();
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
+                follow,
                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 "input script: played on pad slot 0, which is connected from now on"
             );
             Box::new(Scripted {
                 host,
                 started,
-                pending: steps,
+                pending: from_now(steps, started.elapsed()),
+                followed: follow.then(|| Followed {
+                    read: text.len() as u64,
+                    path,
+                    looked: Instant::now(),
+                }),
                 buttons: 0,
                 releases: Vec::new(),
                 sticks: [None; 2],
@@ -340,5 +424,67 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_followed_script_plays_whole_lines_added_to_it() {
+        let dir = std::env::temp_dir().join(format!("larp-input-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("play.txt");
+        let first = "follow\n40s press A\n";
+        std::fs::write(&path, first).unwrap();
+        assert_eq!(parse(first).unwrap().0.len(), 1);
+        assert!(parse(first).unwrap().1 && !parse("40s press A").unwrap().1);
+
+        let start = Instant::now();
+        let mut followed = Followed {
+            path: path.clone(),
+            read: first.len() as u64,
+            looked: start,
+        };
+        let add = |text: &str| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let look = |n: u32| start + Followed::EVERY * n;
+        assert!(followed.more(look(1)).is_empty(), "nothing added");
+        add("+0s press B\n+1.5s stick l 0 1\n+0s pre");
+        assert!(
+            followed.more(look(1)).is_empty(),
+            "not looked again so soon"
+        );
+        let steps = from_now(followed.more(look(2)), Duration::from_secs(10));
+        assert_eq!(
+            steps.iter().map(|s| (s.when, s.what)).collect::<Vec<_>>(),
+            [
+                (
+                    When::Seconds(Duration::from_secs(10)),
+                    What::Press(B, PRESS)
+                ),
+                (
+                    When::Seconds(Duration::from_millis(11_500)),
+                    What::Stick(0, 0.0, 1.0)
+                ),
+            ]
+        );
+        add("ss X\nnonsense\n");
+        let steps = followed.more(look(3));
+        assert_eq!(
+            steps.len(),
+            1,
+            "the line finished since, and the bad one left out"
+        );
+        assert_eq!(steps[0].what, What::Press(X, PRESS));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
