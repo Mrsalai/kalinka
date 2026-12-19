@@ -66,8 +66,10 @@
 //! in that memory end with it (`crate::rt::released`). Mip levels hold no
 //! range of the arena: they are held under handles (`crate::mips`). A
 //! loaded texture's bytes come with its chunk and go to the card under a
-//! handle at the place; the pages that hold nothing else stay handed out
-//! and committed, their content given up (`crate::streamed::placed`). Where
+//! handle at placement. Texture-only pages stay allocated. By default they
+//! stay committed with their contents discarded (`crate::streamed::placed`).
+//! Opt-in decommit requires a complete page in a live multi-page GPU block.
+//! Shared pages, including slots held for storage, never qualify. Where
 //! the title's pager would have unmapped pages of window B, the texture
 //! events hear it (`crate::texevents::unmapped`).
 //!
@@ -4292,6 +4294,54 @@ mod tests {
         assert_eq!(COMMITTED.load(Relaxed), committed0 + (2 * PAGE) as u64);
         drop(arena);
         assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn texture_decommit_keeps_a_shared_storage_destination_across_reopen() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let committed = COMMITTED.load(Relaxed);
+        let arena = TestArena::open(3, (3 * PAGE) as u64);
+        let mut block = single_physical_map((2 * PAGE) as u64);
+        let mut first = single_physical_map(SLOT as u64);
+        let mut neighbor = first;
+        // SAFETY: the three maps share a reservation kept live across reopen.
+        unsafe {
+            assert!(alloc_map(block.as_mut_ptr()));
+            assert!(alloc_map(first.as_mut_ptr()));
+            assert!(alloc_map(neighbor.as_mut_ptr()));
+            let shared = map_dest(&first);
+            assert_eq!(shared, arena.base + 2 * PAGE);
+            assert_eq!(map_dest(&neighbor), shared + SLOT);
+            let held = (shared, SLOT);
+            let busy = (shared - SLOT, SLOT);
+            test_reads().extend([held, busy]);
+            free_map(first.as_mut_ptr());
+            assert_eq!(state().as_ref().unwrap().small[&2].resting, 1);
+
+            // One range spans a large block and the adjacent shared page.
+            let pages = [(arena.base, shared + PAGE)];
+            let untouched = [(arena.base, shared), (shared, shared + PAGE)];
+            assert_eq!(decommit_placed_pages(&pages, true).as_ref(), &untouched);
+            assert_eq!(query_page_state(shared - SLOT), MEM_COMMIT);
+            end_read(busy);
+            assert_eq!(decommit_placed_pages(&pages, true).as_ref(), &[(shared, shared + PAGE)]);
+            assert_eq!(query_page_state(shared - SLOT), MEM_RESERVE);
+            assert_eq!(query_page_state(shared), MEM_COMMIT);
+            assert_eq!(COMMITTED.load(Relaxed), committed + PAGE as u64);
+            free_map(block.as_mut_ptr());
+
+            // Reopening retires exactly one committed page until storage finishes.
+            TEST_USED.store(0, Relaxed);
+            open(arena.base, 3 * PAGE);
+            assert_eq!(state().as_ref().unwrap().inherited, [2]);
+            reclaim_kept();
+            assert_eq!(query_page_state(shared), MEM_COMMIT);
+            end_read(held);
+            reclaim_kept();
+            assert_eq!(query_page_state(shared), MEM_RESERVE);
+            assert_eq!(COMMITTED.load(Relaxed), committed);
+        }
     }
 
     #[test]
