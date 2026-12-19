@@ -419,6 +419,39 @@ fn follow(mut number: u64, mut write: impl FnMut(u64) -> u64) {
     }
 }
 
+/// The number kept at slot `index`, as a shader reads it.
+pub(crate) fn word(host: &HostHeap, index: u32, shifts: bool) -> Option<u32> {
+    let slot = TWIN.get()?.get(index as usize)?.load(Acquire);
+    let word = slot as u32;
+    Some(if shifts { packed(host, kind_of(slot), word) } else { word })
+}
+
+/// Entries of lists bound by number that had none and were found in their
+/// records, by what the number kept there was.
+static OTHERS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The stages that had such entries.
+static OWN_LISTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn own_list(kinds: impl Iterator<Item = usize>) {
+    OWN_LISTS.fetch_add(1, Relaxed);
+    kinds.for_each(|kind| _ = OTHERS[kind].fetch_add(1, Relaxed));
+}
+
+/// Of those since it was last asked; nothing if there were none.
+pub(crate) fn own_lists() -> Option<String> {
+    let mut line = match OWN_LISTS.swap(0, Relaxed) {
+        0 => return None,
+        n => format!("{n} stages, their entries:"),
+    };
+    for (n, kind) in OTHERS.iter().zip(KINDS) {
+        match n.swap(0, Relaxed) {
+            0 => {}
+            n => _ = write!(line, " [{kind}: {n}]"),
+        }
+    }
+    Some(line)
+}
+
 /// The list the old way made for a table bound from slot `first` of the
 /// twin, over the entries the stage names (`bits`).
 pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[u32], bits: &[u64]) {

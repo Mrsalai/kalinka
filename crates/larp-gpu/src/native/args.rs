@@ -383,6 +383,9 @@ pub(crate) fn report() {
     if let Some(line) = lacking() {
         tracing::info!("native arguments, views without a source, by what they lack:{line}");
     }
+    if let Some(own) = crate::slotwords::own_lists() {
+        tracing::info!("native arguments, table lists with entries read from their records: {own}");
+    }
     let refused = crate::slotwords::refused();
     if !refused.is_empty() {
         tracing::info!("native arguments, stages whose table lists are made as before:{refused}");

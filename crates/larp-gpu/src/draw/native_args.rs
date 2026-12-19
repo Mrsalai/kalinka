@@ -187,6 +187,85 @@ impl State {
         stage::numbered_in(base, slots, e.word).is_some_and(|n| self.make_ready(list, kind, e.word, n, handle))
     }
 
+    /// The lists of a stage's tables in the list's scratch memory: their
+    /// numbers, with the entries that have none found in their records as the
+    /// old way finds them. The view over them; each table's place into `made`.
+    pub(super) fn own_lists(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        region: (u32, u32),
+        shifts: bool,
+        own: &OwnLists,
+        made: &mut Vec<(u8, u32)>,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let heap_key = self.view_heap_key();
+        let mut words = std::mem::take(&mut self.own_words);
+        let starts = own.fill(&mut words, |i| crate::slotwords::word(host, i, shifts).unwrap_or_else(|| host.title_null()));
+        let of = (list.id(), self.part, self.live.serial());
+        if self.own_constants.of != of {
+            self.own_constants.words.clear();
+            self.own_constants.of = of;
+        }
+        let found = self.try_table_slots(|state| {
+            own.others.iter().try_for_each(|o| {
+                words[starts[o.table] + o.k as usize] = state.own_word(list, host, heap_key, region, shifts, o)?;
+                Some(())
+            })
+        });
+        if found.is_none() {
+            // (Slots this try took are given back.)
+            self.own_constants.words.clear();
+        }
+        let placed = found.and_then(|()| self.put(list, heap_key, host, &words));
+        self.own_words = words;
+        let (chunk, offset) = placed?;
+        if !self.has_list_view(heap_key, chunk) {
+            return None;
+        }
+        made.extend(own.tables.iter().zip(&starts).map(|(t, &start)| (t.0, ((offset + start as u64 * 4) * 8) as u32)));
+        crate::slotwords::own_list(own.others.iter().map(|o| o.kind));
+        Some(host.gpu_handle(self.last_list_view.2))
+    }
+
+    /// The word of an entry without a number, from its record.
+    fn own_word(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        region: (u32, u32),
+        shifts: bool,
+        o: &Unnumbered,
+    ) -> Option<u32> {
+        let record = crate::descriptor::record_words(o.handle);
+        let kind = match o.group {
+            0 => ResourceType::Srv,
+            1 => ResourceType::Uav,
+            _ => ResourceType::Cbv,
+        };
+        let decoded = crate::descriptor::record_from_words(record);
+        let copied = matches!(decoded, Some(DecodedRecord::Constant(..)));
+        if copied && let Some(&word) = self.own_constants.words.get(&(o.handle, o.stands)) {
+            return Some(word);
+        }
+        let staged = if let Some(DecodedRecord::Staged(r)) = &decoded { Some(r) } else { None };
+        let word = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+            Some(_) if o.as_slot => self.view_entry(list, host, heap_key, record, kind)?,
+            Some(word) => word,
+            None => {
+                let index = crate::slotwords::index_of(o.handle);
+                self.list_entry(list, index, host, heap_key, Some(region), kind, true, None, decoded)?.word
+            }
+        };
+        if copied {
+            self.own_constants.words.insert((o.handle, o.stands), word);
+        }
+        const IN_HEAP: u32 = larp_shader::emit::BYTES_IN_HEAP | larp_shader::emit::CONSTANTS_IN_HEAP;
+        let early = if shifts && word & IN_HEAP == 0 { host.slot_shift(word) } else { 0 };
+        Some(if (1..16).contains(&early) { word | u32::from(early >> 2) << larp_shader::emit::SHIFT_PACK_SHIFT } else { word })
+    }
+
     /// With the check: the address the old way bound a buffer at.
     pub(super) fn check_bytes(&self, compute: bool, slot: u8, entry: u32, most: u32, old: u64) {
         let place = self.native_place(compute, slot, entry);
@@ -518,6 +597,70 @@ impl State {
     }
 }
 
+/// The tables of a stage whose lists are bound by number, and the entries it
+/// reads that have none.
+#[derive(Default)]
+pub(super) struct OwnLists {
+    /// Root slot, first slot of the twin, entries the stage may read.
+    tables: smallvec::SmallVec<[(u8, u32, u32); 4]>,
+    others: smallvec::SmallVec<[Unnumbered; 8]>,
+}
+
+struct Unnumbered {
+    table: usize,
+    k: u32,
+    handle: u64,
+    /// As the twin has them.
+    group: u32,
+    kind: usize,
+    /// The shader takes the entry's word as a view's slot alone.
+    as_slot: bool,
+    /// What the bytes of its constants stand under: the fill, or the writes
+    /// into a table that stays.
+    stands: u64,
+}
+
+impl OwnLists {
+    pub(super) fn table(&mut self, slot: u8, first: u32, entries: u32) {
+        self.tables.push((slot, first, entries));
+    }
+
+    /// The stage reads entry `k` of the last table.
+    pub(super) fn reads(&mut self, k: u32) {
+        if let Some(t) = self.tables.last_mut() {
+            t.2 = t.2.max(k + 1);
+        }
+    }
+
+    pub(super) fn without(&mut self, k: u32, handle: u64, group: u32, kind: usize, as_slot: bool, stands: u64) {
+        self.others.push(Unnumbered { table: self.tables.len() - 1, k, handle, group, kind, as_slot, stands });
+    }
+
+    pub(super) fn needed(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// The tables' numbers one behind the other, by `number`, into `words`:
+    /// where each table's begin.
+    fn fill(&self, words: &mut Vec<u32>, number: impl Fn(u32) -> u32) -> smallvec::SmallVec<[usize; 4]> {
+        words.clear();
+        let lay = |&(_, first, entries): &(u8, u32, u32)| {
+            let start = words.len();
+            words.extend((first..first + entries).map(&number));
+            start
+        };
+        self.tables.iter().map(lay).collect()
+    }
+}
+
+/// Slots of constants that are copied, for one host list: while their fill
+/// stands, its bytes are not copied again.
+#[derive(Default)]
+pub(super) struct Copied {
+    of: (u64, u64, u64),
+    words: crate::host::FastMap<(u64, u64), u32>,
+}
+
 /// How a view of shape `shown` serves where `shape` is declared, as
 /// [`State::promoted_table_view_slot`] takes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -578,6 +721,24 @@ mod tests {
         assert_eq!([fitting(11, 10, true), fitting(UAV | 11, UAV | 10, true)], [Fit::Remade(Lack::Typed); 2]);
         assert_eq!([fitting(2, UAV | 2, true), fitting(UAV | 2, 2, true)], [Fit::Other; 2], "read and written apart");
         assert_eq!(fitting(2, 0, true), Fit::Remade(Lack::Made), "what it shows is not known");
+    }
+
+    #[test]
+    fn a_stages_own_lists_hold_every_entry_it_reads() {
+        let mut own = OwnLists::default();
+        own.table(3, 100, 2);
+        own.reads(1);
+        assert!(!own.needed());
+        own.table(5, 400, 1);
+        own.reads(4);
+        own.without(4, 0x80, 2, 7, false, 1);
+        assert!(own.needed());
+        let mut words = vec![9; 40];
+        let starts = own.fill(&mut words, |i| i);
+        assert_eq!(starts[..], [0, 2]);
+        assert_eq!(words, [100, 101, 400, 401, 402, 403, 404], "one picked by a constant lies past those named");
+        let o = &own.others[0];
+        assert_eq!(words[starts[o.table] + o.k as usize], 404);
     }
 
     #[test]

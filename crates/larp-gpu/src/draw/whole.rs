@@ -240,7 +240,7 @@ impl State {
         self.seen.refreshes_now(list);
         self.seen.textures_now(list);
         let moved = crate::descriptor::stage::moved();
-        let view = self.native_lists(list, t, plan, true, (heap, host), region, moved, made).map_err(|_| No::Lists)?;
+        let (view, _) = self.native_lists(list, t, plan, true, (heap, host), region, moved, made).map_err(|_| No::Lists)?;
         Ok(view.ptr)
     }
 

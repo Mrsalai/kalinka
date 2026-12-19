@@ -755,6 +755,9 @@ pub(crate) struct State {
     /// The large buffers of streamed memory the list of that number holds
     /// (`native_args`).
     native_pieces: (u64, smallvec::SmallVec<[u16; 8]>),
+    /// Of stages' own lists of numbers: their words, their copied constants.
+    own_words: Vec<u32>,
+    own_constants: native_args::Copied,
     /// Of a packet's dispatch set at once.
     whole: whole::Whole,
     /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
@@ -5998,6 +6001,8 @@ impl State {
             rect_indirect_cache,
             fed_held,
             native_pieces,
+            own_words: _,
+            own_constants,
             whole,
             kept_list,
             kept_ptrs,
@@ -6115,6 +6120,7 @@ impl State {
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *native_pieces = Default::default();
+        *own_constants = Default::default();
         *whole = Default::default();
         *kept_list = 0;
         kept_ptrs.clear();
@@ -11493,10 +11499,14 @@ impl State {
         (base, slots): (u32, u32),
         moved: u64,
         made: &mut Vec<(u8, u32)>,
-    ) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, crate::slotwords::Why> {
+    ) -> Result<(D3D12_GPU_DESCRIPTOR_HANDLE, bool), crate::slotwords::Why> {
         use crate::slotwords::{self, Why};
         let view = slotwords::view(host, t.host.packed_shifts);
         let (mut fed, mut samplers) = (false, false);
+        // Entries with no number to be read here: the stage gets a list of its own
+        // ([`State::own_lists`]).
+        let mut own = native_args::OwnLists::default();
+        let from = made.len();
         for table_plan in &plan.tables {
             let slot = usize::from(table_plan.slot);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else {
@@ -11526,15 +11536,30 @@ impl State {
                 return Err(Why::Reach);
             }
             let global = if let Described::Persistent(i) = described { Some(i) } else { None };
+            let stands = match global {
+                Some(i) => 1 << 63 | crate::tablefill::writes(i),
+                None => self.promoted_stage_cache.transient_fill_gen & !(1 << 63),
+            };
+            own.table(table_plan.slot, first, table_plan.named.len() as u32);
             let mut one = |state: &mut Self, k: u32| {
                 let handle = table + u64::from(k) * 32;
                 let e = slotwords::entry(host, first + k, handle, moved, &state.live).ok_or(Why::NoEntry)?;
+                let takes_slot =
+                    || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                own.reads(k);
+                let mut without = |why: Why| {
+                    if slotwords::checks() || args::mode() != args::Mode::On {
+                        return Err(why);
+                    }
+                    own.without(k, handle, e.group, e.kind, takes_slot(), stands);
+                    Ok(())
+                };
                 match e.kind {
                     slotwords::NULL | slotwords::NULL_CONSTANTS => {}
                     slotwords::CONSTANTS => fed = true,
                     slotwords::BYTES => {
-                        if table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                            return Err(Why::OwnBytes);
+                        if takes_slot() {
+                            return without(Why::OwnBytes);
                         }
                         fed = true;
                     }
@@ -11548,7 +11573,9 @@ impl State {
                             slotwords::held(why, e.group, e.texture, handle);
                             why
                         };
-                        let n = crate::descriptor::stage::numbered_in(base, slots, e.word).ok_or_else(|| held(Why::Outside))?;
+                        let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.word) else {
+                            return without(held(Why::Outside));
+                        };
                         // Per-frame memory: the card's buffer is the only copy, for any use.
                         if e.framed {
                             fed = true;
@@ -11562,14 +11589,14 @@ impl State {
                             && !state.make_ready(list, kind, e.word, n, handle)
                             && !state.moved_and_ready(list, host, (base, slots), first + k, handle, moved, &e, kind)
                         {
-                            return Err(held(if named { Why::NotReady } else { Why::FirstUse }));
+                            return without(held(if named { Why::NotReady } else { Why::FirstUse }));
                         }
                     }
                     slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => slotwords::put(first + k, word),
                     kind => {
                         slotwords::held(Why::NotMade, e.group, false, handle);
                         slotwords::without(global, k, kind, handle);
-                        return Err(Why::NotMade);
+                        return without(Why::NotMade);
                     }
                 }
                 Ok(())
@@ -11611,7 +11638,12 @@ impl State {
             let copy = crate::heapfeed::copy_holding(start, 16).ok_or(Why::NoHold)?;
             hold_fed_once(&mut self.fed_held, list, copy, start, 16, Who::TableSrv);
         }
-        Ok(host.gpu_handle(view))
+        if own.needed() {
+            made.truncate(from);
+            let lists = self.own_lists(list, host, (base, slots), t.host.packed_shifts, &own, made);
+            return lists.map(|view| (view, true)).ok_or(Why::NotMade);
+        }
+        Ok((host.gpu_handle(view), false))
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -11670,7 +11702,7 @@ impl State {
         {
             let from = made.len();
             match self.native_lists(list, t, plan, compute, (heap, host), region, now.moved, made) {
-                Ok(view) => {
+                Ok((view, _)) => {
                     crate::slotwords::took(None);
                     if !crate::slotwords::checks() {
                         return Some(view);
