@@ -2306,6 +2306,9 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_REQUEST: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_SET_BASE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_SET_CURRENT: AtomicUsize = AtomicUsize::new(0);
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
@@ -2315,8 +2318,19 @@ extern "C" fn first_person_selecting() {
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if state != 0 {
+        let fns = larp_hle::firstperson::ViewFns {
+            request: FIRST_PERSON_REQUEST.load(Ordering::Acquire),
+            set_base: FIRST_PERSON_SET_BASE.load(Ordering::Acquire),
+            set_current: FIRST_PERSON_SET_CURRENT.load(Ordering::Acquire),
+        };
         // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        unsafe {
+            larp_hle::firstperson::selecting(
+                state as *mut u8,
+                (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32,
+                fns,
+            )
+        };
     }
 }
 
@@ -2375,6 +2389,9 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     };
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    FIRST_PERSON_REQUEST.store(base + p.request_view, Ordering::Release);
+    FIRST_PERSON_SET_BASE.store(base + p.set_base_view, Ordering::Release);
+    FIRST_PERSON_SET_CURRENT.store(base + p.set_current_view, Ordering::Release);
     let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; the hook keeps the selector's registers and stack.
