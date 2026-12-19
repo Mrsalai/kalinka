@@ -200,8 +200,9 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             };
             use larp_hle::native::Place;
             let native = match larp_hle::native::place(bind, mem_flags, larp_hle::native::level()) {
-                Some(Place::Mapped) => {
-                    larp_hle::pieces::make_written(buf, get::<usize>(buf), size as usize, bind).map(|(cpu, _)| cpu as u64)
+                Some(place @ (Place::Mapped | Place::Cached)) => {
+                    let cached = place == Place::Cached;
+                    larp_hle::pieces::make_written(buf, get::<usize>(buf), size as usize, bind, cached).map(|(cpu, _)| cpu as u64)
                 }
                 Some(Place::Card) => larp_hle::pieces::make_card(buf, get::<usize>(buf), size as usize, bind, data),
                 None => None,

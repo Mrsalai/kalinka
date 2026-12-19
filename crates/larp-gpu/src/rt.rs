@@ -6489,7 +6489,7 @@ fn give_sizes(
             // In the card's own memory (`crate::pieces::make_card`): the card
             // puts it there, and the title's copy of it finds it there.
             if crate::pieces::holds(dest, 8) {
-                let Some(copy) = crate::shadow::find(dest, 8).filter(|_| crate::pieces::card(dest)) else {
+                let Some(copy) = crate::shadow::find(dest, 8).filter(|_| crate::pieces::own(dest)) else {
                     crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
                     continue;
                 };

@@ -12,6 +12,10 @@
 //! (`crate::pieces::make_card`), and their CPU pointer is the card's address
 //! too, in a range with no memory behind it: the title has no business there,
 //! and an access would show at once.
+//!
+//! Level 3: also the buffers the title has in the CPU's cached memory and
+//! those it reads back: the PC's memory, which the card reaches over the bus.
+//! What the card wrote is there when its list has run, with no copy.
 
 pub(crate) mod address;
 
@@ -31,14 +35,19 @@ pub enum Place {
     Mapped,
     /// In the card's alone.
     Card,
+    /// In the PC's, cached by the CPU.
+    Cached,
 }
 
 /// By the title's flags: `bind` says whether the card writes it, `mem_flags`
 /// whether the CPU has it cached (bits 0-1, over 1), reads it back (bit 4) or
 /// locks it (bit 3). `None`: as before.
 pub fn place(bind: u16, mem_flags: u8, level: u32) -> Option<Place> {
-    if level == 0 || mem_flags & 3 > 1 || mem_flags & 0x10 != 0 {
+    if level == 0 {
         return None;
+    }
+    if mem_flags & 3 > 1 || mem_flags & 0x10 != 0 {
+        return (level > 2).then_some(Place::Cached);
     }
     let card_writes = bind & 0x80 != 0 || bind == 0x104 || bind == 0x108;
     match (card_writes, mem_flags & 8 != 0) {
@@ -150,9 +159,10 @@ mod tests {
             assert_eq!((place(bind, flags, 1), place(bind, flags, 2)), (None, Some(Place::Card)), "{bind:#x} {flags:#x}");
         }
         assert_eq!(place(0x188, 0x9, 2), Some(Place::Mapped), "the title locks it too");
-        // Read back; in the CPU's cached memory; off.
-        for (bind, flags, level) in [(0x8, 0x12, 2), (0x88, 0x11, 2), (0x8, 0xB, 2), (0x8, 0x9, 0)] {
-            assert_eq!(place(bind, flags, level), None, "{bind:#x} {flags:#x}");
+        // Read back, and in the CPU's cached memory.
+        for (bind, flags) in [(0x300, 0x12), (0x88, 0x11), (0x8, 0xB), (0x9, 0xA)] {
+            assert_eq!((place(bind, flags, 2), place(bind, flags, 3)), (None, Some(Place::Cached)), "{bind:#x} {flags:#x}");
         }
+        assert_eq!(place(0x8, 0x9, 0), None, "off");
     }
 }

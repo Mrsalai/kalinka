@@ -17373,9 +17373,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let _zone = larp_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
+    // (Unless the CPU has the piece's bytes as well.)
+    let (mut dst, mut src) = (dst, src);
     if title_dst && (crate::pieces::holds(dst as u64, len as u64) || crate::pieces::holds(src as u64, len as u64)) {
-        crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
-        return;
+        let side = |at: u64| if crate::pieces::holds(at, 1) { crate::pieces::cpu_side(at) } else { Some(at as usize) };
+        let (Some(to), Some(from)) = (side(dst as u64), side(src as u64)) else {
+            crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+            return;
+        };
+        (dst, src) = (to as *mut u8, from as *const u8);
     }
     // Into a live piece's system copy: the piece does not see it (counted).
     #[cfg(feature = "diagnostics")]
@@ -19848,6 +19854,18 @@ impl Host {
         self.mapped_buffer(pool, size, uav, None)
     }
 
+    /// A buffer in the PC's memory, cached by the CPU and mapped, which the
+    /// card reads and writes over the bus (`crate::native::address`).
+    pub(crate) fn cached_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        self.mapped_buffer_in(heap, pool, size, true, None)
+    }
+
     /// Taken slices use enhanced barriers and may copy between disjoint
     /// ranges of one resource. Only older devices need legacy creation.
     pub(crate) fn direct_slab_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -19865,6 +19883,17 @@ impl Host {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        self.mapped_buffer_in(heap, pool, size, uav, enhanced)
+    }
+
+    fn mapped_buffer_in(
+        &self,
+        heap: D3D12_HEAP_PROPERTIES,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        enhanced: Option<ID3D12Device10>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),

@@ -310,8 +310,10 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
-    /// Where the CPU maps it, if the title writes its pieces itself.
+    /// Where the CPU maps it, if the title reaches its pieces itself, and
+    /// whether that is the PC's cached memory.
     written: Option<usize>,
+    cached: bool,
 }
 
 /// Free runs and occupancy change together under STATE. Resting pieces still
@@ -581,7 +583,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let space = large.then(|| Space::new(chunk));
-        self.buffers.insert(slot, Buffer { resource, slots, space, sparse, written: None });
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse, written: None, cached: false });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -635,15 +637,15 @@ impl State {
 
     /// Room for a piece of `len` bytes the title writes itself: its slot and
     /// offset, and where the CPU maps it.
-    fn written_room(&mut self, len: u64) -> Option<(u32, u64, usize)> {
+    fn written_room(&mut self, len: u64, cached: bool) -> Option<(u32, u64, usize)> {
         let n = (len / UNIT) as u32;
-        let found = self.buffers.iter().find_map(|(&slot, b)| {
+        let found = self.buffers.iter().filter(|(_, b)| b.cached == cached).find_map(|(&slot, b)| {
             let (&first, _) = b.written.and(b.space.as_ref())?.free.iter().find(|&(_, &len)| len >= n)?;
             Some((slot, first))
         });
         let (slot, first) = match found {
             Some(found) => found,
-            None => (self.written_buffer()?, 0),
+            None => (self.written_buffer(cached)?, 0),
         };
         let b = self.buffers.get_mut(&slot)?;
         b.space.as_mut()?.take(first, n);
@@ -652,13 +654,14 @@ impl State {
     }
 
     /// Another buffer for [`State::written_room`]: its slot. It stays.
-    fn written_buffer(&mut self) -> Option<u32> {
+    fn written_buffer(&mut self, cached: bool) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
         let slot = self.free_slots(1)?;
-        let (resource, map) =
-            crate::host::host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, WRITTEN, true).filter(|(_, map)| !map.is_null())?;
+        let (host, pool) = (crate::host::host()?, crate::hostmem::Pool::Copies);
+        let made = if cached { host.cached_buffer(pool, WRITTEN) } else { host.card_mapped_buffer_as(pool, WRITTEN, true) };
+        let (resource, map) = made.filter(|(_, map)| !map.is_null())?;
         let start = slot_address(slot);
         crate::host::name(&resource, || format!("pieces {start:#x}+{WRITTEN:#x}, written by the title"));
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, WRITTEN));
@@ -669,7 +672,7 @@ impl State {
         crate::descriptor::stage::changed(start, start + LARGE);
         let mut space = Space::new(LARGE);
         space.free = BTreeMap::from([(0, ((WRITTEN - TAIL) / UNIT) as u32)]);
-        self.buffers.insert(slot, Buffer { resource, slots: 1, space: Some(space), sparse: None, written: Some(map as usize) });
+        self.buffers.insert(slot, Buffer { resource, slots: 1, space: Some(space), sparse: None, written: Some(map as usize), cached });
         MAPPED.write().unwrap_or_else(|e| e.into_inner()).push((map as usize, start));
         ANY_WRITTEN.store(true, std::sync::atomic::Ordering::Release);
         Some(slot)
@@ -1052,13 +1055,14 @@ pub fn written_address(cpu: usize) -> Option<u64> {
 
 /// The title creates buffer object `object` (as [`make`]) with `len` bytes
 /// of memory of its own, which it writes and the card reads: a piece in
-/// card memory the CPU maps, so the two see the same bytes, as on the
-/// console. Where the title writes it, and its address. The title ends it
+/// card memory the CPU maps, or for `cached` in the PC's, which the CPU reads
+/// as fast as any and the card over the bus. The two see the same bytes, as on
+/// the console. Where the title writes it, and its address. The title ends it
 /// with its memory ([`own_freed`]). `None` without such memory, or for
 /// a large one.
-pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usize, u64)> {
+pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16, cached: bool) -> Option<(usize, u64)> {
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    if RANGE[1].load(Relaxed) == 0 || plen > WRITTEN_PIECE || !crate::host::host()?.card_mapped_supported() {
+    if RANGE[1].load(Relaxed) == 0 || plen > WRITTEN_PIECE || !(crate::host::host()?.card_mapped_supported() || cached) {
         return None;
     }
     let mut g = state();
@@ -1068,7 +1072,7 @@ pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16) -> Opti
         s.release(old);
         add(REMADE, 1);
     }
-    let (slot, offset, system) = s.written_room(plen)?;
+    let (slot, offset, system) = s.written_room(plen, cached)?;
     let address = slot_address(slot) + offset;
     s.next_id += 1;
     let id = s.next_id;
@@ -1138,10 +1142,21 @@ pub fn make_card(object: usize, vtable: usize, len: usize, bind: u16, data: &[u8
     Some(address)
 }
 
-/// Whether `address` lies in a piece whose bytes only the card has
-/// ([`make_card`]).
-pub(crate) fn card(address: u64) -> bool {
-    holds(address, 1) && state().as_ref().and_then(|s| s.at(address)).is_some_and(|(a, p)| p.system as u64 == *a)
+/// Where the CPU reaches the byte at `address`, if it lies in a piece of
+/// [`make_written`].
+pub(crate) fn cpu_side(address: u64) -> Option<usize> {
+    if !holds(address, 1) || !ANY_WRITTEN.load(Relaxed) {
+        return None;
+    }
+    let mapped = MAPPED.read().unwrap_or_else(|e| e.into_inner());
+    mapped.iter().find(|(_, start)| address.wrapping_sub(*start) < WRITTEN).map(|&(map, start)| map + (address - start) as usize)
+}
+
+/// Whether `address` lies in a piece that is all there is of its bytes
+/// ([`make_written`], [`make_card`]): the card may write it.
+pub(crate) fn own(address: u64) -> bool {
+    cpu_side(address).is_some()
+        || holds(address, 1) && state().as_ref().and_then(|s| s.at(address)).is_some_and(|(a, p)| p.system as u64 == *a)
 }
 
 /// The title frees a buffer's memory at `cpu`: whether it was a piece of

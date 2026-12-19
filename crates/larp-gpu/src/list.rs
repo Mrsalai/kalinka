@@ -3075,6 +3075,9 @@ impl ValueWait {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
+    // In a buffer both sides reach (`crate::pieces`): the CPU's side, where
+    // [`defer_write_on`] puts the values.
+    let address = crate::pieces::cpu_side(address).map_or(address, |at| at as u64);
     let wait = ValueWait {
         address,
         comparison,
@@ -3230,8 +3233,13 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
-    // At a piece's address (`crate::pieces`): not memory; refused (counted).
+    // At a piece's address (`crate::pieces`): where the CPU has its bytes, or
+    // refused (counted).
     if crate::pieces::holds(address, bytes as u64) {
+        if let Some(at) = crate::pieces::cpu_side(address) {
+            list.defer_write(at as *mut u8, what, bytes);
+            return;
+        }
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
         return;
     }
