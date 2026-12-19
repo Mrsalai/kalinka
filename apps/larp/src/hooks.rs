@@ -1856,7 +1856,13 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
-    larp_hle::wcheap::unlocking(l);
+    if larp_hle::pieces::written_address(l.ptr).is_some() {
+        // Written where the card reads it: out of this core's buffers.
+        // SAFETY: a fence.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    } else {
+        larp_hle::wcheap::unlocking(l);
+    }
     larp_hle::texevents::unlocking(Some(l.mode));
     let result = original(lock);
     larp_hle::texevents::unlocking(None);
@@ -1929,7 +1935,13 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     // SAFETY: the parts record the title passed, alive for this call.
     let (memory, cpu_kind) =
         unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
-    larp_hle::wcheap::released(memory, cpu_kind);
+    if larp_hle::pieces::written_freed(memory) {
+        // The memory is ours, not of the title's heap.
+        // SAFETY: as above; the title's record of what is left to free.
+        unsafe { parts.add(0x18).cast_mut().cast::<u64>().write_unaligned(0) };
+    } else {
+        larp_hle::wcheap::released(memory, cpu_kind);
+    }
     original(parts)
 }
 

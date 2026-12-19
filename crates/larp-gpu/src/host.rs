@@ -18782,6 +18782,7 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         crate::ab::draws(draws);
+        crate::native::report();
         let text = format!(" | VODKA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);

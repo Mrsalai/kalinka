@@ -65,6 +65,7 @@ pub use larp_gpu::listcost;
 pub use larp_gpu::listcalls;
 pub use larp_gpu::flushlog;
 pub use larp_gpu::slotwords;
+pub use larp_gpu::native;
 pub use larp_gpu::nativebuf;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;

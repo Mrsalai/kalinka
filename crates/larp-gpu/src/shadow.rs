@@ -5286,6 +5286,9 @@ pub(crate) fn try_find_with_span(
             kept.retain(|k| k.opened == opened);
         }
     });
+    if crate::pieces::written_address(address as usize).is_some() {
+        crate::native::asked_by_pointer(address, std::panic::Location::caller());
+    }
     Ok(lookup(address, len, end)?.map(|s| (s, address, address.saturating_add(1), end)))
 }
 
@@ -5325,6 +5328,9 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
             kept.retain(|k| k.opened == opened);
         }
     });
+    if crate::pieces::written_address(address as usize).is_some() {
+        crate::native::asked_by_pointer(address, std::panic::Location::caller());
+    }
     Ok(lookup(address, len, end)?.map(Found::Shared))
 }
 

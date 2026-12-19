@@ -133,6 +133,10 @@ pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
 pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
 /// Shorter than the 500 ms sparse idle window under pressure.
 const RECENT_EMPTY_MS: u64 = 450;
+/// A buffer whose pieces the title writes itself ([`make_written`]): its
+/// bytes, in card memory the CPU maps, and the largest piece it takes.
+const WRITTEN: u64 = 64 << 20;
+const WRITTEN_PIECE: u64 = WRITTEN / 4;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -306,6 +310,8 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// Where the CPU maps it, if the title writes its pieces itself.
+    written: Option<usize>,
 }
 
 /// Free runs and occupancy change together under STATE. Resting pieces still
@@ -575,7 +581,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let space = large.then(|| Space::new(chunk));
-        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse, written: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -596,7 +602,7 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
+        let mut spaces = self.buffers.iter().filter(|(_, b)| b.written.is_none()).filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
         let found = if fullest_first() {
             pick_place(spaces, n, crate::host::now_ms())
         } else {
@@ -625,6 +631,48 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// Room for a piece of `len` bytes the title writes itself: its slot and
+    /// offset, and where the CPU maps it.
+    fn written_room(&mut self, len: u64) -> Option<(u32, u64, usize)> {
+        let n = (len / UNIT) as u32;
+        let found = self.buffers.iter().find_map(|(&slot, b)| {
+            let (&first, _) = b.written.and(b.space.as_ref())?.free.iter().find(|&(_, &len)| len >= n)?;
+            Some((slot, first))
+        });
+        let (slot, first) = match found {
+            Some(found) => found,
+            None => (self.written_buffer()?, 0),
+        };
+        let b = self.buffers.get_mut(&slot)?;
+        b.space.as_mut()?.take(first, n);
+        let offset = u64::from(first) * UNIT;
+        Some((slot, offset, b.written? + offset as usize))
+    }
+
+    /// Another buffer for [`State::written_room`]: its slot. It stays.
+    fn written_buffer(&mut self) -> Option<u32> {
+        if self.taken.is_empty() {
+            self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
+        }
+        let slot = self.free_slots(1)?;
+        let (resource, map) =
+            crate::host::host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, WRITTEN, true).filter(|(_, map)| !map.is_null())?;
+        let start = slot_address(slot);
+        crate::host::name(&resource, || format!("pieces {start:#x}+{WRITTEN:#x}, written by the title"));
+        let shadow = Arc::new(Shadow::pieces(resource.clone(), start, WRITTEN));
+        self.taken[slot as usize] = true;
+        if let Some(e) = SHADOWS.write().unwrap_or_else(|e| e.into_inner()).get_mut(slot as usize) {
+            *e = Some(shadow);
+        }
+        crate::descriptor::stage::changed(start, start + LARGE);
+        let mut space = Space::new(LARGE);
+        space.free = BTreeMap::from([(0, ((WRITTEN - TAIL) / UNIT) as u32)]);
+        self.buffers.insert(slot, Buffer { resource, slots: 1, space: Some(space), sparse: None, written: Some(map as usize) });
+        MAPPED.write().unwrap_or_else(|e| e.into_inner()).push((map as usize, start));
+        ANY_WRITTEN.store(true, std::sync::atomic::Ordering::Release);
+        Some(slot)
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -984,6 +1032,75 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// The buffers of [`make_written`]: where the CPU maps each, and its first
+/// piece's address. They stay for the run.
+static MAPPED: RwLock<Vec<(usize, u64)>> = RwLock::new(Vec::new());
+static ANY_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The address of the piece byte the CPU finds at `cpu`, if it lies in a
+/// buffer of [`make_written`].
+#[inline]
+pub fn written_address(cpu: usize) -> Option<u64> {
+    if !ANY_WRITTEN.load(Relaxed) {
+        return None;
+    }
+    let mapped = MAPPED.read().unwrap_or_else(|e| e.into_inner());
+    mapped.iter().find(|(map, _)| cpu.wrapping_sub(*map) < WRITTEN as usize).map(|&(map, start)| start + (cpu - map) as u64)
+}
+
+/// The title creates buffer object `object` (as [`make`]) with `len` bytes
+/// of memory of its own, which it writes and the card reads: a piece in
+/// card memory the CPU maps, so the two see the same bytes, as on the
+/// console. Where the title writes it, and its address. The title ends it
+/// with its memory ([`written_freed`]). `None` without such memory, or for
+/// a large one.
+pub fn make_written(object: usize, vtable: usize, len: usize, bind: u16) -> Option<(usize, u64)> {
+    let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    if RANGE[1].load(Relaxed) == 0 || plen > WRITTEN_PIECE || !crate::host::host()?.card_mapped_supported() {
+        return None;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.settle();
+    if let Some(&old) = s.by_object.get(&object) {
+        s.release(old);
+        add(REMADE, 1);
+    }
+    let (slot, offset, system) = s.written_room(plen)?;
+    let address = slot_address(slot) + offset;
+    s.next_id += 1;
+    let id = s.next_id;
+    s.pieces.insert(
+        address,
+        Piece {
+            id,
+            slot,
+            offset,
+            len: plen,
+            system,
+            used: len,
+            object,
+            bind,
+            kind: kind_of(vtable),
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        },
+    );
+    Some((system, address))
+}
+
+/// The title frees a buffer's memory at `cpu`: whether it was a piece of
+/// [`make_written`], which ends with it.
+pub fn written_freed(cpu: usize) -> bool {
+    let Some(address) = written_address(cpu) else { return false };
+    if let Some(s) = state().as_mut() {
+        s.release(address);
+    }
+    true
 }
 
 /// The piece made at `address` was not used after all (the title's

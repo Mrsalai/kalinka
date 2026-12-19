@@ -127,6 +127,14 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
     }
     // SAFETY: as above.
     let ok = unsafe { create_buffer(buf, init) };
+    if ok && larp_hle::native::level() > 0 {
+        // SAFETY: as above.
+        let (count, stride, bind, flags, memory) = unsafe {
+            (get::<u32>(buf + 8), get::<u16>(buf + 0xC), get::<u16>(buf + 0xE), get::<u8>(buf + 0x10), get::<usize>(buf + 0x18))
+        };
+        let native = larp_hle::pieces::written_address(memory).is_some();
+        larp_hle::native::made(native, bind, flags, allocates, u64::from(count) * u64::from(stride & 0xFFF));
+    }
     if ok && larp_hle::ledger::on() {
         // SAFETY: as above.
         let (count, stride, bind, flags, memory) = unsafe {
@@ -185,9 +193,15 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         desc[48..52].copy_from_slice(&flags.to_le_bytes());
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
+            let native = (larp_hle::native::level() > 0 && larp_hle::native::written(bind, mem_flags))
+                .then(|| larp_hle::pieces::make_written(buf, get::<usize>(buf), size as usize, bind))
+                .flatten();
             // SAFETY: the title's allocator, four integer arguments.
             let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
-            let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);
+            let memory = match native {
+                Some((cpu, _)) => cpu as u64,
+                None => alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16),
+            };
             if memory == 0 {
                 return false;
             }
@@ -201,7 +215,9 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         };
         // Where the GPU reads the bytes, and where the CPU has them.
         let mut piece = None;
-        let (gpu, system) = if larp_hle::pieces::holds(memory, 1) {
+        let (gpu, system) = if let Some(address) = larp_hle::pieces::written_address(memory as usize) {
+            (address, memory)
+        } else if larp_hle::pieces::holds(memory, 1) {
             (memory, larp_hle::pieces::system(memory).unwrap_or(memory))
         } else {
             piece = larp_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
@@ -220,7 +236,9 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             a.check(hr);
             if hr < 0 {
                 let mem_flags = get::<u16>(buf + 0x10);
-                if mem_flags & 4 != 0 {
+                if larp_hle::pieces::written_freed(memory as usize) {
+                    put::<u16>(buf + 0x10, mem_flags & !4);
+                } else if mem_flags & 4 != 0 {
                     // SAFETY: the title's free, two arguments.
                     let free: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(a.f(c.free_gpu_memory));
                     free(u64::from(mem_flags & 3), memory);
@@ -407,7 +425,9 @@ extern "system" fn lock(lock: usize) -> u64 {
     // SAFETY: the lock the title passed and its resource, alive for this
     // call.
     let ok = unsafe { lock_resource(lock) };
-    if ok && WCHEAP_LOCKS.load(Ordering::Relaxed) {
+    // SAFETY: the lock's pointer, as the title's function sets it.
+    let native = ok && larp_hle::pieces::written_address(unsafe { get::<usize>(lock) }).is_some();
+    if ok && !native && WCHEAP_LOCKS.load(Ordering::Relaxed) {
         // SAFETY: as above.
         let seen = unsafe { crate::hooks::lock_at(lock as *const u8) };
         larp_hle::wcheap::locked(seen);
@@ -480,8 +500,9 @@ unsafe fn lock_resource(lock: usize) -> bool {
             return true;
         }
         let resource = get::<usize>(r + 0x20);
-        // No resource object: its memory, where the CPU has the bytes.
-        if resource == 0 {
+        // No resource object, or a buffer the CPU writes where the card reads
+        // it: its memory, where the CPU has the bytes.
+        if resource == 0 || larp_hle::pieces::written_address(get::<usize>(r + 0x18)).is_some() {
             put::<u64>(lock, get::<u64>(r + 0x18).wrapping_add(added));
             put::<u64>(lock + 8, 0);
             put::<u32>(lock + 0x18, bytes);
