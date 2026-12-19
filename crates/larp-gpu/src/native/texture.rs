@@ -66,8 +66,62 @@
 //! | Only read by shaders, with bytes to begin with | **Native**, with the bytes kept (below) |
 //! | Only read by shaders and filled by the card (bit 0x100 of +0x0E) | **Native**: nothing but a copy of a list fills them |
 //! | Only read by shaders, with neither | Nothing at the creation says who fills them. Stay |
-//! | Depth | May own a reservation of its own, freed by address (`04FB04DD`), and has a colour twin here. Stay for now |
-//! | The rest: targets and textures shaders write, volumes among them | **Native** |
+//! | The rest: targets, depth and textures shaders write, volumes among them | **Native** |
+//!
+//! **Depth.** With bit 2 of the description's byte 13 the engine reserves
+//! addresses of its own for it (`0193E1F9` to `0193E22E`) instead of asking its
+//! allocator, and does not set the bit that says it owns its memory; its release
+//! (`04FB04DD` to `04FB0500`) then gives the reservation back by address. A
+//! native one owns its name like any other, and the release leaves the address
+//! alone. Its clear value is a depth and a stencil (`0193E0E1`, `0193E0F1`). The
+//! D3D12 texture is the one it has had at its first use: of the typeless format
+//! where shaders read it, and with a colour twin where they write it
+//! (`crate::resource::Twin`), which a split barrier of the engine's fills.
+//!
+//! # The memory a frame's passes share
+//!
+//! **Who gets what.** `02473850` goes over the groups (their number at
+//! `075EAEC0`, the members of each in a list at `075EAE98`, 0x48 bytes a
+//! group). A member names its texture or buffer (+0), and the first and the last
+//! pass that use it (+0x10, +0x14: `024740BA`, `02474109`). `02473E20` then
+//! - measures all and rounds each to the largest alignment (`01A0DA90`), and
+//!   reserves addresses for their sum (`02473EE9`), so no two share an address;
+//! - goes through the passes in order. A member whose first pass it is takes as
+//!   many 64 KiB pages as it is large, the next free ones round a table
+//!   (`02473FFF` to `02474058`); they are mapped one by one (`02474074`) and the
+//!   resource is made there (`024740D0`). After its last pass they are free again
+//!   (`02474134`);
+//! - lists for each member all others that had one of its pages (`02474187` to
+//!   `024742AF`) and keeps that with the texture: the attribute of kind 2, its
+//!   number at +0x14, the textures from +0x18 (`0146F230`).
+//!
+//! **What the order of use is.** When a list takes such a texture into use
+//! (`04DBF3C0`, from `04DBF5EF`), each one on its list that the recording still
+//! has in use gets a barrier to state 0x1C first (`04DBF6E7`; layout UNDEFINED,
+//! `04DBFFD6`). Then comes its own, from UNDEFINED, with the discard flag unless
+//! it goes to 0x1D or 0x1E (`04DBF4CC` to `04DBF504`): a target or depth that a
+//! clear follows. So for textures the engine's records say everything D3D12 asks:
+//! who shares, who ends, who begins, and that the contents begin anew.
+//!
+//! **What there is.** `crate::poolheap` packs the host textures into one heap by
+//! the same pages, where the card is short of memory, and passes these barriers
+//! on. With room each has memory of its own, which is always right.
+//!
+//! **What a native pool needs, and why it is not built.** It would take the pages
+//! from `02473E20` in place of asking which are mapped, make the textures there
+//! at once, and map no console memory. What it would save is that memory alone.
+//! Missing for it:
+//! 1. The buffers of the pool. They are members like the textures, but who reads
+//!    their memory with the CPU or by address, and whether the barriers above
+//!    reach them, is not followed. Without pages behind it such a read fails.
+//! 2. Whether the engine's pair of barriers is enough for D3D12 in one call. The
+//!    specification (read 2026-12-19) forbids the discard flag where the barrier
+//!    of a resource before it changes its layout or flushes writes, and asks for a
+//!    separate discard, clear or copy then. It also says that barriers on
+//!    different subresources have no order by themselves. The engine's first barrier
+//!    does leave a layout. Offline, with the debug layer, this can be decided.
+//! 3. What else runs at the pool's end and new beginning (`02473690`, `02473560`)
+//!    while lists of the old one are in flight.
 //!
 //! # What native means here
 //!
@@ -271,7 +325,6 @@ pub enum Why {
     EngineTiled,
     InRows,
     Unfilled,
-    Depth,
     /// The host made no texture of it, or no address was left.
     Refused,
 }
@@ -288,7 +341,6 @@ impl Why {
             Why::EngineTiled => "tiled by the engine",
             Why::InRows => "in rows",
             Why::Unfilled => "read by shaders, filled by nobody named",
-            Why::Depth => "depth",
             Why::Refused => "refused",
         }
     }
@@ -308,7 +360,6 @@ pub fn way(a: &Asked) -> Result<(), Why> {
         (byte(12, 0x10), Why::EngineTiled),
         (a.shape.tiling() == 0, Why::InRows),
         (!written && !a.bytes && a.bind & COPIED == 0, Why::Unfilled),
-        (a.bind & DEPTH != 0, Why::Depth),
     ];
     rules.iter().find(|r| r.0).map_or(Ok(()), |r| Err(r.1))
 }
@@ -663,8 +714,9 @@ mod tests {
         assert_eq!(way(&Asked { bind: 0x108, ..plain }), Ok(()), "the card's copies fill it");
         assert_eq!(way(&Asked { bind: 8, bytes: true, mem_flags: 0x98B, ..plain }), Err(Why::Locked));
         assert_eq!(way(&Asked { bind: 8, memory: true, loaded: true, ..plain }), Err(Why::Loaded));
-        assert_eq!(way(&Asked { bind: 0x48, ..plain }), Err(Why::Depth));
-        assert_eq!(way(&Asked { bind: 0xC8, ..plain }), Err(Why::Depth));
+        assert_eq!(way(&Asked { bind: 0x48, ..plain }), Ok(()));
+        assert_eq!(way(&Asked { bind: 0xC8, ..plain }), Ok(()));
+        assert_eq!(way(&Asked { bind: 0x48, bytes: true, ..plain }), Err(Why::Filled));
         for bits in [8, 0x10] {
             assert_eq!(way(&Asked { mem_flags: 0x981 | bits, ..plain }), Err(Why::Locked));
         }
@@ -822,6 +874,32 @@ mod tests {
         assert_eq!(crate::resource::object_at(base), None);
         assert!(freed(base) && !freed(base - 1));
         assert!(room().as_ref().unwrap().taken.is_empty());
+
+        // Depth that shaders read and write: typeless, with its colour twin.
+        const D32: u8 = 0x28;
+        let depth = Asked { bind: DEPTH | WRITTEN | READ, shape: shape([64, 32, 1], 1, D32, 0xFF, 0, 1, [0; 3]), ..asked };
+        assert_eq!(way(&depth), Ok(()));
+        let clear = [u32::from(D32), 1f32.to_bits(), 0, 0, 0];
+        let desc = describe(&depth.shape, depth.bind);
+        // SAFETY: as above.
+        let this = unsafe { make(&depth, desc, RENDER_TARGET + 2, Some(clear), iid, |_, _| unreachable!()) };
+        let this = this.expect("a depth texture") as crate::object::This;
+        let (copy, twin) = crate::resource::host_side(this).unwrap();
+        // SAFETY: a live texture.
+        assert_eq!(unsafe { copy.texture.GetDesc() }.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert!(twin.is_some(), "shaders write a colour texture");
+        // (The engine names the depth format, two dimensions, then flags and level.)
+        let view = [u32::from(D32), 3, 0, 0, 0, 0u32];
+        crate::descriptor::create_dsv(std::ptr::null(), this, &view, handle);
+        assert!(crate::native::view::target(handle, true).is_some(), "a depth view of it");
+        drop((copy, twin));
+        // SAFETY: the last reference; the device must not object to any of it.
+        unsafe {
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*(*this).table().add(2));
+            assert_eq!(release(this), 0);
+            device.GetDeviceRemovedReason().unwrap();
+        }
+        assert!(freed(base));
 
         // One only read, with bytes: they stay readable, and go up at once.
         let asked = Asked { bind: READ, bytes: true, ..asked };

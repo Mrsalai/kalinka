@@ -1832,7 +1832,9 @@ extern "system" fn release(texture: u64) -> u64 {
                 private
             };
             // 0x144FB04E2
-            if private && get::<u8>(tex + 0x45) & 4 != 0 {
+            // (A native one's address is a name of ours, given back with the
+            // parts below.)
+            if private && get::<u8>(tex + 0x45) & 4 != 0 && !larp_hle::native::texture::holds(address) {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
                 let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));

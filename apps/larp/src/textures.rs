@@ -94,12 +94,13 @@ unsafe fn asked(object: usize, given: usize) -> Asked {
     }
 }
 
-/// The colour a target is cleared to, as the creation takes it: its format,
-/// then four floats behind its layouts in the engine's table.
+/// What a target or a depth texture is cleared to, as the creation takes it: its
+/// format, then what lies behind its layouts in the engine's table: four floats,
+/// or a depth and one byte of stencil.
 ///
 /// # Safety
-/// `object` is a texture of the engine's bound as a target.
-unsafe fn cleared_to(object: usize, format: u8) -> Option<[u32; 5]> {
+/// `object` is a texture of the engine's bound as a target or as `depth`.
+unsafe fn cleared_to(object: usize, format: u8, depth: bool) -> Option<[u32; 5]> {
     const STATED: usize = 0xA94_3AC0;
     // SAFETY: by the contract; the texture's entry is there from its number on.
     unsafe {
@@ -110,7 +111,7 @@ unsafe fn cleared_to(object: usize, format: u8) -> Option<[u32; 5]> {
         let stated = get::<usize>(get::<usize>(engine(STATED)) + 8 * (number - 1));
         let layouts = usize::from(get::<u16>(stated + 0x80));
         let [a, b, c, d] = get::<[u32; 4]>(stated + 0x84 + 0x60 * layouts);
-        Some([u32::from(format), a, b, c, d])
+        Some(if depth { [u32::from(format), a, b & 0xFF, 0, 0] } else { [u32::from(format), a, b, c, d] })
     }
 }
 
@@ -121,6 +122,7 @@ unsafe fn native(object: usize, given: usize, asked: &Asked) -> bool {
     const LAYOUT: usize = 0x1F7_5BA0;
     const RESOURCE_IID: usize = 0x63F_A690;
     const TARGET: u16 = 0x20;
+    const DEPTH: u16 = 0x40;
     const OWNS: u16 = 4;
     /// `tile(memory, rows, shape, description)`: the bytes a texture begins with.
     const TILE: usize = 0x16F_7100;
@@ -128,8 +130,9 @@ unsafe fn native(object: usize, given: usize, asked: &Asked) -> bool {
     const MEASURE: usize = 0x51F_BDD0;
     // SAFETY: by the contract; the engine's function of two arguments.
     unsafe {
-        let clear = if asked.bind & TARGET != 0 {
-            match cleared_to(object, asked.shape.format()) {
+        // (A target first, as the engine asks.)
+        let clear = if asked.bind & (TARGET | DEPTH) != 0 {
+            match cleared_to(object, asked.shape.format(), asked.bind & TARGET == 0) {
                 Some(clear) => Some(clear),
                 None => return false,
             }
