@@ -74,6 +74,10 @@ The preview shows the translated path. Check the runtime log for the actual upsc
 
 The graphics driver must expose Shader Model 6.6 and enhanced barriers through vkd3d-proton. Steam Deck and other integrated GPUs are unverified. For a game on removable storage, use its full path under `/run/media/` and confirm the drive is mounted before launching.
 
+### Neural Rendering on Linux
+
+The launcher's **System → Runtimes** installer is Windows-only. On Linux under Wine/Proton, enable Neural Rendering with **F10** or `settings.ini` and install the DLLs manually: use `dlss/nvngx_dlssnr.dll` for the signed NGX model or `dlss-nr-compat/nvngx_dlssnr.dll` for the pinned openNR fallback, as appropriate. The Linux package does not download these runtime DLLs.
+
 ## Paths, options and troubleshooting
 
 - If the window does not open, run `./vodka-launcher` from a terminal in your graphical session. The system loader reports missing libraries before the launcher can show a dialog. For a trusted release, `ldd ./vodka-launcher | grep 'not found'` lists missing dependencies. Check GTK 3, WebKitGTK 4.1 and your display session. For problems opening folders, check `/usr/bin/xdg-open`.
@@ -110,6 +114,8 @@ python3 -B linux/package.py /path/to/vodka-win64 vodka-linux-x86_64.tar.gz \
   --native "$LinuxLauncher" --sha256 "$LinuxLauncherSha256" \
   --commit "$(git rev-parse HEAD)" --version "$version" --build-id "$BuildId"
 ```
+
+For a GNU (`x86_64-pc-windows-gnu`) build, keep `libstdc++-6.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` beside `vodka.exe`; the packager preserves all three in the tarball. For a clean staging folder, add `--mingw-dir "/path/to/mingw-runtime"` to the command instead, with the same three files in that directory. Omit the option for an MSVC build.
 
 Run `python3 -B -m unittest discover -s linux/tests` for archive checks. After building the frontend, run `cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml`. The Linux workflow also tests the extracted launcher under Xvfb and a private D-Bus session with a simulated runner.
 
