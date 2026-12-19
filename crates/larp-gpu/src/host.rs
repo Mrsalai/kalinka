@@ -7393,18 +7393,18 @@ static READ_FIRST: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomi
 /// block.
 #[cfg(feature = "diagnostics")]
 fn read_first(step: &Step, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
-    let (kind, from, len) = match step {
-        &Step::Fill(_, src, len, _) => {
+    let (kind, from, len) = match *step {
+        Step::Fill(_, src, len, _) => {
             let only = crate::shadow::find(src as u64, len as u64).is_some_and(|c| {
                 let owner = std::sync::Arc::as_ptr(&c) as usize;
                 by_copy.iter().filter(|&&(_, a, b)| a < src + len && src < b).all(|&(o, _, _)| o == owner)
             });
             (if only { 0 } else { 1 }, src, len)
         }
-        &Step::Copy(_, src, len, _) => (2, src, len),
-        &Step::HostRead(src, len, _) => (3, src, len),
-        &Step::Refresh(_, at, len, _) => (4, at, len),
-        &Step::Exact(_, at, len, _) => (4, at, len),
+        Step::Copy(_, src, len, _) => (2, src, len),
+        Step::HostRead(src, len, _) => (3, src, len),
+        Step::Refresh(_, at, len, _) => (4, at, len),
+        Step::Exact(_, at, len, _) => (4, at, len),
         _ => (5, 0, 0),
     };
     READ_FIRST[kind].fetch_add(1, Ordering::Relaxed);
@@ -13536,7 +13536,7 @@ impl Host {
                         let on_slow = || {
                             #[cfg(feature = "diagnostics")]
                             {
-                                let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                                let held = if timing() { &runs[i..=i] } else { runs };
                                 tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                                 for (n, run) in held.iter().enumerate() {
                                     let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -21738,9 +21738,9 @@ mod removal_report_tests {
         assert!(!empty.readable);
         assert_eq!(CARD_CONST_FIRST, 256 << 10);
         assert_eq!(CARD_CONST_FULL, 1 << 20);
-        assert!(CARD_CONST_SPARE_MOST <= 48 << 20);
+        const { assert!(CARD_CONST_SPARE_MOST <= 48 << 20) }
         assert_eq!(CARD_CONST_SPARE_MOST, 32 << 20);
-        assert!(SPARE_MOST <= 96 << 20);
+        const { assert!(SPARE_MOST <= 96 << 20) }
 
         let mut pool: CardConstPool<u32> = CardConstPool::new();
         assert_eq!(pool.bytes, 0);

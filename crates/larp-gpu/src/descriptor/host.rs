@@ -5966,7 +5966,7 @@ mod tests {
         note_singles_peak(before.saturating_sub(1), SINGLES);
         assert!(singles_peak().0 >= before);
         note_singles_peak(SINGLES / 2 + 1, SINGLES);
-        assert!(singles_peak().0 >= SINGLES / 2 + 1);
+        assert!(singles_peak().0 > SINGLES / 2);
         assert!(SINGLES_PEAK_EIGHTH.load(std::sync::atomic::Ordering::Relaxed) >= 4);
     }
 

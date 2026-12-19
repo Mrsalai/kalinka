@@ -4044,7 +4044,7 @@ mod coalesce_tests {
     fn assemble_block_replays_snapshots_chronologically_and_bridges_gaps() {
         let heap_start = 0x2000_0000usize;
         // Simulated CPU title memory (mutated after snapshots to prove snapshot isolation).
-        let mut title_mem = vec![0xAAu8; 64];
+        let mut title_mem = [0xAAu8; 64];
         // cards_own covers [40, 48): must never be bridged or read.
         let cards_own = vec![(heap_start + 40, heap_start + 48)];
         let mut scratch = Vec::new();
@@ -4189,7 +4189,7 @@ mod coalesce_tests {
         }
 
         // Apply all blocks sequentially to a simulated GPU buffer and verify byte-for-byte result.
-        let mut gpu = vec![0u8; 160];
+        let mut gpu = [0u8; 160];
         let mut out = Vec::new();
         for b in &blocks {
             let group = &mut writes[b.first..b.first + b.count];
@@ -5202,12 +5202,12 @@ mod tests {
     #[test]
     fn sharded_coalesce_preserves_cross_shard_seq_order_and_cards_own_boundaries() {
         let heap_start = 0x4000_0000usize;
-        let mut title_mem = vec![0xAAu8; 128];
+        let mut title_mem = [0xAAu8; 128];
         title_mem[12..20].fill(0x77);
         let cards_own = vec![(heap_start + 40, heap_start + 48)];
 
         // Two independent shard scratch buffers
-        let mut scratches = vec![Vec::<u8>::new(), Vec::<u8>::new()];
+        let mut scratches = [Vec::<u8>::new(), Vec::<u8>::new()];
         let mut push = |shard: u8, seq: u64, at: u64, bytes: &[u8]| -> ShardedSmallWrite {
             let buf = &mut scratches[usize::from(shard)];
             let off = buf.len() as u32;
@@ -5268,7 +5268,7 @@ mod tests {
         //   seq 30: small [16..32) = 0x22 (overlaps LARGE on [16..24)!)
         //   seq 35: small [0..4)   = 0x33 (overlaps earlier small on [0..4))
         //   seq 40: LARGE [40..60) = 0xBB (disjoint from all small writes)
-        let mut scratches = vec![Vec::<u8>::new(), Vec::<u8>::new()];
+        let mut scratches = [Vec::<u8>::new(), Vec::<u8>::new()];
         let mut push = |shard: u8, seq: u64, at: u64, bytes: &[u8]| -> ShardedSmallWrite {
             let buf = &mut scratches[usize::from(shard)];
             let off = buf.len() as u32;

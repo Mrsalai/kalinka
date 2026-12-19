@@ -1431,7 +1431,7 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         .map(|(&m, b)| (m, b.len, b.bind, b.lock_uploads, crate::writers::chain_text(&b.chain)))
         .collect();
     if !top.is_empty() {
-        top.sort_by(|a, b| b.3.cmp(&a.3));
+        top.sort_by_key(|a| std::cmp::Reverse(a.3));
         let total = top.len();
         top.truncate(10);
         let rows: Vec<String> = top

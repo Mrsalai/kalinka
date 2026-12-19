@@ -13134,7 +13134,7 @@ fn readable(
             if let Some(copy) = &side.copy {
                 // SAFETY: a live resource.
                 let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::read(*resource as usize, &d);
+                crate::skinstat::read(*resource, &d);
                 if d.Flags.0 & 7 == 0 {
                     tracing::trace!(
                         resource = format_args!("{resource:#x}"),
@@ -13161,7 +13161,7 @@ fn readable(
                 drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
                 // SAFETY: a live resource.
                 let d = unsafe { copy.texture.GetDesc() };
-                crate::skinstat::written(*resource as usize, &d);
+                crate::skinstat::written(*resource, &d);
             }
             if let Some(copy) = &side.copy {
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
@@ -16028,7 +16028,7 @@ mod promoted_stage_cache_tests {
             let published = miss.is_none();
             let mut entry = |_, i, _, steady: &mut bool| {
                 let missed = if i == u32::from(missed_at) { miss.take() } else { None };
-                let got = missed.unwrap_or_else(|| Got::Direct(View::Shader(1, None)));
+                let got = missed.unwrap_or(Got::Direct(View::Shader(1, None)));
                 match promoted_take(got, steady)? {
                     PromotedTake::Null => Some((9, 0)),
                     PromotedTake::Direct(_) => Some((10, 0)),

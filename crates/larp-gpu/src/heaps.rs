@@ -970,7 +970,7 @@ mod tests {
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
-        assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
+        const { assert!(FIXED_TILE_HEAP >= 4 * (1 << 20)) }
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(heap_size_for(SMALL_CARD - 1), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(SMALL_CARD), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
-        assert!(SMALL_CARD_HEAP >= MOST);
+        const { assert!(SMALL_CARD_HEAP >= MOST) }
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
 }

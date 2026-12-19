@@ -300,8 +300,7 @@ mod tests {
         let buffer = host
             .read_back_buffer(crate::hostmem::Pool::Diagnostics, 1024)
             .unwrap();
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        footprint.Offset = 512;
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 512, ..Default::default() };
         footprint.Footprint.Width = 1;
         footprint.Footprint.Height = 2;
         footprint.Footprint.Depth = 1;

@@ -4721,8 +4721,8 @@ mod upload_tests {
     fn backs_cache_is_tightly_bounded_well_below_whiskey() {
         // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
         // so idle back-lists cannot hoard Bind/upload VRAM.
-        assert!(super::BACKS_MOST <= 48);
-        assert!(super::BACKS_MOST * 2 <= 96);
+        const { assert!(super::BACKS_MOST <= 48) }
+        const { assert!(super::BACKS_MOST * 2 <= 96) }
     }
 
     fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {

@@ -189,7 +189,7 @@ fn pass_state(list: usize) -> &'static PassState {
         return pass;
     }
     let mut passes = shard.write().unwrap_or_else(|e| e.into_inner());
-    *passes
+    passes
         .get_or_insert_with(Default::default)
         .entry(list)
         .or_insert_with(|| Box::leak(Box::new(PassState(Mutex::new(Pass::default())))))
