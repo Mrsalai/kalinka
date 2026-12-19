@@ -175,8 +175,9 @@ struct Heap {
     /// shader-visible view heap), and how many staging slots there are.
     base: u32,
     slots: u32,
-    /// Slots never handed out start here.
-    next: Apart<AtomicU32>,
+    /// Slots never handed out: how many were, from the region's end down, and how
+    /// many at its start the single slots have for good ([`lend`]).
+    ends: Apart<Ends>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
     /// Slots given back.
@@ -219,7 +220,7 @@ pub(super) fn use_region(
         shadow: shadow.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
-        next: Apart(AtomicU32::new(0)),
+        ends: Apart(Ends::default()),
         shifts,
         free: Apart(Mutex::new(Vec::new())),
         base,
@@ -230,6 +231,59 @@ pub(super) fn use_region(
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
     }
+}
+
+/// The part of the region nobody has had yet, between the blocks taken from its
+/// end ([`Mine::slot`]) and what the single slots before it were lent ([`lend`]):
+/// each only ever grows towards the other.
+#[derive(Default)]
+struct Ends(AtomicU64);
+
+impl Ends {
+    /// Taken, lent.
+    fn now(&self) -> (u32, u32) {
+        let both = self.0.load(Acquire);
+        (both as u32, (both >> 32) as u32)
+    }
+
+    fn more(&self, slots: u32, by: u64) -> Option<(u32, u32)> {
+        let fits = |both: u64| both as u32 as u64 + (both >> 32) <= u64::from(slots);
+        let before = self.0.fetch_update(AcqRel, Acquire, |both| Some(both + by).filter(|&b| fits(b))).ok()?;
+        Some((before as u32, (before >> 32) as u32))
+    }
+
+    /// The first of the next [`BLOCK`] slots from the end of `slots`.
+    fn take(&self, slots: u32) -> Option<u32> {
+        self.more(slots, u64::from(BLOCK)).map(|(taken, _)| slots - taken - BLOCK)
+    }
+
+    fn lend(&self, slots: u32, n: u32) -> bool {
+        self.more(slots, u64::from(n) << 32).is_some()
+    }
+}
+
+/// `n` more slots at the region's start, if staged views have never had them and
+/// `heap` has the region: single slots from now on, right behind those before.
+/// (No set ever owns one and no kept view is there, so a look that takes one for a
+/// staged view's finds none.)
+pub(super) fn lend(heap: &ID3D12DescriptorHeap, n: u32) -> bool {
+    region_in(heap).is_some() && REGION.get().is_some_and(|r| r.ends.lend(r.slots, n))
+}
+
+/// Staging slots, those free or never used, those lent.
+fn room(heap: &Heap) -> (u32, u32, u32) {
+    let free = heap.free.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+    let (taken, lent) = heap.ends.now();
+    (heap.slots, (heap.slots - lent).saturating_sub(taken) + free, lent)
+}
+
+/// For the report: staging slots in use, how many there are, those lent; the views
+/// kept; what has ended and waits for lists.
+pub(crate) fn in_use() -> Option<[u64; 5]> {
+    let (slots, room, lent) = room(heap()?);
+    let kept = |t: &Table| -> u64 { t.pages.iter().filter_map(|p| p.get()).map(|p| p.live.load(Relaxed) as u64).sum() };
+    let waiting = ORDER.lock().unwrap_or_else(|e| e.into_inner()).ended.len() as u64;
+    Some([u64::from(slots - lent - room), u64::from(slots), u64::from(lent), kept(&TABLE) + kept(&PLACED_TABLE), waiting])
 }
 
 /// The staged range, only for the heap which owns it.
@@ -295,7 +349,7 @@ pub(crate) fn framed_as(index: u32, r: &Record, live: &Live) -> bool {
 
 #[inline]
 pub(crate) fn in_region(index: u32) -> bool {
-    REGION.get().is_some_and(|r| numbered_in(r.base, r.slots, index).is_some())
+    REGION.get().is_some_and(|r| numbered_in(r.base, r.slots, index).is_some_and(|n| n >= r.ends.now().1 as usize))
 }
 
 #[inline]
@@ -1682,8 +1736,19 @@ fn settles(view: &View, resolved: Option<&Resolved>, texture: Option<&super::hos
 /// a complete table names is used without a word: it is let go by its release,
 /// and looked at again long after.
 fn idle_after(key: u64) -> u64 {
-    const LONG: u64 = 600;
-    if (key >> 32) as u32 & SETTLED != 0 && crate::native::complete::on() { LONG } else { IDLE_FRAMES }
+    if (key >> 32) as u32 & SETTLED != 0 && crate::native::complete::on() { LONG.load(Relaxed) } else { IDLE_FRAMES }
+}
+
+/// What [`idle_after`] gives a settled view: less as the region fills, so that the
+/// views not used for longest go first ([`sweep`] looks).
+static LONG: AtomicU64 = AtomicU64::new(600);
+
+fn long_for(room: u32, slots: u32) -> u64 {
+    match u64::from(room) * 8 / u64::from(slots.max(1)) {
+        4.. => 600,
+        2..4 => 60,
+        _ => IDLE_FRAMES,
+    }
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -3073,9 +3138,7 @@ impl Mine {
             self.slots.extend(free.drain(at..));
         }
         if self.slots.is_empty() {
-            let first = heap.next.fetch_add(BLOCK, Relaxed);
-            if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
-                heap.next.fetch_sub(BLOCK, Relaxed);
+            let Some(first) = heap.ends.take(heap.slots) else {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(
@@ -3084,7 +3147,7 @@ impl Mine {
                     )
                 });
                 return None;
-            }
+            };
             self.slots.extend(first..first + BLOCK);
         }
         self.slots.pop()
@@ -3262,6 +3325,10 @@ pub(crate) fn sweep() {
     let frame = crate::frame::current();
     let Some(sweep) = Sweep::claim(&SWEPT, frame, striped) else { return };
     let now = frame + 1;
+    if let Some(heap) = heap() {
+        let (slots, room, _) = room(heap);
+        LONG.store(long_for(room, slots), Relaxed);
+    }
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.pages.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
@@ -3649,7 +3716,7 @@ pub(crate) fn line(frames: f64) {
     let placed: usize =
         SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
-        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
+        (h.ends.now().0, h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
     let refused: u64 = c[N::Refused as usize..N::Refused as usize + 6].iter().sum();
     tracing::debug!(
@@ -3949,6 +4016,36 @@ pub(super) mod tests {
         let mut wider = resource;
         wider[4] += 4;
         assert!(!shows_the_same(&made, &View::Placed(false, wider, desc)), "another buffer");
+    }
+
+    #[test]
+    fn the_two_ends_of_the_region_never_cross() {
+        let e = Ends::default();
+        let slots = 4 * BLOCK;
+        assert_eq!(e.take(slots), Some(3 * BLOCK), "staged views from the end down");
+        assert!(e.lend(slots, 2 * BLOCK) && !e.lend(slots, 2 * BLOCK));
+        assert_eq!(e.now(), (BLOCK, 2 * BLOCK), "what does not fit changes nothing");
+        assert_eq!(e.take(slots), Some(2 * BLOCK), "right behind what was lent");
+        assert_eq!((e.take(slots), e.lend(slots, 1)), (None, false));
+        // From all threads, each slot once.
+        let (e, slots) = (Ends::default(), 64 * BLOCK);
+        let got = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| while let Some(first) = e.take(slots) { got.lock().unwrap().push(first) });
+                s.spawn(|| for _ in 0..4 { e.lend(slots, BLOCK); });
+            }
+        });
+        let mut got = got.into_inner().unwrap();
+        got.sort_unstable();
+        let lent = e.now().1;
+        assert_eq!(got, (lent / BLOCK..64).map(|b| b * BLOCK).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn settled_views_are_kept_for_less_as_the_region_fills() {
+        let of = |eighths: u32| long_for(eighths * 100, 800);
+        assert_eq!([8, 4, 3, 2, 1, 0].map(of), [600, 600, 60, 60, IDLE_FRAMES, IDLE_FRAMES]);
     }
 
     #[test]

@@ -80,8 +80,8 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
-    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
-    /// none in sampler heaps.
+    /// Dynamic slots from `dynamic_base` on, at most: [`SINGLES`] in view heaps,
+    /// and what of [`STAGED`] behind them they may be lent; none in sampler heaps.
     dynamic: u32,
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
@@ -731,6 +731,22 @@ static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// The highest eighth of the single slots already reported in the log.
 static SINGLES_PEAK_EIGHTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The same since it was last asked for ([`slots_said`]).
+static SINGLES_PEAK_LATELY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Slots the single slots are lent at a time.
+const LENT_AT_ONCE: u32 = 8192;
+
+/// The slots of the view heap, for a report: the most taken since the last, and
+/// what holds them.
+pub(crate) fn slots_said() -> String {
+    let peak = SINGLES_PEAK_LATELY.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let staged = super::stage::in_use().map_or_else(String::new, |[used, all, lent, kept, waiting]| {
+        format!(" and {lent} lent; staged {used} of {all} in use, {kept} views kept, {waiting} ended and waiting for lists")
+    });
+    format!("single slots {peak} at most of {SINGLES}{staged}")
+}
+
 /// The lifetime peak of single slots in use, and the capacity per heap.
 pub(crate) fn singles_peak() -> (u32, u32) {
     (SINGLES_PEAK.load(std::sync::atomic::Ordering::Relaxed), SINGLES)
@@ -943,14 +959,14 @@ impl HostHeap {
             (0, count)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            (SINGLES + STAGED, end + 1)
         };
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
-        // `STAGED` region holds its own resources in `super::stage::Staged`
-        // and never touches `HostHeap::kept`.
-        let kept_len = if sampler { count } else { dynamic_base + SINGLES };
+        // `kept` covers title slots, `title_null`, `SINGLES`, and `STAGED` for the
+        // slots of it that are lent; staged views hold their own resources in
+        // `super::stage::Staged` and never touch `HostHeap::kept`.
+        let kept_len = if sampler { count } else { dynamic_base + dynamic };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
@@ -991,7 +1007,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            next: Mutex::new(DynamicSlots::with_room(dynamic.min(SINGLES), dynamic, fixed)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1492,6 +1508,29 @@ struct DynamicSlots {
 }
 
 impl DynamicSlots {
+    /// `len` slots, with room for `most` ([`DynamicSlots::grow`]).
+    fn with_room(len: u32, most: u32, fixed: u32) -> Self {
+        let mut slots = Self::new(len, fixed);
+        let mut words = std::mem::take(&mut slots.words).into_vec();
+        words.resize((most.max(len) as usize).div_ceil(64), u64::MAX);
+        slots.words = words.into_boxed_slice();
+        slots
+    }
+
+    /// `n` slots more, right behind the last (on 64 slots, as `n` is).
+    fn grow(&mut self, n: u32) {
+        debug_assert!(self.len.is_multiple_of(64) && n.is_multiple_of(64));
+        let start = self.len as usize;
+        self.len += n;
+        // (Full until now.)
+        self.clear_range_count(start, self.len as usize);
+    }
+
+    #[cfg(test)]
+    fn find_all(&mut self, n: usize) -> Vec<usize> {
+        std::iter::from_fn(|| self.take(n)).collect()
+    }
+
     fn new(len: u32, fixed: u32) -> Self {
         let mut words = vec![0u64; (len as usize).div_ceil(64)].into_boxed_slice();
         let rem = (len as usize) % 64;
@@ -1719,20 +1758,29 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take_batch(n, preferred);
+        let mut taken = guard.take_batch(n, preferred);
+        // Short of them: what staged views behind them have never used.
+        if taken.is_none() && n <= LENT_AT_ONCE && super::stage::lend(&self.heap, LENT_AT_ONCE) {
+            guard.grow(LENT_AT_ONCE);
+            taken = guard.take_batch(n, preferred);
+        }
         let free = guard.free;
         let used = guard.len - free;
         let new_peak = used > guard.peak;
         if new_peak {
             guard.peak = used;
         }
+        let len = guard.len;
         drop(guard);
+        if used > SINGLES_PEAK_LATELY.load(std::sync::atomic::Ordering::Relaxed) {
+            SINGLES_PEAK_LATELY.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        }
         if new_peak {
-            note_singles_peak(used, self.dynamic);
+            note_singles_peak(used, SINGLES);
         }
         let Some((first, n)) = taken else {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run"));
+            ONCE.call_once(|| tracing::warn!(n, free, capacity = len, "dynamic descriptor slots: no free run"));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -6585,6 +6633,21 @@ mod tests {
         assert_eq!(slots.clear_range_count(1026, 1026 + fit as usize * 48), fit * 48);
         assert_eq!(slots.take(slots.free as usize), Some(1026));
         assert_eq!(slots.take(1), None);
+    }
+
+    #[test]
+    fn slots_lent_join_those_before_them() {
+        let mut slots = DynamicSlots::with_room(128, 128 + 192, 2);
+        assert_eq!(slots.find_all(48), [2, 50], "none past the end");
+        assert_eq!((slots.take_batch(48, 64), slots.free), (None, 30));
+        slots.grow(64);
+        assert_eq!((slots.len, slots.free), (192, 94));
+        assert_eq!(slots.take_batch(48, 64), Some((98, 48)), "across the border");
+        assert_eq!(slots.find_all(1), (146..192).collect::<Vec<_>>());
+        slots.grow(128);
+        assert_eq!(slots.take(128), Some(192));
+        assert_eq!((slots.free, slots.clear_range_count(98, 320)), (0, 222));
+        assert_eq!(slots.take(222), Some(98));
     }
 
     #[test]

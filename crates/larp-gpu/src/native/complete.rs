@@ -276,6 +276,7 @@ pub(crate) fn report() {
         n[STAGES + 2],
         n[ALONE]
     );
+    tracing::info!("native tables, the view heap: {}", crate::descriptor::host::slots_said());
 }
 
 #[cfg(test)]
