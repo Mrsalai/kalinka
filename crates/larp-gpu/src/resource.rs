@@ -2315,6 +2315,20 @@ impl HostTexture {
         }
     }
 
+    /// A view of it is about to be written to a slot shaders may read
+    /// (`crate::descriptor::host`): stamps it and, if evicted, makes it
+    /// resident before this returns. The sweep marks, then looks at the stamp
+    /// and at who holds the texture ([`unshown`]); this stamps, then looks at
+    /// the mark: either the sweep keeps it or this brings it back.
+    pub(crate) fn note_viewed(&self) {
+        crate::host::note_used(&self.drawn);
+        use std::sync::atomic::Ordering::SeqCst;
+        std::sync::atomic::fence(SeqCst);
+        if self.evicted.load(SeqCst) && self.evicted.swap(false, SeqCst) {
+            bring_back(&self.texture, self.heap.as_ref(), self.bytes, true, &self.pinned);
+        }
+    }
+
     /// A list noted a use of it ([`HostTexture::noted`]).
     fn note_seen(&self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2810,6 +2824,7 @@ fn evict_sweep() {
     if need > 0 {
         // Under the table's lock: a texture leaves it before it is freed; the
         // clones hold them after.
+        let mut shown_bytes = 0;
         let mut candidates: Vec<(u64, u64, std::sync::Arc<HostTexture>)> = {
             let all = textures();
             all.iter()
@@ -2823,11 +2838,16 @@ fn evict_sweep() {
                     (evictable(h.made_in, h.flags, h.evicted.load(Relaxed), evict_writable())
                         && trusted(h.noted.load(Relaxed), h.pinned.load(Relaxed))
                         && crate::host::long_ago(drawn, EVICT_IDLE_MS, 1)
-                        && !waiting.contains(&(std::sync::Arc::as_ptr(h) as usize)))
+                        && !waiting.contains(&(std::sync::Arc::as_ptr(h) as usize))
+                        && (unshown(&h.texture) || {
+                            shown_bytes += h.bytes;
+                            false
+                        }))
                     .then(|| (drawn, h.bytes, h.clone()))
                 })
                 .collect()
         };
+        EVICT_SHOWN_BYTES.store(shown_bytes, Relaxed);
         let n = lru_take(&mut candidates, need);
         if n > 0 {
             let batch: Vec<(u64, std::sync::Arc<HostTexture>)> =
@@ -2872,6 +2892,50 @@ fn trusted(noted: bool, pinned: bool) -> bool {
     noted && !pinned
 }
 
+/// Whether no descriptor shows `texture`: nothing but its host record holds
+/// it. Every host slot that shows a texture holds its host resource (a view
+/// heap's slot, `crate::descriptor::host` `HostHeap::kept`; a staged view's,
+/// `crate::descriptor::stage` `Staged`), and so does a list that used it
+/// until the list is reset. Shaders read slots by indices they compute (the
+/// heap itself, an array's entries past the one a stage names), reads no
+/// list notes: a texture a slot shows may be read at any draw, and is never
+/// evicted. (Seen: title render targets read that way, noted only at their
+/// first clear, evicted when 120 s idle; a page fault of the card within a
+/// second.)
+fn unshown(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    held_by(texture) <= 1
+}
+
+/// The references held to a COM object (its count, read by a paired
+/// `AddRef` and `Release`).
+fn held_by<T: windows::core::Interface>(object: &T) -> u32 {
+    let raw = object.as_raw();
+    // SAFETY: a live COM object, which `object` holds across the pair; its
+    // first field is its vtable, an `IUnknown`'s at the start.
+    unsafe {
+        let vtable = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vtable).AddRef)(raw);
+        ((*vtable).Release)(raw)
+    }
+}
+
+/// Title textures chosen for eviction and kept because a descriptor showed
+/// them ([`unshown`]).
+static EVICT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn evict_shown() -> u64 {
+    EVICT_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bytes of title textures otherwise evictable, unused for
+/// [`EVICT_IDLE_MS`], that a descriptor shows ([`unshown`]), at the last
+/// sweep that wanted room: what the eviction leaves on the card for safety.
+static EVICT_SHOWN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn evict_shown_bytes() -> u64 {
+    EVICT_SHOWN_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Evicts the textures [`evict_sweep`] chose whose batches the card has run
 /// past ([`fences_passed`]), those still evictable, trusted and unused; the
 /// other batches wait.
@@ -2910,7 +2974,12 @@ fn evict_ready(host: &crate::host::Host) {
         h.evicted.store(true, SeqCst);
         std::sync::atomic::fence(SeqCst);
         let idle = crate::host::long_ago(h.drawn.load(Relaxed), EVICT_IDLE_MS, 1);
-        if evict_after_mark(idle, || h.evicted.compare_exchange(true, false, SeqCst, SeqCst).is_ok()) {
+        // Shown by a slot since its choice: stays ([`unshown`]).
+        let shown = !unshown(&h.texture);
+        if shown {
+            EVICT_SHOWN.fetch_add(1, Relaxed);
+        }
+        if evict_after_mark(idle && !shown, || h.evicted.compare_exchange(true, false, SeqCst, SeqCst).is_ok()) {
             bytes += b;
             going.push(h);
         }
@@ -5404,7 +5473,7 @@ mod idle_priority_tests {
 mod eviction_tests {
     use super::{
         CENSUS_AGES, EVICT_IDLE_MS, EVICT_MOST, MadeIn, WANT_ROOM, WHY, census_add, evict_after_mark, evict_need, evict_why,
-        evictable, fences_passed, lru_take, removal_note, trusted,
+        evictable, fences_passed, held_by, lru_take, removal_note, trusted, unshown,
     };
 
     #[test]
@@ -5528,6 +5597,57 @@ mod eviction_tests {
         // Used meanwhile and the use took the mark (it made it resident
         // again): evicted to balance that making resident.
         assert!(evict_after_mark(false, || false));
+    }
+
+    #[test]
+    fn held_by_counts_the_references_to_a_com_object() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: a plain factory, no output slot.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
+        let alone = held_by(&factory);
+        let other = factory.clone();
+        assert_eq!(held_by(&factory), alone + 1);
+        drop(other);
+        assert_eq!(held_by(&factory), alone);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_texture_a_descriptor_slot_shows_is_never_evicted() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the default device, a live output slot.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12 device");
+        let device = device.expect("device");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and a live output slot.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+        }
+        .expect("texture");
+        let texture = texture.expect("texture");
+        // Held by its host record alone: no slot shows it.
+        assert!(unshown(&texture));
+        // A view heap's slot showing it holds it, as a staged view's does.
+        let slot = crate::descriptor::host::KeptResource::new(texture.clone(), None);
+        assert!(!unshown(&texture));
+        // The slot written again: evictable once more.
+        drop(slot);
+        assert!(unshown(&texture));
     }
 }
 

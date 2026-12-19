@@ -2405,10 +2405,11 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
     tracing::error!("{text}");
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
+    // Also for a hang the device was not found removed for (the card's
+    // engine reset alone, a page fault seen only in the system log): the
+    // driver may still name the fault (at most 10 s when it names none).
     #[cfg(feature = "aftermath")]
-    if removed {
-        crate::aftermath::wait_dump();
-    }
+    crate::aftermath::wait_dump();
     // vkd3d-proton marks the device removed before it writes its fault
     // report (up to 5 s to see the loss, 1 s for the driver's report: its
     // `device.c`, `d3d12_device_report_fault`); ending the process at once
@@ -10312,6 +10313,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
         let list = self.make_list(open, compute);
+        #[cfg(feature = "aftermath")]
+        if open && let Ok(l) = &list {
+            crate::aftermath::mark_list(&l.list, LEASE_LIST, compute);
+        }
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -15094,6 +15099,8 @@ impl HostList {
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         drop(leases);
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::mark_list(list, side, self.compute);
         if side == LEASE_LIST {
             *self.close_state() = closing::State::Open;
         }
@@ -18862,6 +18869,7 @@ impl Host {
                         post_refit(HWND(shown as *mut std::ffi::c_void));
                     }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    self.note_present_bytes(&p.swap_chain);
                     tracing::info!(
                         width,
                         height,
@@ -19174,6 +19182,7 @@ impl Host {
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            self.note_present_bytes(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -19617,6 +19626,48 @@ impl Host {
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
+    /// Measures the swap chain's buffers for the budget
+    /// ([`crate::cardmem::present_shared`]): the real swap chain's (behind
+    /// Streamline's proxy, the one DLSS frame generation made), its count
+    /// times the bytes the device gives a render target of its size and
+    /// format. Its buffers are not touched.
+    pub(crate) fn note_present_bytes(&self, swap_chain: &IDXGISwapChain3) {
+        let native = crate::streamline::native_swap_chain(swap_chain);
+        let real = native.as_ref().unwrap_or(swap_chain);
+        // SAFETY: a live swap chain.
+        let Ok(d) = (unsafe { real.GetDesc1() }) else {
+            crate::cardmem::set_present_shared(0);
+            tracing::warn!("card memory: no description of the swap chain; its buffers are not given back to the budget");
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(d.Width),
+            Height: d.Height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: a valid description.
+        let each = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+        let each = if each == u64::MAX { 0 } else { each };
+        let bytes = each * u64::from(d.BufferCount);
+        crate::cardmem::set_present_shared(bytes);
+        tracing::info!(
+            buffers = d.BufferCount,
+            each_mb = each >> 20,
+            given_back_mb = bytes >> 20,
+            behind_proxy = native.is_some(),
+            width = d.Width,
+            height = d.Height,
+            format = d.Format.0,
+            "card memory: the swap chain's buffers, which the system counts to the compositor as well, given back to the budget"
+        );
+    }
+
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
             .as_ref()

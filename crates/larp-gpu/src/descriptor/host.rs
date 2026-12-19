@@ -5005,7 +5005,11 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     return Ok(None);
                 }
                 // A list already sent may read the slot: the texture must be
-                // resident before its view is there (`crate::residency`).
+                // resident before its view is there (`crate::residency`), and
+                // not evicted (`crate::resource::HostTexture::note_viewed`).
+                if crate::resource::evict_on() {
+                    copy.note_viewed();
+                }
                 crate::residency::settle(texture);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -5076,6 +5080,12 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                 && !in_texture_desc(&shape, &view_words(d), 2, true)
             {
                 return Ok(None);
+            }
+            // Not evicted, as a shader view's.
+            if crate::resource::evict_on()
+                && let Some(copy) = crate::resource::host_copy_made(resource)
+            {
+                copy.note_viewed();
             }
             crate::residency::settle(texture);
             // SAFETY: a live texture and a slot of our heap.

@@ -1787,6 +1787,10 @@ impl HostPipeline {
             combined.extend_from_slice(&places);
             Cow::Owned(combined)
         };
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::note_shaders(
+            stages.iter().zip(&dxils).map(|(&(s, _, quad), d)| (s.stage, s.hash.as_str(), quad, d.as_deref())),
+        );
         let code = |i: usize| {
             dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
