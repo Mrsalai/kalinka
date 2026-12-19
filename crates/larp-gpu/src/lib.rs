@@ -57,6 +57,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod antilag;
 pub mod framewarp;
 pub mod rr;
 pub(crate) mod mip_bias;
