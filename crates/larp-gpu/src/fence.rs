@@ -474,6 +474,12 @@ extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 
+/// [`crate::native::method`] of a fence.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 24] = functions();
+    (table == FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
+}
+
 /// The tables the title calls through (`crate::callmap`).
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("fence", FUNCTIONS.0.as_ptr(), 24)]
@@ -481,7 +487,8 @@ pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
-static FUNCTIONS: Table<24> = {
+static FUNCTIONS: Table<24> = Table(functions());
+const fn functions() -> [*const (); 24] {
     let mut f = object::d3d12_object(object::missing_table::<FENCE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
@@ -491,8 +498,8 @@ static FUNCTIONS: Table<24> = {
     f[10] = signal as *const (); // 0x50
     f[11] = creation_flags as *const (); // 0x58
     f[12] = gpu_address as *const (); // 0x60
-    Table(f)
-};
+    f
+}
 
 #[cfg(test)]
 mod test_hooks {

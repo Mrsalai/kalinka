@@ -1186,7 +1186,7 @@ fn texture_address(texture: usize) -> u64 {
     unsafe {
         let resource = get::<usize>(texture + 0x20);
         if resource != 0 {
-            let address: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x58));
+            let address: extern "system" fn(usize) -> u64 = std::mem::transmute(larp_hle::native::method(resource, 0x58));
             address(resource)
         } else {
             get(texture + 0x18)
@@ -1400,7 +1400,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
                 warn(Warn::ViewOfHandle, || format!("an alias-format view of texture {tex:#x}, whose memory is a handle"));
             }
             let describe: extern "system" fn(usize, usize) -> u64 =
-                std::mem::transmute(get::<usize>(get::<usize>(object) + 0x50));
+                std::mem::transmute(larp_hle::native::method(object, 0x50));
             describe(object, resource.at_mut());
         }
         resource.u32(0x20, alias);
@@ -2242,7 +2242,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let handle = if resource != 0 {
         // SAFETY: the title's resource object; its address method (vt+0x58).
         unsafe {
-            let address: extern "system" fn(u64) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
+            let address: extern "system" fn(u64) -> u64 = std::mem::transmute(larp_hle::native::method(resource as usize, 0x58));
             address(resource)
         }
     } else {

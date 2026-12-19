@@ -4033,6 +4033,18 @@ extern "system" fn heap_properties(
     S_OK
 }
 
+/// The function table of these objects and what ends a reference to one
+/// (`object::let_go`).
+pub(crate) fn own() -> (*const *const (), extern "system" fn(This) -> u32) {
+    (RESOURCE_FUNCTIONS.0.as_ptr(), resource_release)
+}
+
+/// The function table of these objects and what ends a reference to one
+/// (`object::let_go`).
+pub(crate) fn own_heap() -> (*const *const (), extern "system" fn(This) -> u32) {
+    (HEAP_FUNCTIONS.0.as_ptr(), heap_release)
+}
+
 /// The tables the call map notes the calls of.
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("heap", HEAP_FUNCTIONS.0.as_ptr(), 24), ("resource", RESOURCE_FUNCTIONS.0.as_ptr(), 32)]
@@ -4050,7 +4062,8 @@ static HEAP_FUNCTIONS: Table<24> = {
 
 /// IUnknown 3, object 4, device child 1, resource 10 (7 as on PC, then 3
 /// console ones).
-static RESOURCE_FUNCTIONS: Table<32> = {
+static RESOURCE_FUNCTIONS: Table<32> = Table(resource_functions());
+const fn resource_functions() -> [*const (); 32] {
     let mut f = object::d3d12_object(object::missing_table::<RESOURCE, 32>());
     f[0] = resource_query as *const ();
     f[2] = resource_release as *const ();
@@ -4060,8 +4073,14 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[10] = resource_desc as *const (); // 0x50
     f[11] = gpu_address as *const (); // 0x58
     f[14] = heap_properties as *const (); // 0x70
-    Table(f)
-};
+    f
+}
+
+/// [`crate::native::method`] of a resource.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 32] = resource_functions();
+    (table == RESOURCE_FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
+}
 
 #[cfg(test)]
 pub(crate) mod placed_unmap_tests {

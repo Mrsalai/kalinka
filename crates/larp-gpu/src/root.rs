@@ -198,6 +198,12 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<RootSignature>(this)
 }
 
+/// The function table of these objects and what ends a reference to one
+/// (`object::let_go`).
+pub(crate) fn own() -> (*const *const (), extern "system" fn(This) -> u32) {
+    (FUNCTIONS.0.as_ptr(), release)
+}
+
 /// The tables the call map notes the calls of.
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("root signature", FUNCTIONS.0.as_ptr(), 24)]

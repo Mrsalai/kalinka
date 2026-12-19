@@ -29,6 +29,39 @@ pub mod view;
 pub mod omm;
 pub mod rt;
 
+/// Ends a reference to `object`, if it is one.
+///
+/// # Safety
+/// None, or an object of the console's interfaces and a reference to it that
+/// is the caller's.
+pub unsafe fn let_go(object: usize) {
+    if object != 0 {
+        // SAFETY: the caller's object.
+        unsafe { crate::object::let_go(object as crate::object::This) };
+    }
+}
+
+/// The function of the layer's behind the method at byte `at` of `object`, a
+/// list, a queue, the device, a resource or a fence of ours: for the engine's functions that are ours, which
+/// have no need of the console's interface to reach the layer. Of any other
+/// object, such as a test's list, what its table says.
+///
+/// # Safety
+/// An object that begins with its function table, with a method there.
+#[inline]
+pub unsafe fn method(object: usize, at: usize) -> usize {
+    // SAFETY: the caller's object.
+    unsafe {
+        let table = (object as *const *const *const ()).read();
+        let own = crate::list::own_method(table, at / 8)
+            .or_else(|| crate::queue::own_method(table, at / 8))
+            .or_else(|| crate::device::own_method(table, at / 8))
+            .or_else(|| crate::resource::own_method(table, at / 8))
+            .or_else(|| crate::fence::own_method(table, at / 8));
+        own.unwrap_or_else(|| table.add(at / 8).read()) as usize
+    }
+}
+
 /// What the engine's dispatches become.
 pub mod compute {
     pub use crate::list::thin::packet::{Packet, Run};

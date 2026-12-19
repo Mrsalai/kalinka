@@ -358,6 +358,12 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     E_NOTIMPL
 }
 
+/// [`crate::native::method`] of the device.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 160] = functions();
+    (table == FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
+}
+
 /// The tables the title calls through (`crate::callmap`).
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("device", FUNCTIONS.0.as_ptr(), 160)]
@@ -368,7 +374,8 @@ pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
 /// `ID3D12Device9` to `ID3D12Device11`, whose console layout is unknown.
 /// Every slot exists so that a call to one we have not written logs it.
-static FUNCTIONS: Table<160> = {
+static FUNCTIONS: Table<160> = Table(functions());
+const fn functions() -> [*const (); 160] {
     let mut f = object::d3d12_object(object::missing_table::<{ object::DEVICE }, 160>());
     f[0] = query_interface as *const (); // 0x00
     f[7] = node_count as *const (); // 0x38
@@ -421,5 +428,5 @@ static FUNCTIONS: Table<160> = {
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
-    Table(f)
-};
+    f
+}

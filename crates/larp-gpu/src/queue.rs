@@ -1398,6 +1398,12 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     f
 }
 
+/// [`crate::native::method`] of a queue.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 38] = queue_table(true);
+    (table == NEWER_FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
+}
+
 /// The tables the title calls through (`crate::callmap`).
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("queue", FUNCTIONS.0.as_ptr(), 38), ("queue-newer", NEWER_FUNCTIONS.0.as_ptr(), 38)]

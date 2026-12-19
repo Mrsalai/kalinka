@@ -243,7 +243,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             // resource at an address (device, address, description,
             // layout, clear value, interface, out).
             let make: extern "system" fn(usize, u64, *const u8, u32, usize, usize, usize) -> i32 =
-                std::mem::transmute(get::<usize>(get::<usize>(device) + 0x428));
+                std::mem::transmute(larp_hle::native::method(device, 0x428));
             let hr = make(device, gpu, desc.as_ptr(), u32::MAX, 0, a.f(a.p.globals.resource_iid), buf + 0x20);
             a.check(hr);
             if hr < 0 {
@@ -489,7 +489,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
             let slice_pitch = bytes_of(level + 0x10) as u32;
             let range: [u64; 2] = [u64::from(offset as u32), u64::from((size as u32).wrapping_add(offset as u32))];
             let map: extern "system" fn(usize, u32, *const u64, usize) -> i32 =
-                std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x40));
+                std::mem::transmute(larp_hle::native::method(resource, 0x40));
             let hr = map(resource, 0, range.as_ptr(), lock);
             a.check(hr);
             if hr < 0 {
@@ -524,7 +524,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
         // A resource object: the whole buffer mapped.
         let range: [u64; 2] = [0, u64::from(bytes)];
         let map: extern "system" fn(usize, u32, *const u64, usize) -> i32 =
-            std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x40));
+            std::mem::transmute(larp_hle::native::method(resource, 0x40));
         let hr = map(resource, get::<u32>(lock + 0x38), range.as_ptr(), lock);
         a.check(hr);
         if hr < 0 {
