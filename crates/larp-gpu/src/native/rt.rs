@@ -163,8 +163,7 @@
 //! flag of the pipeline for programs of 6.5 to 6.8
 //! (`RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`). So every program
 //! that traces has to opt in with the first micromap, but none has to be
-//! compiled for 6.9. Whether the Agility SDK in use has that flag was not
-//! looked up.
+//! compiled for 6.9. The Agility SDK in use has that flag (`super::omm`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
