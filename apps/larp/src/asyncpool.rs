@@ -6,7 +6,7 @@
 //! layouts: enough for its five threads. Eight have a context for graphics
 //! each, which with the render thread's are nine, and share the three that are
 //! left for compute. A context is begun and closed with every task
-//! (`043C4370`), so it is nobody's between two tasks.
+//! (`043C4370`, `crate::task`), so it is nobody's between two tasks.
 //!
 //! Who gets one:
 //! - A phase that is known to use it ([`USES`], from `LARP_ASYNC_LOG`) has it
@@ -30,6 +30,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::compute::{engine, get, put};
+use crate::task::{self, COMPUTE, GRAPHICS};
 
 /// The phases that recorded compute work in one run: street, water, night
 /// and rain, 45 seconds each. (83 to 89: one function, the culling of instances.)
@@ -39,38 +40,50 @@ const USES: [u32; 11] = [1, 11, 17, 58, 78, 82, 83, 84, 85, 88, 89];
 const PLACES: usize = 12;
 const RENDER: usize = 1;
 
-/// In the thread's block: the context for graphics, the one for compute.
-const GRAPHICS: usize = 0x12A8;
-const COMPUTE: usize = 0x1108;
 /// A compute context's bytes, and more than any of its fields lies at.
 const BYTES: usize = 0x4_8000;
 
 /// `make(description)`: a compute context.
 const MAKE: usize = 0x591_89E0;
-/// What the engine does with a task's compute context, in `043C4370`.
-const MARK: usize = 0x4FA_9340;
-const LISTEN: usize = 0x55C_11F0;
-const BEGIN: usize = 0x4E8_9C50;
-const NAME: usize = 0x55C_C020;
-const CLOSE: usize = 0x4FB_3AB0;
-const UNLISTEN: usize = 0x4E3_7260;
-/// Who listens to it (begin, end), and the object that numbers the phases.
-const LISTENERS: [usize; 2] = [0x9C3_B790, 0x9C3_B7A0];
-const PHASES: usize = 0x9C3_B740;
-
-/// `call 043C3890(phase)` in `043C4370`: the phase's own code.
-const RUN: usize = 0x43C_458C;
-const RUN_CALL: [u8; 5] = [0xE8, 0xFF, 0xF2, 0xFF, 0xFF];
+/// `run(phase)`: the phase's own code.
 const PHASE: usize = 0x43C_3890;
-/// `mov cl, [async compute is on]` where the recording threads are made: each
-/// gets a compute context of its own by it.
-const GIVEN: usize = 0x43C_390A;
-const GIVEN_OLD: [u8; 6] = [0x8A, 0x0D, 0x49, 0x00, 0x58, 0x06];
-/// mov cl, 0; nop
-const GIVEN_NEW: [u8; 6] = [0xB1, 0x00, 0x66, 0x0F, 0x1F, 0x00];
-/// `mov eax, 0DE4Fh`: the features on at the start.
-const FEATURES: usize = 0x1CA_31F0;
-const FEATURES_OLD: [u8; 5] = [0xB8, 0x4F, 0xDE, 0x00, 0x00];
+
+/// Makes the recording threads, each with a compute context of its own if
+/// async compute is on ([`ON`]). Four pushes.
+const THREADS: usize = 0x43C_38A0;
+const THREADS_ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+static THREADS_MADE: AtomicUsize = AtomicUsize::new(0);
+const ON: usize = 0xA94_3959;
+
+/// Sets the features that are on ([`FEATURES`]) at the start: the whole
+/// function's `mov eax, 0DE4Fh` and the first of its two stores.
+const FEATURES_SET: usize = 0x1CA_31F0;
+const FEATURES_ENTRY: [u8; 11] = [0xB8, 0x4F, 0xDE, 0, 0, 0x89, 0x05, 0xE5, 0x5D, 0xA1, 0x05];
+const FEATURES: [usize; 2] = [0x76B_8FE0, 0x76B_8FE4];
+const TITLES_FEATURES: u32 = 0xDE4F;
+
+/// In place of the maker of the recording threads, which gets no compute
+/// contexts for them: those there is room for are shared. (What the title says
+/// of async compute is off as long as this runs, as the threads begin: before
+/// any frame.)
+extern "system" fn threads_made(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the function as it was, and the title's byte, which it reads.
+    unsafe {
+        let original: extern "system" fn(usize, usize, usize, usize) -> u64 = std::mem::transmute(THREADS_MADE.load(Relaxed));
+        let on = get::<u8>(engine(ON));
+        put(engine(ON), 0u8);
+        let result = original(a, b, c, d);
+        put(engine(ON), on);
+        result
+    }
+}
+
+/// In place of the title's setting of its features: those asked for.
+extern "system" fn features_set() {
+    let on = TITLES_FEATURES & setting().flatten().unwrap_or(u32::MAX);
+    // SAFETY: the title's two words.
+    FEATURES.into_iter().for_each(|at| unsafe { put(engine(at), on) });
+}
 
 /// What is asked for: none, or the features to leave on (all: the title's).
 fn asked(text: Option<&str>) -> Option<Option<u32>> {
@@ -181,6 +194,11 @@ fn take() -> usize {
     context
 }
 
+/// Whether contexts are shared: tasks are done by [`crate::task`] then.
+pub fn shares() -> bool {
+    GUARD.load(Relaxed) != 0
+}
+
 /// Runs a task of the recording threads, whose phase is `phase` (+0x1C its
 /// number), with the compute context it is to have: `given`, the title's, or
 /// one of those shared.
@@ -200,8 +218,8 @@ pub unsafe fn task(phase: usize, given: usize, run: impl FnOnce(usize) -> u64) -
     result
 }
 
-/// The phase's own code, in the engine's task.
-extern "system" fn phase(phase: usize) {
+/// The phase's own code, in a task ([`crate::task`]).
+pub(crate) extern "system" fn phase(phase: usize) {
     // SAFETY: called as the engine calls its function, on a recording thread.
     unsafe {
         let original: extern "system" fn(usize) = std::mem::transmute(engine(PHASE));
@@ -230,24 +248,16 @@ unsafe fn begin(context: usize, number: u32) -> bool {
     unsafe {
         let block = crate::hooks::title_tls_block();
         put(block + COMPUTE, context);
-        let mark: extern "system" fn() = std::mem::transmute(engine(MARK));
+        let mark: extern "system" fn() = std::mem::transmute(engine(task::MARK_COMPUTE));
         mark();
         put(context + 0x20, get::<u64>(context + 0x20) | 1 << 40);
-        if get::<usize>(engine(LISTENERS[0])) != 0 {
-            let listen: extern "system" fn(usize) = std::mem::transmute(engine(LISTEN));
+        if get::<usize>(engine(task::LISTENERS[0][1])) != 0 {
+            let listen: extern "system" fn(usize) = std::mem::transmute(engine(task::LISTEN[1]));
             listen(context);
         }
-        let begin: extern "system" fn(usize, usize) = std::mem::transmute(engine(BEGIN));
+        let begin: extern "system" fn(usize, usize) = std::mem::transmute(engine(task::BEGIN_COMPUTE));
         begin(context, get(get::<usize>(block + GRAPHICS) + 0x1_2198));
-        let name: extern "system" fn(usize, u32, u8) -> u32 = std::mem::transmute(engine(NAME));
-        let name = name(get(get::<usize>(engine(PHASES)) + 0x500), number, 1) as u8;
-        if name == 0xFF {
-            return false;
-        }
-        let names = get::<u8>(context + 0x1_2294).wrapping_add(1);
-        put(context + 0x1_2294, names);
-        put(context + usize::from(names) + 0x1_2290, name);
-        true
+        task::mark(context, task::name(number, true))
     }
 }
 
@@ -255,12 +265,12 @@ unsafe fn end(context: usize, named: bool) {
     // SAFETY: as in `begin`.
     unsafe {
         if named {
-            put(context + 0x1_2294, get::<u8>(context + 0x1_2294).wrapping_sub(1));
+            task::unmark(context);
         }
-        let close: extern "system" fn(usize) = std::mem::transmute(engine(CLOSE));
+        let close: extern "system" fn(usize) = std::mem::transmute(engine(task::CLOSE_COMPUTE));
         close(context);
-        if get::<usize>(engine(LISTENERS[1])) != 0 {
-            let unlisten: extern "system" fn(usize) = std::mem::transmute(engine(UNLISTEN));
+        if get::<usize>(engine(task::LISTENERS[1][1])) != 0 {
+            let unlisten: extern "system" fn(usize) = std::mem::transmute(engine(task::UNLISTEN));
             unlisten(context);
         }
     }
@@ -362,12 +372,11 @@ pub unsafe fn place(base: usize, threads: usize) -> Result<usize, String> {
     let failed = |what: &str, e: larp_loader::DetourError| format!("{what}: {e}");
     // SAFETY: offsets of this exact image, whose bytes are compared first.
     unsafe {
-        larp_loader::call_site(base + RUN, &RUN_CALL, phase as *const () as usize).map_err(|e| failed("the phases' call", e))?;
-        larp_loader::patch(base + GIVEN, &GIVEN_OLD, &GIVEN_NEW).map_err(|e| failed("the threads' own contexts", e))?;
-        if let Some(features) = features {
-            let mut new = FEATURES_OLD;
-            new[1..].copy_from_slice(&(features & 0xDE4F).to_le_bytes());
-            larp_loader::patch(base + FEATURES, &FEATURES_OLD, &new).map_err(|e| failed("the features", e))?;
+        larp_loader::detour(base + THREADS, &THREADS_ENTRY, &[], threads_made as *const () as usize, &THREADS_MADE)
+            .map_err(|e| failed("the threads' own contexts", e))?;
+        if features.is_some() {
+            larp_loader::replace(base + FEATURES_SET, &FEATURES_ENTRY, features_set as *const () as usize)
+                .map_err(|e| failed("the features", e))?;
         }
     }
     let guard = guard();

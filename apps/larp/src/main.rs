@@ -39,6 +39,7 @@ mod shader;
 mod submit;
 mod subrender;
 mod targets;
+mod task;
 mod textures;
 mod shader_manifest;
 mod translate;

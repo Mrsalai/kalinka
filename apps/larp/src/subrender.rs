@@ -672,7 +672,6 @@ mod tests {
         assert_eq!(target_of(SITE_WAKE), 0x0000_5930);
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
-        assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
         assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
@@ -1892,7 +1891,10 @@ unsafe fn verify_call_sites(base: usize, sites: &[CallSitePatch]) -> Result<(), 
 const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva: 0x43C_3B41, expected: [0xE8, 0xFA, 0x7A, 0xAD, 0x00] };
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
-const SITE_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_task", rva: 0x43C_430F, expected: [0xE8, 0x5C, 0x00, 0x00, 0x00] };
+/// `subrender_exec_task(task, graphics context, compute context)`, which the
+/// worker loop alone calls. Four pushes.
+const EXEC_TASK: (usize, &[u8]) = (0x43C_4370, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]);
+static EXEC_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 const FREE_PHASE_RVA: usize = 0x04EA_5B20;
 const FREE_PHASE_ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
@@ -4593,7 +4595,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
     (light, p11)
 }
 
-/// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
+/// In place of `0x43c4370` (`subrender_exec_task`), so the
 /// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
 /// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
@@ -4666,10 +4668,17 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
 
-    // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
-    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
-    // SAFETY: as above; `[task]` is the phase object.
+    // SAFETY: the function as it was, or ours in its place, with its arguments;
+    // `[task]` is the phase object.
     let res = unsafe {
+        let exec = |task: usize, graphics: usize, compute: usize| {
+            if crate::asyncpool::shares() {
+                crate::task::run(task, graphics, compute);
+                return 0;
+            }
+            let original: extern "system" fn(usize, usize, usize) -> u64 = std::mem::transmute(EXEC_ORIGINAL.load(Ordering::Acquire));
+            original(task, graphics, compute)
+        };
         let phase = if task == 0 { 0 } else { (task as *const usize).read() };
         crate::asyncpool::task(phase, async_ctx, |compute| {
             crate::asyncuse::task(base, phase, compute, || exec(task, gctx, compute))
@@ -4774,7 +4783,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled()
+        || crate::asyncpool::shares();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4808,7 +4818,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     // is placed whole or not at all (`install_sites`).
     unsafe {
         // 1. Exec wrapper (feeds live EMA, thread priority boosts, and split TLS roles).
-        let exec_ok = match install_sites(base, &[(SITE_EXEC, call(lpt_exec_task as *const () as usize))]) {
+        let (at, entry) = EXEC_TASK;
+        let exec_ok = match larp_loader::detour(base + at, entry, &[], lpt_exec_task as *const () as usize, &EXEC_ORIGINAL) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("subrender LPT: exec hook not placed, disabling LPT/boosts/splits: {e}");

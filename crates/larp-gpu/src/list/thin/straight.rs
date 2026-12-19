@@ -1,5 +1,5 @@
 //! Lists the engine's thread records straight into the host's
-//! (`LARP_NATIVE_LIST=1`): each call makes its host commands where it is made,
+//! (`LARP_NATIVE_LIST=1`, or `words`): each call makes its host commands where it is made,
 //! on a list of ours, with nothing written down to be translated after.
 //!
 //! One thread records a list, so its order is the calls'. A call goes to the
@@ -40,13 +40,17 @@ pub(super) fn on() -> bool {
     if HERE.get() {
         return true;
     }
-    way() == Way::Straight
+    matches!(way(), Way::Straight | Way::Words)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
     Off,
     Straight,
+    /// As that, with each call written as words first and run from them at
+    /// once: the translator's own work, done where the call is made. A fault
+    /// there as well is of the time, not of the calls made directly.
+    Words,
     /// Lists are written down and translated; what is worked out at a call of
     /// barriers is held against what comes of it there.
     Check,
@@ -58,6 +62,10 @@ fn way() -> Way {
         Ok("1") => {
             tracing::info!("native lists: the engine's threads record the host's lists straight");
             Way::Straight
+        }
+        Ok("words") => {
+            tracing::info!("native lists: the engine's threads record the host's lists straight, each call from its words");
+            Way::Words
         }
         Ok("check") => {
             tracing::info!("native lists: barriers are worked out at the call too, and compared");
@@ -96,7 +104,7 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The title begins a frame: a line for the log every thirty seconds.
 pub(crate) fn frame() {
     static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
-    if way() != Way::Straight {
+    if !matches!(way(), Way::Straight | Way::Words) {
         return;
     }
     let mut last = held(&LAST);
@@ -189,7 +197,7 @@ impl Front {
     #[inline]
     pub(super) fn direct(&mut self, work: bool) -> Option<This> {
         let s = self.straight.as_ref()?;
-        if self.closed || REWRITING.get() || (!work && s.back == 0) {
+        if self.closed || REWRITING.get() || (!work && s.back == 0) || way() == Way::Words {
             return None;
         }
         self.has_work |= work;

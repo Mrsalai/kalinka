@@ -13,7 +13,7 @@
 //!
 //! `=check` runs the engine's and compares what the device was told.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
 use larp_hle::native::frameviews::{self, Bytes, Made, Mode};
 
@@ -32,9 +32,10 @@ const CHANGED: usize = 0x1_2760;
 
 const ALLOCATE: usize = 0x4D9_F3E0;
 const COPY: usize = 0x5F4_0560;
-/// The alignment in the two senders' calls for memory, which the layer makes
-/// larger (`Hooks::constant_alignments`): behind two bytes of instruction.
-const ALIGNED: [usize; 2] = [0x4D9_F223 + 2, 0x4D9_F530 + 2];
+/// Where the two senders set the alignment of the memory they ask for, which
+/// the layer makes larger (`crate::hooks::constant_uploads`), and what it is.
+const ALIGNED: [usize; 2] = [0x4D9_F223, 0x4D9_F530];
+static ALIGNMENT: [AtomicU32; 2] = [const { AtomicU32::new(0x10) }; 2];
 /// `hold(context, number, address, 0)`: the memory a slot keeps.
 const HOLD: [usize; 2] = [0x4430, 0x6B10];
 /// The frame's memory: its first byte for the CPU and for the card.
@@ -83,7 +84,7 @@ unsafe fn send(which: usize, holder: usize, number: usize, from: usize, bytes: u
         let allocate: extern "system" fn(usize, u32, u32) -> usize = std::mem::transmute(engine(ALLOCATE));
         let copy: extern "system" fn(usize, usize, usize) -> usize = std::mem::transmute(engine(COPY));
         let hold: extern "system" fn(usize, usize, usize, u32) -> u64 = std::mem::transmute(engine(HOLD[which]));
-        let at = allocate(holder - HOLDER, bytes as u32, get(engine(ALIGNED[which])));
+        let at = allocate(holder - HOLDER, bytes as u32, ALIGNMENT[which].load(Relaxed));
         copy(at, from, bytes);
         hold(holder - HOLDER, number, at, 0);
         at
@@ -256,6 +257,9 @@ pub fn install(hash: &str, base: usize) {
         return;
     }
     crate::compute::based(base);
+    for (at, alignment) in ALIGNED.into_iter().zip(&ALIGNMENT) {
+        alignment.store(crate::hooks::constant_alignment(at), Relaxed);
+    }
     let hooks: [(usize, &'static [u8], usize); 4] = [
         // push r15, r14, r13, r12
         (0x4D9_DCE0, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], on_buffer as *const () as usize),
@@ -322,7 +326,10 @@ mod tests {
                 put(holder + 0x98, 0xFF00u32);
                 put(engine(CONVERTED), if dice.roll(2) == 0 { [pool as u64, 0x8000, 0x60_0000_0000] } else { [0; 3] });
                 for i in 0..2 {
-                    put(engine(ALIGNED[i]), [0x10u32, 0x100][dice.roll(2) as usize]);
+                    // (In the engine's code: behind two bytes of instruction.)
+                    let alignment = [0x10u32, 0x100][dice.roll(2) as usize];
+                    put(engine(ALIGNED[i] + 2), alignment);
+                    ALIGNMENT[i].store(alignment, Relaxed);
                 }
                 // (Numbers whose objects lie in the memory made here.)
                 let number = dice.roll(0x80);

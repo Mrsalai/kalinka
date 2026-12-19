@@ -910,8 +910,8 @@ pub fn way() -> Way {
 
 const RET: u8 = 0xC3;
 
-/// Code of `len` bytes that goes on at `to`: for a function too short to keep
-/// its start elsewhere.
+/// Code of `len` bytes that goes on at `to`.
+#[cfg(test)]
 fn jump(len: usize, to: usize) -> Vec<u8> {
     let mut code = vec![0x48, 0xB8]; // mov rax, to; jmp rax
     code.extend((to as u64).to_le_bytes());
@@ -935,10 +935,11 @@ pub fn install(hash: &str, base: usize) {
     let hooks = SITES.iter().map(|s| (s.at, s.entry, if check { s.compared } else { s.ours } as usize));
     let (whole, hooked): (Vec<_>, Vec<_>) = hooks.zip(&ORIGINAL).filter(|h| h.0.2 != 0).partition(|h| h.0.1.ends_with(&[RET]));
     crate::draws::replace(base, hooked.into_iter());
-    for ((at, old, ours), _) in whole {
+    // (Too short for its start to be kept elsewhere; nothing asks for it.)
+    for ((at, entry, ours), _) in whole {
         // SAFETY: a whole function of this exact image, compared first; no
         // title code runs yet.
-        match unsafe { larp_loader::patch(base + at, old, &jump(old.len(), ours)) } {
+        match unsafe { larp_loader::replace(base + at, entry, ours) } {
             Ok(()) => tracing::info!("native seam: title+{at:#x} is replaced"),
             Err(e) => tracing::error!("native seam: title+{at:#x} not replaced: {e}"),
         }
@@ -947,7 +948,7 @@ pub fn install(hash: &str, base: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::enginetest::{BASE, Dice, World, image, same};
 
@@ -969,10 +970,10 @@ mod tests {
         std::hint::black_box(|| TOLD.with_borrow_mut(|t| t.push(told)))();
         storage(before);
     }
-    static REAL: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static REAL: AtomicUsize = AtomicUsize::new(0);
     /// Gives the thread the storage array at `to`; the one it had.
     #[inline(never)]
-    fn storage(to: usize) -> usize {
+    pub(crate) fn storage(to: usize) -> usize {
         let was: usize;
         // SAFETY: the pointer to the calling thread's storage array, which is
         // the thread's own or a copy with the first block ours.
@@ -1226,7 +1227,7 @@ mod tests {
     }
 
     /// Puts a function of ours in place of one of the image's; what was there.
-    unsafe fn instead(at: usize, f: *const ()) -> (usize, [u8; 12]) {
+    pub(crate) unsafe fn instead(at: usize, f: *const ()) -> (usize, [u8; 12]) {
         // SAFETY: code of the image laid out here, which may be written.
         unsafe {
             let old = get::<[u8; 12]>(engine(at));

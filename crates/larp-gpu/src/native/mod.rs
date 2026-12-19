@@ -63,7 +63,10 @@ pub unsafe fn method(object: usize, at: usize) -> usize {
             .or_else(|| crate::device::own_method(table, at / 8))
             .or_else(|| crate::resource::own_method(table, at / 8))
             .or_else(|| crate::fence::own_method(table, at / 8));
-        own.unwrap_or_else(|| table.add(at / 8).read()) as usize
+        match own {
+            Some(own) => crate::callmap::behind(own as usize),
+            None => table.add(at / 8).read() as usize,
+        }
     }
 }
 

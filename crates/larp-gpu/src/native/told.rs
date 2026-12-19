@@ -101,7 +101,7 @@ pub fn listen(run: impl FnOnce()) -> Vec<Told> {
 /// The device's methods say here what they are told.
 #[inline]
 pub(crate) fn heard(told: impl FnOnce() -> Told) {
-    if LISTENED.load(Relaxed) {
+    if LISTENED.load(Relaxed) && !super::frameviews::describes() {
         HEARD.with_borrow_mut(|h| if let Some(h) = h { h.push(told()) });
     }
 }
