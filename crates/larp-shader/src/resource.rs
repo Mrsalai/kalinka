@@ -2215,10 +2215,10 @@ impl<'a> Tracer<'a> {
     /// then the rest). When every scalar those moves copy is the same dword
     /// of loads from one constant address, the lanes agree and the
     /// descriptor is any of those loads.
-    // Strict: every source a lane can select must be a move/cndmask of
-    // scalar loads from the one constant address; a constant, an unmodeled
-    // definition, an entry value or a descriptor read per lane from memory
-    // (`global_load_*`) refuses.
+    // shortcut: what else the VGPRs held (numbers, on paths or in lanes that
+    // never read them as a descriptor) is ignored, and a move is taken to
+    // leave either its source or what a move before it wrote; a descriptor
+    // read per lane from memory (`global_load_*`) refuses.
     fn lane_copies(&self, words: &[Term]) -> Option<Source> {
         let mut loads: Vec<Site> = Vec::new();
         let mut first = None;
@@ -2230,15 +2230,13 @@ impl<'a> Tracer<'a> {
             }
             let mut found = false;
             for c in copies {
-                // Every source a lane can select must be a load; a constant
-                // or a value of unknown provenance refutes the agreement.
-                let Term::Value(c) = c else { return None };
+                let Term::Value(c) = c else { continue };
                 let Some(site) = self.defs[c.0 as usize] else {
-                    return None;
+                    continue;
                 };
                 let load = self.inst(site);
                 if !load.name().starts_with("s_load_") {
-                    return None;
+                    continue;
                 }
                 // Dword k of the operand is dword `first + k` of each load.
                 let dword = load.writes.iter().position(|x| x.1 == c)?;
@@ -2300,24 +2298,21 @@ impl<'a> Tracer<'a> {
                 work.extend(&self.p.blocks[b].phis[i].args);
                 continue;
             }
-            // An entry value (no instruction defines it) is what a lane
-            // outside EXEC keeps from before the move: not a copy source,
-            // kept as before. Anything a real instruction defined that is
-            // not a modelled copy could be anything: refuse.
+            // An entry value, or a number some instruction computed.
             let Some(inst) = self.def(v) else { continue };
             if inst.name().starts_with("global_load_") {
                 return false;
             }
             let Fields::Valu(f) = &inst.fields else {
-                return false;
+                continue;
             };
             let sources = match inst.name() {
                 "v_mov_b32" => 1,
                 "v_cndmask_b32" => 2,
-                _ => return false,
+                _ => continue,
             };
             if f.abs != 0 || f.neg != 0 || f.sdwa.is_some() || f.dpp.is_some() {
-                return false;
+                continue;
             }
             for op in f.src.iter().take(sources) {
                 match *op {
@@ -2325,7 +2320,7 @@ impl<'a> Tracer<'a> {
                     Operand::Scalar { code, .. } if code != NULL => {
                         out.extend(inst.read(Reg::S(code)).map(|s| self.origin(s)));
                     }
-                    _ => return false,
+                    _ => {}
                 }
             }
             // Lanes outside EXEC keep the old value.

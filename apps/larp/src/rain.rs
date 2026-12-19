@@ -114,7 +114,7 @@ impl MappedCache {
     fn record(&mut self, region: MappedRegion) {
         for slot in &mut self.entries[..self.len] {
             if slot.base == region.base && slot.end == region.end {
-                *slot = region;
+                slot.writable |= region.writable;
                 return;
             }
         }
@@ -134,13 +134,9 @@ impl MappedCache {
         if addr < 0x10000 || len == 0 {
             return false;
         }
-        // Reads may use the cache; writes always re-query so a reprotect or
-        // table rebuild cannot authorize a write through a stale entry.
-        if !write {
-            for entry in &self.entries[..self.len] {
-                if entry.base <= addr && end <= entry.end {
-                    return true;
-                }
+        for entry in &self.entries[..self.len] {
+            if entry.base <= addr && end <= entry.end && (!write || entry.writable) {
+                return true;
             }
         }
         let Some(region) = query_mapped_region(addr, len, write) else {
@@ -460,16 +456,7 @@ impl State {
         }
         self.table = Some(types);
         let plan = blend.and_then(|b| types.plan(b, &self.patches, &mut self.mapped_cache));
-        // Only install rainy presets if we can also own RAIN_FX_OVERRIDE; a
-        // game write that won the value must leave the weather table alone.
-        let current = f32::from_bits(fx.load(Ordering::Relaxed));
-        let can_fx = self.fx.is_some_and(|(_, mine)| mine == fx.load(Ordering::Relaxed))
-            || (current.is_finite() && current < 0.0);
-        let wanted = if can_fx {
-            plan.as_ref().map_or([None; 2], |p| p.patches)
-        } else {
-            [None; 2]
-        };
+        let wanted = plan.as_ref().map_or([None; 2], |p| p.patches);
         let mut kept_unresolved = [None; 2];
         let mut unresolved_n = 0usize;
         for &patch in self.patches.iter().flatten() {

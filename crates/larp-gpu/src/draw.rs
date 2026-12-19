@@ -13165,7 +13165,7 @@ impl State {
                     let rect_bytes = rects.checked_mul(3)?.checked_mul(stride)?;
                     Some((from, end, rect_bytes))
                 });
-            let Some((from, end, rect_bytes)) = checked else {
+            let Some((from, end_bytes, rect_bytes)) = checked else {
                 once!(slot, "rectangles: vertex range overflows, not drawn");
                 return false;
             };
@@ -13174,7 +13174,7 @@ impl State {
             };
             if v.address == 0
                 || stride == 0
-                || end > u64::from(v.size)
+                || end_bytes > u64::from(v.size)
                 || crate::shadow::find(from, rect_bytes).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");

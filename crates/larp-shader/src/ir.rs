@@ -2522,9 +2522,6 @@ fn writes_scc(encoding: gfx10::Encoding, name: &str) -> bool {
                         | "bcnt0"
                         | "bcnt1"
                         | "quadmask"
-                        | "ff0"
-                        | "ff1"
-                        | "flbit"
                         | "abs"
                 )
         }

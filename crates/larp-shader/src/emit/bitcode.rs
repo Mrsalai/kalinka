@@ -2237,7 +2237,7 @@ impl Module {
         for (name, nodes) in &self.named {
             w.record_bytes(4, &[], name.as_bytes());
             r.clear();
-            r.extend(nodes.iter().map(|m| u64::from(m.0) + 1));
+            r.extend(nodes.iter().map(|m| u64::from(m.0)));
             w.record(10, &r);
         }
         w.exit();
