@@ -20,6 +20,8 @@
 pub(crate) mod address;
 pub(crate) mod args;
 pub(crate) mod needs;
+pub mod texture;
+pub mod view;
 
 /// What the engine's dispatches become.
 pub mod compute {
@@ -126,6 +128,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 pub(crate) fn report() {
     needs::report();
     args::report();
+    view::report();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if level() == 0 {
         return;

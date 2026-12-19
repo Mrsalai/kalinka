@@ -1979,6 +1979,14 @@ impl HostHeap {
         }
     }
 
+    /// The words of the record title slot `index` is made of (0: of none now)
+    /// and the host resource it shows, to compare.
+    pub(crate) fn made_of(&self, index: u32) -> (u64, usize) {
+        use std::sync::atomic::Ordering::Acquire;
+        let made = self.made_ready.get(index as usize).map_or(0, |k| k.load(Acquire));
+        (made, self.kept_raw.get(index as usize).map_or(0, |k| k.0.load(Acquire)))
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())

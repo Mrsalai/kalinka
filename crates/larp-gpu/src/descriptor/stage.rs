@@ -1852,6 +1852,14 @@ impl Taken {
         }
     }
 
+    /// The host resource it shows, to compare; 0: of per-frame memory.
+    pub(crate) fn shown(&self) -> usize {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).staged.resource.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize),
+            Shows::Framed(_) => 0,
+        }
+    }
+
     pub(crate) fn view(&self) -> &View {
         match &self.shows {
             Shows::Kept(k) => &live_ref(*k).view,
