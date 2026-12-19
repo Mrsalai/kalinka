@@ -170,6 +170,9 @@ pub(crate) struct HostPolicy {
     pub pipeline_worker_cap: Option<usize>,
     pub probe_large_heap: bool,
     pub radeon_descriptor_holds: bool,
+    /// The driver's background compiler swaps the shaders of a pipeline that
+    /// is being bound ([`swaps_bound_shaders`]): told to do no such work.
+    pub no_background_work: bool,
     pub cbv_stride_word: bool,
     pub tiles_after_copies: bool,
     pub tiled_alias_allowed: bool,
@@ -197,11 +200,8 @@ impl HostPolicy {
         let amd = vendor == Vendor::Amd;
         let native_nvidia = vendor == Vendor::Nvidia && !wine;
         let nvidia_wine = vendor == Vendor::Nvidia && wine;
-        let driver_version = if !wine && family == GpuFamily::NvidiaBlackwell {
-            umd()
-        } else {
-            None
-        };
+        let version = if native_nvidia { umd() } else { None };
+        let driver_version = version.filter(|_| family == GpuFamily::NvidiaBlackwell);
         // VGLALALA #1161, vodka-rdna #27 and v1.3.0 (#41, #47). The breakable-glass
         // prepass can hang or crash amdxc64 on RDNA 2 and 4. Resolve the override
         // once for both offline preparation and live creation, even with cached blobs.
@@ -240,6 +240,7 @@ impl HostPolicy {
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
             radeon_descriptor_holds: amd
                 || setting("LARP_DESCRIPTOR_HOLDS").is_some_and(|v| v.trim() == "1"),
+            no_background_work: swaps_bound_shaders(version),
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
             tiled_alias_allowed,
@@ -295,6 +296,7 @@ impl HostPolicy {
             (self.compiler_guard, "compiler-guard"),
             (!self.probe_large_heap, "portable-heap"),
             (self.radeon_descriptor_holds, "descriptor-holds"),
+            (self.no_background_work, "no-background-work"),
             (self.cbv_stride_word, "cbv-stride"),
             (self.tiles_after_copies, "tiles-after-copies"),
             (self.tiled_alias_allowed, "tiled-alias-allowed"),
@@ -559,18 +561,43 @@ fn blackwell(name: &str) -> bool {
             }))
 }
 
+/// NVIDIA's number for a driver, without its point.
+/// DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
+fn nvidia_number(version: u64) -> Option<u32> {
+    let build = ((version >> 16) & 0xffff) as u32;
+    let revision = (version & 0xffff) as u32;
+    (revision < 10_000).then_some((build % 10) * 10_000 + revision)
+}
+
 fn affected_shadow_driver(umd: Option<u64>) -> bool {
-    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
-    umd.is_some_and(|version| {
-        let build = ((version >> 16) & 0xffff) as u32;
-        let revision = (version & 0xffff) as u32;
-        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
-    })
+    umd.and_then(nvidia_number).is_some_and(|n| (61600..62100).contains(&n))
+}
+
+/// Whether the driver ends the process in `SetPipelineState`, seen in one
+/// caught stop with 621.47: of the six shaders of a pipeline that was alive
+/// and ours, one in the driver's second set, which its background compiler
+/// makes, had been taken apart already (a call of a method that is not there
+/// any more, `abort`, 0xC0000409), with the compiler's threads at work.
+fn swaps_bound_shaders(umd: Option<u64>) -> bool {
+    umd.and_then(nvidia_number) == Some(62147)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_driver_that_was_caught_does_no_background_work() {
+        let version = |build: u64, revision: u64| Some(32 << 48 | build << 16 | revision);
+        assert!(swaps_bound_shaders(version(16, 2147)));
+        for other in [None, version(16, 2146), version(16, 2148), version(16, 1742), version(15, 2147)] {
+            assert!(!swaps_bound_shaders(other), "{other:x?}");
+        }
+        for (pci, wine, expected) in [(NVIDIA, false, true), (NVIDIA, true, false), (AMD, false, false)] {
+            let p = HostPolicy::detect(Vendor::from(pci), 0x2684, "", wine, || version(16, 2147), |_| Err(VarError::NotPresent));
+            assert_eq!(p.no_background_work, expected);
+        }
+    }
 
     #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {
@@ -657,7 +684,7 @@ mod tests {
             "RTX 500",
             "RTX 50000",
         ] {
-            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
+            assert!(!needs_shadow_od(0x10de, false, other, || Some(umd(1692))), "{other}");
         }
         for model in [
             "RTX 5060 Ti",

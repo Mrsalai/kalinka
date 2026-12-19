@@ -2528,8 +2528,11 @@ pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
 }
 
-fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
+/// `no_work`: the driver is not to be left to itself
+/// (`crate::vendor`, `no_background_work`) unless the setting says so.
+fn parse_bg_mode(value: &str, no_work: bool) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     match value.trim() {
+        "" if no_work => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
         "" | "default" => None,
         "allowed" => Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED),
         "no-work" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
@@ -2546,12 +2549,22 @@ pub(crate) fn apply_background_mode(host: &Host) {
     static APPLY: std::sync::Once = std::sync::Once::new();
     APPLY.call_once(|| {
         let value = std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default();
-        let Some(mode) = parse_bg_mode(&value) else { return };
+        let guards = value.trim().is_empty() && crate::vendor::policy().no_background_work;
+        let Some(mode) = parse_bg_mode(&value, guards) else { return };
         let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
             // SAFETY: a live device, no completion event or output pointer.
             unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
         });
         match result {
+            Ok(()) if guards => tracing::info!(
+                "driver: its background compiler is off, as with this version it can end the process while a pipeline is \
+                 bound (LARP_D3D12_BG_MODE=default leaves it on)"
+            ),
+            Err(error) if guards => tracing::warn!(
+                %error,
+                "driver: with this version its background compiler can end the process while a pipeline is bound. It can \
+                 only be turned off with Windows' Developer Mode on; another driver version may do as well"
+            ),
             Ok(()) => tracing::info!(mode = %value, "D3D12 background processing mode applied"),
             Err(error) => tracing::info!(
                 mode = %value,
@@ -2566,11 +2579,32 @@ pub(crate) fn apply_background_mode(host: &Host) {
 #[test]
 fn bg_mode_only_overrides_the_driver_for_explicit_modes() {
     for value in ["", "default", "invalid"] {
-        assert_eq!(parse_bg_mode(value), None);
+        assert_eq!(parse_bg_mode(value, false), None);
     }
-    assert_eq!(parse_bg_mode("allowed"), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
-    assert_eq!(parse_bg_mode("no-work"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
-    assert_eq!(parse_bg_mode("no-profiling"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+    assert_eq!(parse_bg_mode("", true), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+    assert_eq!(parse_bg_mode("default", true), None);
+    assert_eq!(parse_bg_mode("allowed", true), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
+    assert_eq!(parse_bg_mode("no-work", false), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+    assert_eq!(parse_bg_mode("no-profiling", false), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+}
+
+#[test]
+#[ignore = "needs a D3D12 device and Windows' Developer Mode"]
+fn the_drivers_background_compiler_can_be_turned_off() {
+    let mut device: Option<ID3D12Device6> = None;
+    // SAFETY: a device of this test's own; no event or output.
+    unsafe {
+        D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+        device
+            .unwrap()
+            .SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            )
+            .expect("allowed");
+    }
 }
 
 /// Called before starting title code, after the usual upscaler probes.
