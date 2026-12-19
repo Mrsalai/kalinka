@@ -128,6 +128,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 pub(crate) fn report() {
     needs::report();
     args::report();
+    view::report();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if level() == 0 {
         return;
