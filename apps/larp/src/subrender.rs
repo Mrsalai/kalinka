@@ -3953,6 +3953,12 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     })
 }
 
+/// Where a split part goes on in the title: `rva`, which a rebuilt image has
+/// elsewhere.
+fn goes_on_at(rva: usize) -> usize {
+    larp_loader::rebuilt::to_new(LPT_BASE.load(Ordering::Relaxed) + rva)
+}
+
 /// Called by `larp_light_at_5120` (`0x15b5120: call 0x50ccb70`, right after
 /// depth copy + `UnlockRT(0x4fa7ab0)`, at exact RT-depth=0, crossing=0).
 /// In 4-way split mode, Part A1 (`role == 1`) jumps directly to Epilog.
@@ -3961,7 +3967,7 @@ extern "C" fn on_light_at_5120() -> usize {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(Cell::get) == 1 {
-        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        return goes_on_at(0x015B_6D84);
     }
     0
 }
@@ -3974,7 +3980,7 @@ extern "C" fn on_light_at_49() -> usize {
         return 0;
     }
     light_signal_part_a_done();
-    LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84
+    goes_on_at(0x015B_6D84)
 }
 
 /// Called by `larp_p11_at_58` (`0x1258b62: call 0x369a50`, Marker `0x58`).
@@ -4062,7 +4068,7 @@ extern "C" fn on_p11_at_6d() -> usize {
             let gctx = *((tls + 0x12A8) as *const usize);
             clear_p11_rt_active_flag(gctx);
         }
-        return LPT_BASE.load(Ordering::Relaxed) + P11_CLEANUP;
+        return goes_on_at(P11_CLEANUP);
     }
     0
 }
@@ -4080,7 +4086,7 @@ extern "C" fn on_light_at_63b4() -> usize {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
     if role == 2 {
         light_signal_part_b_done();
-        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        return goes_on_at(0x015B_6D84);
     }
     if role == 3 {
         light_wait_part_c();
