@@ -43,6 +43,21 @@ class OfflineTests(unittest.TestCase):
                          (x["verdict"], x["exitCode"], x["headlineDeltas"]), report["checks"][-2:])
         self.assertIn(x["reason"], [c["id"] for c in report["checks"]])
 
+    def test_artifact_uses_the_same_root_spelling_as_the_resolved_file(self):
+        # Exercise path expansion without requiring Windows short names on the host.
+        root = self.root / "private"
+        lane = root / "6"
+        lane.mkdir(parents=True)
+        evidence = lane / "evidence.json"
+        evidence.write_bytes(b"{}")
+        alias = lane / ".."
+        self.assertEqual(cmp.artifact(alias, evidence.resolve(), "A"),
+                         proof.reference(root, "6/evidence.json", "A"))
+        outside = self.root / "evidence.json"
+        outside.write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            cmp.artifact(alias, outside, "A")
+
     def test_self(self):
         a, b = self.pair()
         for path in (a, a.parent / "A/../A"):
