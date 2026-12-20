@@ -56,8 +56,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// size from address 0. 4 KiB isolates unrelated small writes within the same
+/// 64 KiB block so one pending copy does not cascade into neighboring ranges.
+const SPAN: usize = 4 << 10;
 
 /// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
 /// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
@@ -191,13 +192,53 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Cache-line-isolated mutex shard so concurrent non-overlapping WC memcpys
+/// never false-share on `WRITE_ORDER`.
+#[repr(align(64))]
+struct OrderShard(std::sync::Mutex<()>);
+
+/// Number of `WRITE_ORDER` shards (power of two; fits in a `u64` bitmask).
+const ORDER_SHARDS: usize = 64;
+
+/// Serializes the card-buffer memcpys of overlapping writes decided in place,
+/// in announcement order (P1, #5707), while letting disjoint [`SPAN`]-byte
+/// stripe ranges copy in parallel without stalling `FEED`. Each announcement
+/// maps its touched stripes to a `u64` shard mask and locks them in strictly
+/// ascending shard order while the feed's lock is still held, then releases
+/// them after the bytes land and drain; never the reverse order (the feed's
+/// lock is never acquired while this is held).
+static WRITE_ORDER: [OrderShard; ORDER_SHARDS] =
+    [const { OrderShard(std::sync::Mutex::new(())) }; ORDER_SHARDS];
+
+/// Bitmask of `WRITE_ORDER` shards touched by heap-relative half-open ranges
+/// `[from, to)`. Any two overlapping ranges share at least one stripe and
+/// therefore at least one bit.
+fn order_mask(ranges: impl Iterator<Item = (usize, usize)>) -> u64 {
+    let mut mask = 0u64;
+    for (from, to) in ranges {
+        if from >= to {
+            continue;
+        }
+        let first = from / SPAN;
+        let last = (to - 1) / SPAN;
+        if last - first >= ORDER_SHARDS - 1 {
+            return u64::MAX;
+        }
+        for s in first..=last {
+            mask |= 1u64 << (s & (ORDER_SHARDS - 1));
+        }
+        if mask == u64::MAX {
+            return u64::MAX;
+        }
+    }
+    mask
+}
+
+/// Guards for the `WRITE_ORDER` shards covering one announcement's in-place
+/// ranges, acquired in strictly ascending shard order.
+pub(super) struct WriteOrderGuard {
+    _guards: smallvec::SmallVec<[std::sync::MutexGuard<'static, ()>; 4]>,
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -336,11 +377,19 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// The card-buffer memcpy order of overlapping writes decided in place
+/// (P1, #5707): take while the feed's lock is still held, hold across the
+/// bytes landing and draining. Never acquire the feed's lock while this is
+/// held. `ranges` are heap-relative half-open byte intervals `[from, to)`.
+pub(super) fn write_order(ranges: impl Iterator<Item = (usize, usize)>) -> WriteOrderGuard {
+    let mut mask = order_mask(ranges);
+    let mut guards = smallvec::SmallVec::new();
+    while mask != 0 {
+        let shard = mask.trailing_zeros() as usize;
+        guards.push(WRITE_ORDER[shard].0.lock().unwrap_or_else(|e| e.into_inner()));
+        mask &= mask - 1;
+    }
+    WriteOrderGuard { _guards: guards }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -561,5 +610,70 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn four_kib_stripes_isolate_adjacent_small_writes_within_64k_block() {
+        assert_eq!(SPAN, 4 << 10);
+        let m = Marks::new(64 << 10);
+        m.sent([(0, (64 << 10) as u64)].into_iter(), 1);
+        // A pending copy in the first 4 KiB stripe must not poison the rest of
+        // the 64 KiB block.
+        m.queued(0, 128);
+        assert_eq!(m.check(0, 256, 1, 1), Verdict::CopyPending);
+        assert_eq!(m.check(SPAN, SPAN + 128, 1, 1), Verdict::InPlace);
+        assert_eq!(m.check(15 * SPAN, 15 * SPAN + 64, 1, 1), Verdict::InPlace);
+    }
+
+    #[test]
+    fn order_mask_shares_shard_on_any_overlap_and_separates_disjoint_stripes() {
+        let a = super::order_mask([(0, 128)].into_iter());
+        let b = super::order_mask([(SPAN, SPAN + 128)].into_iter());
+        assert_eq!(a & b, 0, "adjacent 4 KiB stripes map to distinct shards");
+        let straddle = super::order_mask([(SPAN - 16, SPAN + 16)].into_iter());
+        assert_ne!(straddle & a, 0);
+        assert_ne!(straddle & b, 0);
+        assert_eq!(straddle, a | b);
+        let full = super::order_mask([(0, super::ORDER_SHARDS * SPAN)].into_iter());
+        assert_eq!(full, u64::MAX);
+        assert_eq!(super::order_mask([(100, 100)].into_iter()), 0);
+    }
+
+    #[test]
+    fn striped_write_order_allows_parallel_disjoint_and_serializes_overlap() {
+        // Two disjoint stripes must enter their critical sections simultaneously.
+        let both_entered = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                let _g = super::write_order([(10 * SPAN, 10 * SPAN + 64)].into_iter());
+                both_entered.wait();
+            });
+            let t2 = s.spawn(|| {
+                let _g = super::write_order([(11 * SPAN, 11 * SPAN + 64)].into_iter());
+                both_entered.wait();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        // Two multi-stripe ranges sharing stripe 13 must serialize without deadlock.
+        let in_critical = std::sync::atomic::AtomicUsize::new(0);
+        let max_concurrent = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for range in [(12 * SPAN, 13 * SPAN + 32), (13 * SPAN + 16, 14 * SPAN + 16)] {
+                let in_critical = &in_critical;
+                let max_concurrent = &max_concurrent;
+                s.spawn(move || {
+                    for _ in 0..64 {
+                        let _g = super::write_order([range].into_iter());
+                        let now = in_critical.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        max_concurrent.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::yield_now();
+                        in_critical.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(max_concurrent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
