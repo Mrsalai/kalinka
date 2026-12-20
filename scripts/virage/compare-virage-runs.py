@@ -331,6 +331,11 @@ def delta(base, candidate, policy):
     result["descriptor"] = candidate["descriptor"]
     require(set(policy) == set(result) | {"seconds"} and all(type(x) in (int, float) and x >= 0
             for x in policy.values()), "invalid budget")
+    # Subtracting rounded times or rates can put an exact boundary just over
+    # budget (40 ms to 43.2 ms gives 8.000000000000007 percentage points).
+    for key in ("p95", "p99", "p999", "fpsDrop"):
+        if math.isclose(result[key], policy[key], rel_tol=0, abs_tol=1e-13):
+            result[key] = float(policy[key])
     return result
 
 

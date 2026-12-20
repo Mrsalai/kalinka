@@ -213,6 +213,34 @@ class OfflineTests(unittest.TestCase):
             changes = cmp.delta(base, candidate, policy)
             self.assertEqual([name for name in changes if changes[name] > policy[name]], [k])
 
+    def test_percentage_budget_boundaries(self):
+        policy = proof.read(cmp.POLICY)["routes"]["rain-day-night"]
+        base = dict(p95=40.0, p99=40.3, p999=40.3, fps=40.0, count50=0, count100=0,
+                    rtPeak=1, rtMedian=1, bindPeak=1, bindMedian=1, descriptor=10)
+        for key, limit in (("p95", 43.2), ("p99", 45.136), ("p999", 46.345), ("fpsDrop", 38.8)):
+            field = "fps" if key == "fpsDrop" else key
+            direction = -1 if field == "fps" else 1
+            with self.subTest(key=key):
+                below, exact, above = [
+                    cmp.delta(base, base | {field: limit + direction * offset}, policy)[key]
+                    for offset in (-0.000001, 0, 0.000001)
+                ]
+                self.assertLess(below, policy[key])
+                self.assertEqual(exact, policy[key])
+                self.assertGreater(above, policy[key])
+
+    def test_invalid_percentage_budgets(self):
+        policy = proof.read(cmp.POLICY)["routes"]["rain-day-night"]
+        base = dict(p95=40, p99=40, p999=40, fps=25, count50=0, count100=0,
+                    rtPeak=1, rtMedian=1, bindPeak=1, bindMedian=1, descriptor=10)
+        for key in ("p95", "p99", "p999", "fpsDrop"):
+            missing = policy.copy()
+            del missing[key]
+            for invalid in (missing, policy | {key: "bad"}):
+                with self.subTest(key=key, value=invalid.get(key)):
+                    with self.assertRaisesRegex(ValueError, "^invalid budget$"):
+                        cmp.delta(base, base, invalid)
+
     def compare_house_stalls(self, count):
         a = f.run(self.root / "A", 1, track="vodka-gate", house_stalls=1, extra_us=10000)
         b = f.run(self.root / "B", 2, "B", track="vodka-gate", house_stalls=count)
