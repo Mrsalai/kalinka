@@ -264,6 +264,8 @@ options! {
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("Overlays") {
+        "language" => row("Language",
+            "Display language for the F9 and F10 overlays. Takes effect immediately."),
         "panel_scale" => row("Performance overlay size",
             "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_position" => row("Performance overlay position",
@@ -434,16 +436,59 @@ options! {
 }
 
 pub(super) fn words(key: &str) -> Words {
-    if let Some(e) = entry(key) {
-        return e.words;
-    }
-    match definitions().find(|s| s.key == key) {
-        Some(s) => Words { label: s.label, about: s.about },
-        None => Words { label: "", about: "" },
+    let english = if let Some(e) = entry(key) {
+        e.words
+    } else {
+        match definitions().find(|s| s.key == key) {
+            Some(s) => Words { label: s.label, about: s.about },
+            None => Words { label: "", about: "" },
+        }
+    };
+    let alias = match key {
+        "lod_scale" => Some("object_detail_distance"),
+        "tex_lod_scale_global" => Some("texture_distance_all"),
+        "tex_lod_scale_mat_high" => Some("texture_distance_high_mat"),
+        "tex_lod_scale_mat_med" => Some("texture_distance_medium_mat"),
+        "tex_lod_scale_mat_low" => Some("texture_distance_low_mat"),
+        "tex_lod_scale_buildings" => Some("texture_distance_buildings"),
+        "tex_lod_scale_objects" => Some("texture_distance_objects"),
+        "tex_lod_scale_hd" => Some("texture_distance_hd_models"),
+        "tex_lod_scale_orphan_hd" => Some("texture_distance_lone_hd"),
+        "tex_lod_scale_lod" => Some("texture_distance_distant"),
+        "tex_lod_scale_slod1" => Some("texture_distance_far_1"),
+        "tex_lod_scale_slod2" => Some("texture_distance_far_2"),
+        "tex_lod_scale_slod3" => Some("texture_distance_far_3"),
+        "tex_lod_scale_slod4" => Some("texture_distance_far_4"),
+        "vehicle_max_texture_quality" => Some("vehicle_texture_limit"),
+        "ped_max_texture_quality" => Some("people_texture_limit"),
+        "ped_prop_max_texture_quality" => Some("people_props_texture_limit"),
+        "weapon_max_texture_quality" => Some("weapon_texture_limit"),
+        "max_tex_upgrades_per_frame" => Some("texture_upgrades_a_frame"),
+        "decoration_resolution_shift" => Some("decoration_texture_shift"),
+        "manual_mip_bias" => Some("texture_level_bias"),
+        _ => None,
+    };
+    let find = |part: &str| {
+        let lookup_key = |k: &str| {
+            let setting = format!("setting.{k}.{part}");
+            let legacy = format!("vsetting.{k}.{part}");
+            larp_core::i18n::lookup(&setting).or_else(|| larp_core::i18n::lookup(&legacy))
+        };
+        lookup_key(key).or_else(|| alias.and_then(lookup_key))
+    };
+    Words {
+        label: find("label").unwrap_or(english.label),
+        about: find("about").unwrap_or(english.about),
     }
 }
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
+    if key == "language" {
+        if text.eq_ignore_ascii_case("auto") {
+            return larp_core::i18n::text("menu.choice.auto").to_owned().into();
+        }
+        return larp_core::i18n::language_name(text).unwrap_or(text).to_owned().into();
+    }
     Cow::Borrowed(match (key, text) {
         ("panel_position", "top-left") => "Top left",
         ("panel_position", "top-right") => "Top right",

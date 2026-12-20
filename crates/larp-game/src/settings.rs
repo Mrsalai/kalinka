@@ -101,6 +101,9 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// Display language for the layer's overlays (`larp_core::i18n`): a
+    /// choice's value is an index into [`LANGUAGE_TAGS`], or -1 for auto.
+    Language,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -144,6 +147,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::StickSensitivity(_) => Some("100%"),
+            Target::Language => Some("auto"),
         }
     }
 
@@ -177,7 +181,8 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::Language => false,
         }
     }
 }
@@ -330,6 +335,8 @@ impl Setting {
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
             || (self.target == Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
+            || (self.target == Target::Language
+                && (value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("system")))
     }
 
     /// Omitted from F10 and its generated settings.ini template. The launcher can opt in.
@@ -366,6 +373,25 @@ macro_rules! numbers {
         &[$(c(stringify!($angle), $angle as f64)),+]
     };
 }
+
+/// The display languages `language` offers, in choice order: the catalogs
+/// in `locales/` (the first is English, the fallback).
+pub const LANGUAGE_TAGS: [&str; 11] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
+
+const LANGUAGES: &[Choice] = &[
+    c("auto", -1.0),
+    c("en", 0.0),
+    c("de", 1.0),
+    c("fr", 2.0),
+    c("pl", 3.0),
+    c("tr", 4.0),
+    c("zh-CN", 5.0),
+    c("zh-TW", 6.0),
+    c("es", 7.0),
+    c("pt-BR", 8.0),
+    c("ru", 9.0),
+    c("it", 10.0),
+];
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
@@ -463,6 +489,16 @@ const fn untested(
 /// the title's own menu starts from, and the filmic switch (no effect on
 /// the picture was measured).
 pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "language",
+        page: Page::Picture,
+        label: "Language",
+        about: "Display language for the F9 and F10 overlays. Takes effect immediately.",
+        target: Target::Language,
+        choices: LANGUAGES,
+        when: When::Now,
+        env: Some("LARP_LANGUAGE"),
+    },
     Setting {
         key: "resolution",
         page: Page::Picture,

@@ -284,6 +284,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // A language tag or its number; `auto`/`system` asks for the
+        // system's own language.
+        Target::Language => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+                Some(-1.0)
+            } else {
+                larp_core::i18n::language_tag(trimmed)
+                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
+                    .map(|c| c.value)
+            }
+        }
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
@@ -417,6 +429,20 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::Language => {
+            // Tests read the English strings and run in parallel in one
+            // process; the display language is switched in the app only.
+            #[cfg(not(test))]
+            {
+                let tag = match value {
+                    Some(v) if v >= 0.0 => larp_game::settings::LANGUAGE_TAGS.get(v as usize).copied(),
+                    _ => None,
+                };
+                larp_core::i18n::set_language(tag);
+            }
+            #[cfg(test)]
+            let _ = value;
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -462,6 +488,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::Language
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -896,7 +923,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::Language => None,
         }
     }
 }
@@ -942,7 +970,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::Language => {}
         }
     }
 }
