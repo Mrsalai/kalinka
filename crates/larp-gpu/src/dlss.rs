@@ -14,7 +14,8 @@
 //! only on a Series S; `apps/larp` detours its pick, after [`prepare`]
 //! or [`crate::fsr::prepare`] said one of the two is ready.
 //!
-//! Which upscaler answers (the title's own, DLSS or FSR), and at what part
+//! Which upscaler answers (the title's own, DLSS, FSR or XeSS; the default
+//! is resolved to one: [`resolve_upscaler`]), and at what part
 //! of the output size the title renders for DLSS or FSR, is asked for at any
 //! time ([`ask_upscaler`], [`ask_scale`]: the layer's settings) and taken up
 //! where the title takes up its own
@@ -125,11 +126,17 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// The upscaler asked for, as it can answer: the default is
+/// [`resolve_upscaler`]'s, else the title's own; one asked that is not
+/// ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    let upscaler = resolve_upscaler(asked, xess_first(), ready);
+    static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+    if asked == DEFAULT && SAID.swap(upscaler, Relaxed) != upscaler {
+        tracing::info!("upscaler: default chose {}", name(upscaler));
+    }
+    upscaler
 }
 
 /// The backend Auto would use with the runtimes already prepared for this run.
@@ -137,9 +144,20 @@ pub fn default_upscaler() -> u32 {
     evidence_upscaler(None, false)
 }
 
-fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
+/// Whether the default puts XeSS before FSR: on Intel's own cards.
+fn xess_first() -> bool {
+    crate::vendor::policy().default_prefers_xess()
+}
+
+/// The default is DLSS where it is available (NGX answers only on an NVIDIA
+/// RTX card with the DLSS runtime), else XeSS on an Intel card (`intel`),
+/// else FSR, else the title's own (TAAU).
+fn resolve_upscaler(requested: u32, intel: bool, available: impl Fn(u32) -> bool) -> u32 {
     match requested {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
+        DEFAULT => [DLSS, XESS, FSR]
+            .into_iter()
+            .find(|&u| (u != XESS || intel) && available(u))
+            .unwrap_or(OWN),
         u if available(u) => u,
         _ => OWN,
     }
@@ -147,12 +165,12 @@ fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
 
 #[test]
 fn evidence_resolves_auto_and_explicit_backends_like_play() {
-    assert_eq!(resolve_upscaler(DEFAULT, |_| true), DLSS);
-    assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR), FSR);
-    assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), OWN);
-    assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
-    assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
-    assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
+    assert_eq!(resolve_upscaler(DEFAULT, false, |_| true), DLSS);
+    assert_eq!(resolve_upscaler(DEFAULT, false, |u| u == FSR), FSR);
+    assert_eq!(resolve_upscaler(DEFAULT, false, |u| u == XESS), OWN);
+    assert_eq!(resolve_upscaler(DLSS, false, |u| u == FSR), OWN);
+    assert_eq!(resolve_upscaler(XESS, false, |u| u == XESS), XESS);
+    assert_eq!(resolve_upscaler(OWN, false, |_| true), OWN);
 }
 
 // Play has already probed the runtimes. Full only needs to probe the
@@ -161,7 +179,7 @@ pub(crate) fn evidence_upscaler(requested: Option<u32>, offline: bool) -> u32 {
     if !wanted() || NOT_USED.get().is_some() {
         return OWN;
     }
-    resolve_upscaler(requested.unwrap_or(DEFAULT), |u| {
+    resolve_upscaler(requested.unwrap_or(DEFAULT), xess_first(), |u| {
         ready(u) || (offline && match u {
             DLSS => prepare().is_ok(),
             FSR => crate::fsr::prepare().is_ok(),
@@ -244,9 +262,9 @@ fn native_fallback(taken: u64) -> bool {
         && f32::from_bits(taken as u32) == QUALITY
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
-/// reset (module comment).
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`XESS`]; `None` (or
+/// any other number) for the default ([`resolve_upscaler`]). From any thread,
+/// taken at the title's frame reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
@@ -1178,7 +1196,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => match resolve_upscaler(DEFAULT, xess_first(), ready) {
+            OWN => DLSS,
+            u => u,
+        },
         u => u,
     };
     let (fsr, xess, code) = match upscaler {
@@ -2327,6 +2348,28 @@ mod tests {
             assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
         }
         assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
+
+    #[test]
+    fn default_prefers_dlss_then_xess_on_intel_then_fsr_then_the_titles_own() {
+        use super::{DEFAULT, resolve_upscaler};
+        let pick = |dlss: bool, intel, xess: bool, fsr: bool| {
+            resolve_upscaler(DEFAULT, intel, |u| match u {
+                DLSS => dlss,
+                XESS => xess,
+                FSR => fsr,
+                _ => true,
+            })
+        };
+        // (DLSS ready, Intel GPU, XeSS ready, FSR ready)
+        assert_eq!(pick(true, false, true, true), DLSS);
+        assert_eq!(pick(true, true, true, true), DLSS);
+        assert_eq!(pick(false, true, true, true), XESS);
+        // XeSS runs elsewhere too, but the default keeps FSR there.
+        assert_eq!(pick(false, false, true, true), FSR);
+        assert_eq!(pick(false, true, false, true), FSR);
+        assert_eq!(pick(false, true, false, false), OWN);
+        assert_eq!(pick(false, false, false, false), OWN);
     }
 
     #[test]

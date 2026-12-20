@@ -120,6 +120,8 @@ reflex = on
 
 Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
 
+The default (`upscaler = default`, shown as Auto) picks DLSS on an NVIDIA RTX card with the DLSS runtime, else XeSS on an Intel GPU with the XeSS runtime, else FSR, else Game Default. The log names the choice.
+
 `upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
 For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.
