@@ -232,7 +232,9 @@ fn capture(s: &mut State, escape: bool, confirming: bool, raw_vks: &[u8]) -> boo
     if vk == 0x1b {
         s.menu.report(Ok(()), "Rebind cancelled.");
     } else {
-        let binding = (vk != 0x2e).then_some(vk);
+        let meta = mnk::CONTROLS.get(index);
+        let is_settings_menu = meta.is_some_and(|m| mnk::is_settings_menu_control(m.key));
+        let binding = (vk != 0x2e || is_settings_menu).then_some(vk);
         let message = if binding.is_some() { "Key bound." } else { "Binding cleared." };
         s.menu.report(controls::bind(index, binding), message);
     }

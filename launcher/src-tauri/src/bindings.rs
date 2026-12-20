@@ -50,6 +50,15 @@ pub const ACTION_KEYS: &[&str] = &[
     "LookDown",
     "LookLeft",
     "LookRight",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
 
 /// These actions have one runtime slot. Older lists use their first key in game.
@@ -65,6 +74,44 @@ pub const SINGLE_KEY_ACTIONS: &[&str] = &[
     "AircraftYawRight",
     "AircraftGear",
     "RightStickMouse",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
+];
+
+/// VODKA layer and overlay hotkeys accept keyboard keys only (no mouse or wheel).
+pub const KEYBOARD_ONLY_ACTIONS: &[&str] = &[
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
+];
+
+/// Actions that cannot be cleared and reject navigation keys reserved by the menu.
+pub const REQUIRED_ACTIONS: &[&str] = &["SettingsMenu"];
+
+/// Hotkeys that always take priority over gameplay bindings (`PerfAlerts` passes
+/// through to the title when no alert is shown).
+pub const EXCLUSIVE_HOTKEY_ACTIONS: &[&str] = &[
+    "SettingsMenu",
+    "PerfOverlay",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
 
 /// Newer native/vehicle/minigame action keys whose defaults are filled in when
@@ -84,6 +131,15 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "AircraftGear",
     "Focus",
     "RightStickMouse",
+    "SettingsMenu",
+    "PerfOverlay",
+    "PerfAlerts",
+    "FirstPerson",
+    "ForceOnFoot",
+    "CursorLock",
+    "VehicleAutoCenterKey",
+    "AimSensitivityDown",
+    "AimSensitivityUp",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -166,6 +222,15 @@ impl Default for Bindings {
             ("LookDown", &["K"][..]),
             ("LookLeft", &["J"][..]),
             ("LookRight", &["L"][..]),
+            ("SettingsMenu", &["F10"][..]),
+            ("PerfOverlay", &["F9"][..]),
+            ("PerfAlerts", &["F11"][..]),
+            ("FirstPerson", &["F7"][..]),
+            ("ForceOnFoot", &["F5"][..]),
+            ("CursorLock", &["F6"][..]),
+            ("VehicleAutoCenterKey", &["F8"][..]),
+            ("AimSensitivityDown", &["0xDB"][..]),
+            ("AimSensitivityUp", &["0xDD"][..]),
         ] {
             keys.insert(
                 action.to_owned(),
@@ -274,6 +339,96 @@ fn is_unbound(input: &str) -> bool {
         input.trim().to_ascii_lowercase().as_str(),
         "" | "none" | "unbound" | "off"
     )
+}
+
+fn is_mouse_or_wheel_token(token: &str) -> bool {
+    matches!(
+        token,
+        "Mouse1" | "Mouse2" | "Mouse3" | "Mouse4" | "Mouse5" | "WheelUp" | "WheelDown"
+            | "0x01" | "0x02" | "0x03" | "0x04" | "0x05" | "0x06" | "0x0E" | "0x0F"
+    )
+}
+
+fn is_reserved_menu_nav_token(token: &str) -> bool {
+    matches!(
+        token,
+        "Esc" | "Enter" | "Left" | "Up" | "Right" | "Down"
+            | "0x0D" | "0x1B" | "0x25" | "0x26" | "0x27" | "0x28"
+    )
+}
+
+fn expand_vk_sides(vk: u8) -> Vec<u8> {
+    match vk {
+        0x10 => vec![0xA0, 0xA1],
+        0x11 => vec![0xA2, 0xA3],
+        0x12 => vec![0xA4, 0xA5],
+        _ => vec![vk],
+    }
+}
+
+fn token_vks(token: &str) -> Vec<u8> {
+    if token.len() == 1 && token.as_bytes()[0].is_ascii_alphanumeric() {
+        return vec![token.as_bytes()[0].to_ascii_uppercase()];
+    }
+    if let Some(hex) = token.strip_prefix("0x")
+        && let Ok(vk) = u8::from_str_radix(hex, 16)
+    {
+        return expand_vk_sides(vk);
+    }
+    if let Some(rest) = token.strip_prefix('F')
+        && let Ok(n) = rest.parse::<u8>()
+        && (1..=12).contains(&n)
+    {
+        return vec![0x6F + n];
+    }
+    if let Some(rest) = token.strip_prefix("Num")
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return vec![0x60 + (rest.as_bytes()[0] - b'0')];
+    }
+    let vk = match token {
+        "Mouse1" => 1,
+        "Mouse2" => 2,
+        "Mouse3" => 4,
+        "Mouse4" => 5,
+        "Mouse5" => 6,
+        "WheelUp" => 0x0E,
+        "WheelDown" => 0x0F,
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Ctrl" => 17,
+        "Alt" => 18,
+        "CapsLock" => 0x14,
+        "Esc" => 27,
+        "Space" => 32,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "End" => 0x23,
+        "Home" => 0x24,
+        "Left" => 37,
+        "Up" => 38,
+        "Right" => 39,
+        "Down" => 40,
+        "Insert" => 0x2D,
+        "Delete" => 0x2E,
+        "LShift" => 0xA0,
+        "RShift" => 0xA1,
+        "LCtrl" => 0xA2,
+        "RCtrl" => 0xA3,
+        "LAlt" => 0xA4,
+        "RAlt" => 0xA5,
+        _ => return Vec::new(),
+    };
+    expand_vk_sides(vk)
+}
+
+fn tokens_overlap(a: &str, b: &str) -> bool {
+    let av = token_vks(a);
+    let bv = token_vks(b);
+    !av.is_empty() && av.iter().any(|vk| bv.contains(vk))
 }
 
 fn normalize_sprint_mode(input: &str) -> Option<&'static str> {
@@ -407,6 +562,15 @@ const ACTION_ALIASES: &[(&str, &str)] = &[
     ("aircraft_gear", "AircraftGear"),
     ("LandingGear", "AircraftGear"),
     ("right_stick_mouse", "RightStickMouse"),
+    ("settings_menu", "SettingsMenu"),
+    ("perf_overlay", "PerfOverlay"),
+    ("perf_alerts", "PerfAlerts"),
+    ("first_person", "FirstPerson"),
+    ("force_on_foot", "ForceOnFoot"),
+    ("cursor_lock", "CursorLock"),
+    ("vehicle_auto_center_key", "VehicleAutoCenterKey"),
+    ("aim_sensitivity_down", "AimSensitivityDown"),
+    ("aim_sensitivity_up", "AimSensitivityUp"),
 ];
 
 fn canonical_action(name: &str) -> Option<&'static str> {
@@ -607,14 +771,25 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         }
     }
     // Match startup recovery without filling intentional gaps in custom maps.
-    if seen_actions.is_empty() && b.enabled {
+    let has_gameplay_actions = seen_actions
+        .iter()
+        .any(|action| !KEYBOARD_ONLY_ACTIONS.contains(action));
+    if !has_gameplay_actions && b.enabled {
         if !sensitivity_set {
             b.sensitivity = defaults.sensitivity;
         }
         if !sprint_mode_set {
             b.sprint_mode = defaults.sprint_mode;
         }
-        b.keys = defaults.keys;
+        let mut merged = defaults.keys;
+        for &action in KEYBOARD_ONLY_ACTIONS {
+            if seen_actions.contains(action)
+                && let Some(values) = b.keys.get(action)
+            {
+                merged.insert(action.to_owned(), values.clone());
+            }
+        }
+        b.keys = merged;
         return Ok(b);
     }
     // Backfill newly added native/vehicle/minigame action defaults when reading
@@ -708,7 +883,50 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
             out.len() <= 1 || !SINGLE_KEY_ACTIONS.contains(&canon),
             "{canon} accepts only one key. Remove extra bindings before saving."
         );
+        if KEYBOARD_ONLY_ACTIONS.contains(&canon) {
+            for token in &out {
+                ensure!(
+                    !is_mouse_or_wheel_token(token),
+                    "{canon} must be bound to a keyboard key."
+                );
+            }
+        }
+        if REQUIRED_ACTIONS.contains(&canon) {
+            ensure!(!out.is_empty(), "{canon} cannot be cleared.");
+            for token in &out {
+                ensure!(
+                    !is_reserved_menu_nav_token(token),
+                    "{canon} cannot use Esc, Enter, or arrow keys."
+                );
+            }
+        }
         normalized_keys.insert(canon.to_owned(), out);
+    }
+    for i in 0..KEYBOARD_ONLY_ACTIONS.len() {
+        let a = KEYBOARD_ONLY_ACTIONS[i];
+        let Some(ak) = normalized_keys.get(a).and_then(|v| v.first()) else {
+            continue;
+        };
+        for &b_action in &KEYBOARD_ONLY_ACTIONS[i + 1..] {
+            if let Some(bk) = normalized_keys.get(b_action).and_then(|v| v.first())
+                && tokens_overlap(ak, bk)
+            {
+                bail!("{a} and {b_action} cannot share the same key.");
+            }
+        }
+    }
+    for &hotkey in EXCLUSIVE_HOTKEY_ACTIONS {
+        let Some(hk) = normalized_keys.get(hotkey).and_then(|v| v.first()) else {
+            continue;
+        };
+        for (action, list) in &normalized_keys {
+            if KEYBOARD_ONLY_ACTIONS.contains(&action.as_str()) {
+                continue;
+            }
+            if list.iter().any(|gk| tokens_overlap(hk, gk)) {
+                bail!("{hotkey} conflicts with gameplay binding {action}.");
+            }
+        }
     }
     b.keys = normalized_keys;
     Ok(b)
@@ -724,7 +942,8 @@ pub fn format_ini(b: &Bindings) -> String {
     ));
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
-    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Live hotkeys are configured via SettingsMenu, PerfOverlay, PerfAlerts, FirstPerson,\n");
+    out.push_str("# ForceOnFoot, CursorLock, VehicleAutoCenterKey, AimSensitivityDown, and AimSensitivityUp.\n");
     out.push_str("# Enabled = 0 disables VODKA's mouse and keyboard input.\n");
     out.push_str(&format!("Enabled = {}\n", u8::from(b.enabled)));
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
@@ -748,6 +967,10 @@ pub fn format_ini(b: &Bindings) -> String {
             out.push_str(&format!("{action} = none\n"));
         }
     };
+
+    for &action in KEYBOARD_ONLY_ACTIONS {
+        write_action(&mut out, action, true);
+    }
 
     for action in [
         "Headlights",
@@ -1142,8 +1365,13 @@ mod tests {
             assert_eq!(fixed.keys[action], ["Z"]);
             assert_eq!(fixed.keys["Focus"], ["CapsLock", "Mouse4"]);
             fixed.keys.get_mut(action).unwrap().clear();
-            save(&path, fixed).unwrap();
-            assert!(load(&path).unwrap().bindings.unwrap().keys[action].is_empty());
+            if REQUIRED_ACTIONS.contains(&action) {
+                assert!(save(&path, fixed).is_err(), "{action} should not allow clearing");
+                assert_eq!(load(&path).unwrap().bindings.unwrap().keys[action], ["Z"]);
+            } else {
+                save(&path, fixed).unwrap();
+                assert!(load(&path).unwrap().bindings.unwrap().keys[action].is_empty());
+            }
         }
     }
 
@@ -1446,5 +1674,74 @@ mod tests {
         assert_eq!(create_defaults(&path).unwrap_err().to_string(), CHANGED);
         assert_eq!(edit(&path, &missing.source, None).unwrap_err().to_string(), CHANGED);
         assert_eq!(fs::read_to_string(&path).unwrap(), "A = K\n");
+    }
+
+    #[test]
+    fn hotkeys_backfill_preserve_defaults_validate_and_round_trip_brackets() {
+        let legacy = parse("MoveUp = Z\n").unwrap();
+        assert_eq!(legacy.keys["SettingsMenu"], vec!["F10"]);
+        assert_eq!(legacy.keys["PerfOverlay"], vec!["F9"]);
+        assert_eq!(legacy.keys["PerfAlerts"], vec!["F11"]);
+        assert_eq!(legacy.keys["FirstPerson"], vec!["F7"]);
+        assert_eq!(legacy.keys["ForceOnFoot"], vec!["F5"]);
+        assert_eq!(legacy.keys["CursorLock"], vec!["F6"]);
+        assert_eq!(legacy.keys["VehicleAutoCenterKey"], vec!["F8"]);
+        assert_eq!(legacy.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(legacy.keys["AimSensitivityUp"], vec!["0xDD"]);
+
+        let hotkey_only = parse("SettingsMenu = Delete\nperf_overlay = none\n").unwrap();
+        assert_eq!(hotkey_only.keys["SettingsMenu"], vec!["Delete"]);
+        assert!(hotkey_only.keys["PerfOverlay"].is_empty());
+        assert_eq!(hotkey_only.keys["MoveUp"], vec!["W"]);
+
+        let brackets = parse("AimSensitivityDown = LBracket\nAimSensitivityUp = RBracket\n").unwrap();
+        assert_eq!(brackets.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(brackets.keys["AimSensitivityUp"], vec!["0xDD"]);
+        let saved = format_ini(&brackets);
+        let reparsed = parse(&saved).unwrap();
+        assert_eq!(reparsed.keys["AimSensitivityDown"], vec!["0xDB"]);
+        assert_eq!(reparsed.keys["AimSensitivityUp"], vec!["0xDD"]);
+
+        let mut bad_menu = Bindings::default();
+        bad_menu.keys.insert("SettingsMenu".into(), vec![]);
+        assert!(validate_and_normalize(bad_menu).is_err());
+
+        for token in [
+            "Esc", "Escape", "0x1B", "Enter", "Return", "0x0D",
+            "Left", "ARROW_LEFT", "0x25", "Up", "arrow_up", "Right", "Down",
+            "Mouse1", "lmb", "rmb", "0x01", "WheelUp",
+        ] {
+            let mut bad = Bindings::default();
+            bad.keys.insert("SettingsMenu".into(), vec![token.into()]);
+            assert!(validate_and_normalize(bad).is_err(), "expected error for {token}");
+        }
+
+        let mut bad_mouse = Bindings::default();
+        bad_mouse.keys.insert("PerfOverlay".into(), vec!["Mouse4".into()]);
+        assert!(validate_and_normalize(bad_mouse).is_err());
+
+        // Duplicate hotkeys (direct, hex alias, and modifier sides) are rejected.
+        for (a, ak, b_action, bk) in [
+            ("SettingsMenu", "F9", "PerfOverlay", "F9"),
+            ("SettingsMenu", "0x78", "PerfOverlay", "F9"),
+            ("ForceOnFoot", "Shift", "CursorLock", "LShift"),
+        ] {
+            let mut dup = Bindings::default();
+            dup.keys.insert(a.into(), vec![ak.into()]);
+            dup.keys.insert(b_action.into(), vec![bk.into()]);
+            assert!(validate_and_normalize(dup).is_err(), "expected duplicate error for {a}={ak}, {b_action}={bk}");
+        }
+
+        // Exclusive hotkeys reject collisions with gameplay actions (including hex aliases).
+        for (hk, token) in [("PerfOverlay", "W"), ("ForceOnFoot", "0x57")] {
+            let mut col = Bindings::default();
+            col.keys.insert(hk.into(), vec![token.into()]);
+            assert!(validate_and_normalize(col).is_err(), "expected collision error for {hk}={token}");
+        }
+
+        // PerfAlerts (non-exclusive) may share a key with gameplay/flight bindings.
+        let mut alerts_ok = Bindings::default();
+        alerts_ok.keys.insert("AircraftGear".into(), vec!["F11".into()]);
+        assert!(validate_and_normalize(alerts_ok).is_ok());
     }
 }

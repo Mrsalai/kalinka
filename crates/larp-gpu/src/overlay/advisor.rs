@@ -49,10 +49,68 @@ const VRAM_MODEL: &str = include_str!("../../../../launcher/src/vram-model.json"
 #[path = "../vram.rs"]
 pub(crate) mod vram;
 
-/// The key that dismisses an alert, as its text says. F8 is taken by the
-/// vehicle auto-center cycle (`larp_hle` mnk) and, in diagnostics builds,
+/// The default key that dismisses an alert, as its text says. F8 is taken by
+/// the vehicle auto-center cycle (`larp_hle` mnk) and, in diagnostics builds,
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
 pub const DISMISS_KEY: &str = "F11";
+/// The default key that opens and closes the in-game settings menu.
+pub const SETTINGS_KEY: &str = "F10";
+
+static HOTKEY_LABELS: std::sync::RwLock<Option<(String, String)>> = std::sync::RwLock::new(None);
+
+/// Update the display names shown in advisor tips, alerts and status text.
+/// An empty `dismiss` omits the dismiss hint when the hotkey is unbound.
+pub fn set_hotkey_labels(settings: &str, dismiss: &str) {
+    let settings = if settings.is_empty() { SETTINGS_KEY } else { settings };
+    let mut guard = HOTKEY_LABELS.write().unwrap_or_else(|e| e.into_inner());
+    let next = (settings.to_owned(), dismiss.to_owned());
+    if guard.as_ref() != Some(&next) {
+        *guard = Some(next);
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Current display label for the settings menu hotkey (defaults to `F10`).
+pub fn settings_key_label() -> String {
+    HOTKEY_LABELS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(|| SETTINGS_KEY.to_owned(), |(settings, _)| settings.clone())
+}
+
+/// Current display label for the alert dismiss hotkey (`""` when unbound).
+pub fn dismiss_key_label() -> String {
+    HOTKEY_LABELS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(|| DISMISS_KEY.to_owned(), |(_, dismiss)| dismiss.clone())
+}
+
+fn frame_cap_tip(cap: u32, settings_key: &str) -> String {
+    if cap < HIGHEST_CAP {
+        format!("Raise the frame rate limit in {settings_key}")
+    } else {
+        format!("{settings_key} has no higher frame rate limit")
+    }
+}
+
+fn alert_key_hints(settings_key: &str, dismiss_key: &str) -> Vec<KeyHint> {
+    let mut keys = vec![KeyHint { keys: vec![settings_key.into()], action: "Settings".into() }];
+    if !dismiss_key.is_empty() {
+        keys.push(KeyHint { keys: vec![dismiss_key.into()], action: "Dismiss".into() });
+    }
+    keys
+}
+
+fn bar_hidden_text(dismiss_key: &str) -> String {
+    if dismiss_key.is_empty() {
+        "Limiter bar hidden.".into()
+    } else {
+        format!("Limiter bar hidden. Press {dismiss_key} to show it again.")
+    }
+}
 
 /// How often the worker samples and decides.
 pub const TICK: Duration = Duration::from_millis(500);
@@ -573,24 +631,20 @@ fn ready_to_stamp(world: Option<Duration>) -> bool {
 impl Diagnosis {
     /// The same advice in F9, F10 and the limiter bar.
     pub fn limiter(&self) -> Option<Limiter> {
-        let (headline, figure, tip) = match *self {
+        let (headline, figure, tip): (String, Option<String>, String) = match *self {
             Self::Measuring => return None,
-            Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
+            Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice().into()),
             Self::LowMemory { left, shared } => {
                 let what = if shared { "Shared GPU memory is low" } else { "System memory is low" };
-                (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps")
+                (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps".into())
             }
             Self::CompilingShaders { left } => (
                 "Preparing shaders".into(),
                 Some(format!("{} left", larp_overlay::count(left))),
-                "Stutters should ease when this finishes",
+                "Stutters should ease when this finishes".into(),
             ),
             Self::FrameCap { cap } => {
-                let tip = if cap < HIGHEST_CAP {
-                    "Raise the frame rate limit in F10"
-                } else {
-                    "F10 has no higher frame rate limit"
-                };
+                let tip = frame_cap_tip(cap, &settings_key_label());
                 (format!("Capped at {cap} FPS"), None, tip)
             }
             Self::GpuBound { busy, fix } => {
@@ -600,7 +654,7 @@ impl Diagnosis {
                     GpuFix::EnableUpscaling => "Turn on upscaling",
                     GpuFix::UpscalingMode => "Lower the upscaling mode",
                 };
-                ("GPU is the limit".into(), Some(format!("{busy:.0}% busy")), tip)
+                ("GPU is the limit".into(), Some(format!("{busy:.0}% busy")), tip.into())
             }
             Self::CpuBound { busy, frame_generation, upscaling } => {
                 let tip = if frame_generation {
@@ -610,10 +664,10 @@ impl Diagnosis {
                 } else {
                     "Turn on frame generation. Lower graphics won't help"
                 };
-                ("CPU is the limit".into(), Some(format!("GPU {busy:.0}% busy")), tip)
+                ("CPU is the limit".into(), Some(format!("GPU {busy:.0}% busy")), tip.into())
             }
         };
-        Some(Limiter { headline, figure, tip: Some(tip.into()), urgent: self.is_memory() })
+        Some(Limiter { headline, figure, tip: Some(tip), urgent: self.is_memory() })
     }
 
     /// A memory problem: the performance panel shows it even when small.
@@ -832,10 +886,7 @@ impl Cause {
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
-        let keys = vec![
-            KeyHint { keys: vec!["F10".into()], action: "Settings".into() },
-            KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
-        ];
+        let keys = alert_key_hints(&settings_key_label(), &dismiss_key_label());
         Notice::Warning { headline, detail, keys }
     }
 }
@@ -869,7 +920,7 @@ pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
         Mode::Auto if state.alerts.dismissed => "Performance alerts dismissed until you restart the game.".into(),
-        Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again."),
+        Mode::Always if state.alerts.bar_hidden => bar_hidden_text(&dismiss_key_label()),
         _ => String::new(),
     }
 }
@@ -893,7 +944,8 @@ pub fn hotkey() -> bool {
         return false;
     }
     GENERATION.fetch_add(1, Ordering::Relaxed);
-    tracing::info!(?mode, "performance advisor: {DISMISS_KEY} pressed, banner hidden or shown");
+    let dismiss_key = dismiss_key_label();
+    tracing::info!(?mode, key = %dismiss_key, "performance advisor: dismiss hotkey pressed, banner hidden or shown");
     if state.alerts.shown.is_none() && state.drawn.take().is_some() {
         super::hide_alert();
     }
@@ -1812,5 +1864,24 @@ mod tests {
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!state.alerts.dismissed && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
+    }
+
+    #[test]
+    fn hotkey_labels_update_tips_hints_and_hidden_text() {
+        assert_eq!(frame_cap_tip(60, "Delete"), "Raise the frame rate limit in Delete");
+        assert_eq!(frame_cap_tip(HIGHEST_CAP, "Delete"), "Delete has no higher frame rate limit");
+        assert_eq!(
+            alert_key_hints("Delete", "End"),
+            vec![
+                KeyHint { keys: vec!["Delete".into()], action: "Settings".into() },
+                KeyHint { keys: vec!["End".into()], action: "Dismiss".into() },
+            ]
+        );
+        assert_eq!(
+            alert_key_hints("Delete", ""),
+            vec![KeyHint { keys: vec!["Delete".into()], action: "Settings".into() }]
+        );
+        assert_eq!(bar_hidden_text("End"), "Limiter bar hidden. Press End to show it again.");
+        assert_eq!(bar_hidden_text(""), "Limiter bar hidden.");
     }
 }

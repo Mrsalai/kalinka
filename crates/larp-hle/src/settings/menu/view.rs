@@ -1,6 +1,7 @@
 //! Build a picture and its row-to-item map together, only on changes.
 
 use super::*;
+use crate::modules::gameinput::mnk;
 use catalog::Kind;
 use change::{Steps, default_value, effective};
 use larp_game::settings::{Target as OptionTarget, When};
@@ -74,7 +75,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         scroll: s.menu.positions[page].scroll,
         info: item.map(|i| info(s, i)).unwrap_or_default(),
         status: s.menu.status.clone().or_else(|| item.and_then(|i| status(s, i))),
-        hints: hints(s.menu.rebind.is_some()),
+        hints: hints(s.menu.rebind.as_ref().map(|rb| rb.control_idx)),
         hover: s.menu.hover,
         rows,
     };
@@ -86,17 +87,26 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     view
 }
 
-fn hints(listening: bool) -> Vec<KeyHint> {
+fn hints(rebinding: Option<usize>) -> Vec<KeyHint> {
     let hint = |keys: &[&str], action: &str| KeyHint {
         keys: keys.iter().map(|k| (*k).into()).collect(),
         action: action.into(),
     };
-    if listening {
-        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&["F10"], "Hide")];
+    let toggle_label = mnk::hotkey_label(mnk::Hotkey::SettingsMenu);
+    let hide_key = if toggle_label.is_empty() { "F10" } else { toggle_label.as_str() };
+    if let Some(index) = rebinding {
+        let mut out = vec![hint(&["Esc"], "Cancel")];
+        let settings_menu_rebind = mnk::CONTROLS.get(index).is_some_and(|m| mnk::is_settings_menu_control(m.key));
+        let delete_toggles = mnk::hotkey_vk(mnk::Hotkey::SettingsMenu) == 0x2E;
+        if !settings_menu_rebind && !delete_toggles {
+            out.push(hint(&["Delete"], "Clear"));
+        }
+        out.push(hint(&[hide_key], "Hide"));
+        return out;
     }
     vec![
         hint(&["↑", "↓"], "Move"), hint(&["←", "→"], "Change"),
-        hint(&["Tab"], "Next tab"), hint(&["F10"], "Hide"),
+        hint(&["Tab"], "Next tab"), hint(&[hide_key], "Hide"),
     ]
 }
 
@@ -237,7 +247,19 @@ fn info(s: &State, item: Item) -> Info {
 
 fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
-        Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
+        Item::Control(_) if s.menu.rebind.is_some() => {
+            let keyboard_only = s
+                .menu
+                .rebind
+                .as_ref()
+                .and_then(|rb| mnk::CONTROLS.get(rb.control_idx))
+                .is_some_and(|m| mnk::is_hotkey_control(m.key));
+            if keyboard_only {
+                "Press a keyboard key.".into()
+            } else {
+                "Press a key or Mouse1 to Mouse5.".into()
+            }
+        }
         Item::Control(_) => controls::active().err()?.to_owned(),
         Item::Option(key) => {
             let opt = option(s, key)?;

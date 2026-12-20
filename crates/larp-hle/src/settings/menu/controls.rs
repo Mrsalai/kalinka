@@ -185,6 +185,15 @@ fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
         "LookDown" => ("Right stick down", help!()),
         "LookLeft" => ("Right stick left", help!()),
         "LookRight" => ("Right stick right", help!()),
+        "SettingsMenu" => ("Settings menu", help!("Cannot be cleared or bound to Esc, Enter, arrows, or mouse buttons.")),
+        "PerfOverlay" => ("Performance overlay", help!("Cycles the performance overlay between Off, Simple, and Full.")),
+        "PerfAlerts" => ("Performance alerts", help!("Dismisses performance alerts or hides and shows the limiter bar.")),
+        "FirstPerson" => ("First-person view", help!("Switches between first-person and third-person camera views.")),
+        "ForceOnFoot" => ("Force on-foot controls", help!("Temporarily uses on-foot controls in vehicles or aircraft.")),
+        "CursorLock" => ("Cursor lock", help!("Frees or recaptures the mouse cursor during gameplay.")),
+        "VehicleAutoCenterKey" => ("Cycle auto-center", help!("Cycles vehicle camera auto-center between Auto, Off, and On.")),
+        "AimSensitivityDown" => ("Lower aim sensitivity", help!("Lowers native mouse aim sensitivity while playing.")),
+        "AimSensitivityUp" => ("Raise aim sensitivity", help!("Raises native mouse aim sensitivity while playing.")),
         _ => (meta.label, meta.about),
     }
 }
@@ -338,6 +347,7 @@ pub(super) fn reset(id: Id) -> Result<(), String> {
 pub(super) fn bind(id: usize, vk: Option<u8>) -> Result<(), String> {
     save(Id::Bind(id), || {
         let meta = mnk::CONTROLS.get(id).ok_or("unknown key binding")?;
+        mnk::validate_hotkey_vk(meta.key, vk).map_err(str::to_owned)?;
         mnk::set_binding(meta.key, vk)
     })
 }

@@ -384,31 +384,35 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
+/// The performance panel's key (default F9, `larp_gpu::overlay::perf`): each
 /// press shows or hides the panel. The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const F9: u8 = 0x78;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
+    let key = mnk::hotkey_vk(mnk::Hotkey::PerfOverlay);
+    if key == 0 {
+        HELD.store(false, Ordering::Relaxed);
+        return keys;
+    }
+    let held = keys.iter().any(|k| k.virtual_key == key);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    keys.retain(|k| k.virtual_key != key);
     keys
 }
 
-/// The performance advisor's key (`larp_gpu::overlay::advisor::hotkey`):
+/// The performance advisor's default key (`larp_gpu::overlay::advisor::hotkey`):
 /// a press dismisses the alert shown for the rest of the session, or with
-/// `perf_alerts = always` hides and shows the limiter bar. F11, because F8
-/// cycles the vehicle auto-center (`mnk`, and the pass recorder in
-/// diagnostics builds) and F5, F6, F7, F9 and F10 are taken too. The title
-/// keeps the key when the press did nothing (no alert shown). Only keys the
-/// settings menu left reach it ([`hotkeys_and_menu`]).
+/// `perf_alerts = always` hides and shows the limiter bar. The title keeps the
+/// key when the press did nothing (no alert shown). Only keys the settings
+/// menu left reach it ([`hotkeys_and_menu`]).
+#[cfg(test)]
 const ALERT_KEY: u8 = 0x7A;
 
-/// The layer's keys, then the settings menu, then the advisor's key: F10's
-/// key rebinding hears F11 first (the advisor shows nothing over the menu
-/// anyway), and the advisor only gets it with the menu closed.
+/// The layer's keys, then the settings menu, then the advisor's key: the
+/// settings menu's key rebinding hears the advisor key first (the advisor
+/// shows nothing over the menu anyway), and the advisor only gets it with the
+/// menu closed.
 fn hotkeys_and_menu(
     pad: PadState,
     keys: Vec<KeyState>,
@@ -422,12 +426,18 @@ fn hotkeys_and_menu(
 fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == ALERT_KEY);
+    let key = mnk::hotkey_vk(mnk::Hotkey::PerfAlerts);
+    if key == 0 {
+        HELD.store(false, Ordering::Relaxed);
+        TAKEN.store(false, Ordering::Relaxed);
+        return keys;
+    }
+    let held = keys.iter().any(|k| k.virtual_key == key);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         TAKEN.store(larp_gpu::overlay::advisor::hotkey(), Ordering::Relaxed);
     }
     if held && TAKEN.load(Ordering::Relaxed) {
-        keys.retain(|k| k.virtual_key != ALERT_KEY);
+        keys.retain(|k| k.virtual_key != key);
     }
     keys
 }
@@ -549,10 +559,9 @@ pub(crate) fn is_alt(vk: u8) -> bool {
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
-        (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
+    // Virtual keys: arrows, Enter, Escape, Delete, Page Up, Page Down.
+    // SettingsMenu and FirstPerson come from the configurable hotkey table.
+    const KEYS: [(u8, u32); 9] = [
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -563,6 +572,8 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
     ];
+    let toggle_vk = mnk::hotkey_vk(mnk::Hotkey::SettingsMenu);
+    let first_person_vk = mnk::hotkey_vk(mnk::Hotkey::FirstPerson);
     const BUTTONS: [(u32, u32); 8] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
@@ -575,8 +586,17 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     ];
     let mut held = KEYS
         .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(vk, action)| {
+            !(*action == menu::RESET && (*vk == toggle_vk || *vk == first_person_vk))
+                && keys.iter().any(|k| k.virtual_key == *vk)
+        })
         .fold(0, |all, (_, action)| all | action);
+    if toggle_vk != 0 && keys.iter().any(|k| k.virtual_key == toggle_vk) {
+        held |= menu::TOGGLE;
+    }
+    if first_person_vk != 0 && keys.iter().any(|k| k.virtual_key == first_person_vk) {
+        held |= menu::FIRST_PERSON;
+    }
     // Fullscreen owns Enter until it lifts. Mask only keyboard confirmation,
     // before joining the controller buttons below.
     thread_local! { static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -750,7 +770,8 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
-    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    let first_person = mnk::hotkey_vk(mnk::Hotkey::FirstPerson);
+    keys.retain(|key| (first_person == 0 || key.virtual_key != first_person) && !mnk::closing_key(key.virtual_key, closing));
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }
@@ -806,6 +827,57 @@ fn closing_menu_filters_only_continuous_closing_inputs() {
         assert_eq!(filter(PAD_BACK | other, PAD_BACK | other).0, A);
     }
     assert_eq!(filter(PAD_BACK, 0), (A | B, vec![0x79, 0x1b, b'W']));
+}
+
+#[test]
+fn custom_hotkeys_route_toggle_filter_and_unbound_actions() {
+    const CHILD: &str = "LARP_TEST_CUSTOM_HOTKEYS";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::gameinput::custom_hotkeys_route_toggle_filter_and_unbound_actions"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Default perf_key strips F9 while leaving unrelated keys intact.
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let default_kept: Vec<u8> = perf_key(vec![key(0x78), key(b'W')]).into_iter().map(|k| k.virtual_key).collect();
+    assert_eq!(default_kept, vec![b'W']);
+
+    let mut hotkeys = mnk::Hotkeys::default();
+    hotkeys.set(mnk::Hotkey::SettingsMenu, 0x2E); // Delete
+    hotkeys.set(mnk::Hotkey::FirstPerson, 0);     // unbound
+    hotkeys.set(mnk::Hotkey::PerfOverlay, 0x24);  // Home
+    hotkeys.set(mnk::Hotkey::PerfAlerts, 0);      // unbound
+    mnk::apply_hotkeys(hotkeys);
+
+    // Custom perf_key strips Home and passes old F9 through.
+    let rebound_kept: Vec<u8> = perf_key(vec![key(0x24), key(0x78), key(b'W')]).into_iter().map(|k| k.virtual_key).collect();
+    assert_eq!(rebound_kept, vec![0x78, b'W']);
+
+    hotkeys.set(mnk::Hotkey::PerfOverlay, 0);     // unbound
+    mnk::apply_hotkeys(hotkeys);
+
+    // Delete produces pure TOGGLE (not RESET) and old F10 is released.
+    assert_eq!(menu_held(&PadState::default(), &[key(0x2E)], 0, false), crate::settings::TOGGLE);
+    assert_eq!(menu_held(&PadState::default(), &[key(0x79)], 0, false), 0);
+
+    // Filter strips custom SettingsMenu on TOGGLE close, and passes unbound F7/F9/F11 through.
+    let mut keys = vec![key(0x2E), key(0x76), key(0x78), key(0x7A), key(b'W')];
+    let mut pad = PadState::default();
+    filter_menu_input(&mut pad, &mut keys, 0, crate::settings::TOGGLE);
+    let kept: Vec<u8> = alert_key(perf_key(keys)).into_iter().map(|k| k.virtual_key).collect();
+    assert_eq!(kept, vec![0x76, 0x78, 0x7A, b'W']);
+
+    assert_eq!(larp_gpu::overlay::advisor::settings_key_label(), "Delete");
+    assert_eq!(larp_gpu::overlay::advisor::dismiss_key_label(), "");
 }
 
 /// A virtual Xbox pad may translate A to B or to a trigger (#309). Keep

@@ -10,7 +10,8 @@ import {
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
-  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
+  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, codes as tokenCodes, defaultKeys,
+  exclusiveHotkeyActions, hotkeyActions, isMouseOrWheelToken, isReservedMenuNavToken, requiredActions, resetBinding,
 } from '../src/pages/settings/bindings.ts'
 registerHooks({
   resolve(specifier, context, next) {
@@ -252,7 +253,8 @@ test('Clear removes one colliding slot and saves once, preserving unrelated keys
   const saves = []
   const state = {
     boot: { singleKeyActions: singles }, bindingsState: { keys: { B: ['R', 'Space', 'Backspace'], X: ['Space'], Horn: ['H'] } },
-    drawSettingsTabContent() {}, el() {}, t: String, persistBindings(label) { saves.push(label) },
+    tokenCodes, exclusiveHotkeyActions, hotkeyActions, requiredActions, isMouseOrWheelToken, isReservedMenuNavToken,
+    setNotice() {}, drawSettingsTabContent() {}, el() {}, t: String, persistBindings(label) { saves.push(label) },
   }
   runInNewContext(launcherScript(handlers.map(h => h.getText()).join('\n')), state)
   assert.equal(state.handleBindingClick({ dataset: { kbRemove: 'B', kbIndex: '1' } }), true)

@@ -12,7 +12,10 @@ import {
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
-import { bindingConflicts } from '../src/pages/settings/bindings.ts'
+import {
+  bindingConflicts, codes as tokenCodes, exclusiveHotkeyActions, hotkeyActions,
+  isMouseOrWheelToken, isReservedMenuNavToken, requiredActions,
+} from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
@@ -934,7 +937,8 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    bindingConflicts, tokenCodes, exclusiveHotkeyActions, hotkeyActions, requiredActions, isMouseOrWheelToken, isReservedMenuNavToken,
+    autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
@@ -998,6 +1002,39 @@ test('conflict buttons name the binding they remove and distinguish multiple key
   assert.match(html, /data-kb-remove="B" data-kb-index="0"\s*aria-label="(Clear [^"]+) · Space">\1<\/button>/)
   assert.match(html, /Also bound to Horn ·\s*<button [^>]*data-kb-remove="Headlights" data-kb-index="0"\s*>Clear Headlights<\/button>/)
   assert.match(html, /Also bound to Headlights ·\s*<button [^>]*data-kb-remove="Horn" data-kb-index="0"\s*>Clear Horn<\/button>/)
+})
+
+test('VODKA hotkeys are translated and SettingsMenu hides its remove button', async () => {
+  const group = keybindGroups.find(g => g.title === 'VODKA hotkeys')
+  assert.ok(group)
+  assert.equal(group.actions.length, 9)
+  const state = keyboardFixture()
+  state.boot = { singleKeyActions: [...hotkeyActions] }
+  state.formatKeyLabel = String
+  state.bindingsState.keys = { SettingsMenu: ['F10'], PerfOverlay: ['F9'] }
+  const requiredKeys = [
+    group.title, 'Driving', 'Press a keyboard key…',
+    'Hotkeys must be bound to a keyboard key.',
+    'Settings menu cannot use Esc, Enter, or arrow keys.',
+    'Settings menu cannot be cleared.',
+    'That key is already used by another VODKA hotkey.',
+    'That key is already used by a gameplay binding.',
+    'That key is already used by a VODKA hotkey.',
+    ...group.actions.flatMap(a => [a.label, a.description]),
+  ]
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderKeybindsTab()
+    assert.doesNotMatch(html, /data-kb-remove="SettingsMenu"/)
+    assert.match(html, /data-kb-remove="PerfOverlay"/)
+    if (code !== 'en' && !['de', 'it'].includes(code)) {
+      assert.notEqual(t('Overlay'), 'Overlay', `${code}: Overlay`)
+    }
+    for (const key of requiredKeys) {
+      if (code !== 'en') assert.notEqual(t(key), key, `${code}: ${key}`)
+    }
+  }
+  await setLanguage('en', null)
 })
 
 test('aircraft bindings match F10 defaults and have translated controls', async () => {

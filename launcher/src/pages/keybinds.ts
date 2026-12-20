@@ -1,5 +1,13 @@
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts } from './settings/bindings'
+import {
+  bindingConflicts,
+  codes as tokenCodes,
+  exclusiveHotkeyActions,
+  hotkeyActions,
+  isMouseOrWheelToken,
+  isReservedMenuNavToken,
+  requiredActions,
+} from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -268,6 +276,40 @@ function scheduleBindingsSave(label = t('Saved'), delay = 180): void {
 function commitCapturedKey(token: string): void {
   if (!state.capturingBind || !state.bindingsState) return
   const { action, index } = state.capturingBind
+  if (hotkeyActions.has(action) && isMouseOrWheelToken(token)) {
+    setNotice(t('Hotkeys must be bound to a keyboard key.'), true)
+    return
+  }
+  if (requiredActions.has(action) && isReservedMenuNavToken(token)) {
+    setNotice(t('Settings menu cannot use Esc, Enter, or arrow keys.'), true)
+    return
+  }
+  const nextCodes = tokenCodes(token)
+  const overlapsAction = (other: string) =>
+    (state.bindingsState?.keys[other] ?? []).some(k => tokenCodes(k).some(c => nextCodes.includes(c)))
+  if (hotkeyActions.has(action)) {
+    for (const other of hotkeyActions) {
+      if (other !== action && overlapsAction(other)) {
+        setNotice(t('That key is already used by another VODKA hotkey.'), true)
+        return
+      }
+    }
+    if (exclusiveHotkeyActions.has(action)) {
+      for (const other of Object.keys(state.bindingsState.keys)) {
+        if (!hotkeyActions.has(other) && overlapsAction(other)) {
+          setNotice(t('That key is already used by a gameplay binding.'), true)
+          return
+        }
+      }
+    }
+  } else {
+    for (const other of exclusiveHotkeyActions) {
+      if (overlapsAction(other)) {
+        setNotice(t('That key is already used by a VODKA hotkey.'), true)
+        return
+      }
+    }
+  }
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
@@ -324,7 +366,13 @@ function renderKeybindsTab(bindingsOnly = true): string {
         .map(action => {
           const bound = b.keys[action.key] ?? []
           const single = state.boot.singleKeyActions.includes(action.key)
+          const keyboardOnly = hotkeyActions.has(action.key)
+          const required = requiredActions.has(action.key)
           const isCapturingHere = state.capturingBind?.action === action.key
+          const capturePrompt = keyboardOnly ? 'Press a keyboard key…' : 'Press key / mouse…'
+          const escButton = required
+            ? ''
+            : `<button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${tx('Bind Escape key')}">Esc</button>`
           const warnings = (conflicts.get(action.key) ?? []).map(({ index, others }) => {
             const names = others.map(key => labels.get(key) ?? key).join(', ')
             const token = bound[index]
@@ -340,14 +388,17 @@ function renderKeybindsTab(bindingsOnly = true): string {
             .map((token, idx) => {
               if (isCapturingHere && state.capturingBind?.index === idx) {
                 return `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt" role="status">${tx('Press key / mouse…')}</span>
-                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${tx('Bind Escape key')}">Esc</button>
+                  <span class="kb-capture-prompt" role="status">${tx(capturePrompt)}</span>
+                  ${escButton}
                   <button type="button" class="btn sm ghost" id="bind-${esc(action.key)}-${state.capturingBind?.index ?? 'add'}" data-kb-cancel="1">${tx('Cancel')}</button>
                 </span>`
               }
+              const removeButton = required && bound.length <= 1
+                ? ''
+                : `<button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="${tx('Remove {0} from {1}', token, t(action.label))}">${icons.close}</button>`
               return `<span class="kb-pill">
                 <button type="button" class="kb-pill-key" id="bind-${esc(action.key)}-${idx}" data-kb-capture="${esc(action.key)}" data-kb-index="${idx}" title="${tx('Click to rebind ({0})', token)}">${esc(formatKeyLabel(token))}</button>
-                <button type="button" class="kb-pill-remove" data-kb-remove="${esc(action.key)}" data-kb-index="${idx}" aria-label="${tx('Remove {0} from {1}', token, t(action.label))}">${icons.close}</button>
+                ${removeButton}
               </span>`
             })
             .join('')
@@ -355,8 +406,8 @@ function renderKeybindsTab(bindingsOnly = true): string {
           const addCaptureHtml =
             isCapturingHere && state.capturingBind?.index === null
               ? `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt" role="status">${tx('Press key / mouse…')}</span>
-                  <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="${tx('Bind Escape key')}">Esc</button>
+                  <span class="kb-capture-prompt" role="status">${tx(capturePrompt)}</span>
+                  ${escButton}
                   <button type="button" class="btn sm ghost" id="bind-${esc(action.key)}-${state.capturingBind?.index ?? 'add'}" data-kb-cancel="1">${tx('Cancel')}</button>
                 </span>`
               : `<button type="button" class="kb-add-btn" id="bind-${esc(action.key)}-add" data-kb-capture="${esc(action.key)}">${bound.length ? t('+ Add') : t('+ Bind')}</button>`
@@ -524,6 +575,10 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
     const action = button.dataset.kbRemove
     const idx = Number.parseInt(button.dataset.kbIndex, 10)
     const list = [...(state.bindingsState.keys[action] ?? [])]
+    if (requiredActions.has(action) && list.length <= 1) {
+      setNotice(t('Settings menu cannot be cleared.'), true)
+      return true
+    }
     if (idx >= 0 && idx < list.length) {
       list.splice(idx, 1)
       state.bindingsState.keys[action] = list

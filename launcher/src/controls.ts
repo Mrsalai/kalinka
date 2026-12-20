@@ -467,6 +467,20 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'LookRight', label: 'Right stick right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
     ],
   },
+  {
+    title: 'VODKA hotkeys',
+    actions: [
+      { key: 'SettingsMenu', label: 'Settings menu', pad: 'Overlay', description: 'Opens or closes the in-game settings menu. Keyboard only; cannot be cleared or set to Esc, Enter, or arrows.' },
+      { key: 'PerfOverlay', label: 'Performance overlay', pad: 'Overlay', description: 'Cycles the performance overlay between Off, Simple, and Full.' },
+      { key: 'PerfAlerts', label: 'Performance alerts', pad: 'Overlay', description: 'Dismisses performance alerts or hides and shows the limiter bar.' },
+      { key: 'FirstPerson', label: 'First-person view', pad: 'Camera', description: 'Switches between first-person and third-person camera views.' },
+      { key: 'ForceOnFoot', label: 'Force on-foot controls', pad: 'Driving', description: 'Temporarily uses on-foot controls while inside vehicles or aircraft.' },
+      { key: 'CursorLock', label: 'Cursor lock', pad: 'Mouse', description: 'Frees or recaptures the mouse cursor during gameplay.' },
+      { key: 'VehicleAutoCenterKey', label: 'Cycle auto-center', pad: 'Driving', description: 'Cycles vehicle camera auto-center between Auto, Off, and On.' },
+      { key: 'AimSensitivityDown', label: 'Lower aim sensitivity', pad: 'Mouse', description: 'Lowers native mouse aim sensitivity while playing.' },
+      { key: 'AimSensitivityUp', label: 'Raise aim sensitivity', pad: 'Mouse', description: 'Raises native mouse aim sensitivity while playing.' },
+    ],
+  },
 ]
 
 /** Display settings, including the in-game overlay. */
