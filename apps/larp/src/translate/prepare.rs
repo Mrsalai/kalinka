@@ -592,6 +592,50 @@ fn print_status(line: String) {
     let _ = std::io::stdout().flush();
 }
 
+fn recorded_replay_enabled_from(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
+}
+
+fn recorded_replay_enabled() -> bool {
+    recorded_replay_enabled_from(std::env::var("LARP_PREPARE_PIPELINES").ok().as_deref())
+}
+
+fn replay_progress(done: usize, total: usize) {
+    print_status(format!("PIPELINE_PROGRESS {done}/{total}"));
+}
+
+fn run_recorded_replay(threads: usize) -> Result<()> {
+    let replay = match larp_gpu::pipeline::OfflineReplay::open(replay_progress) {
+        Ok(replay) => replay,
+        Err(e) => {
+            eprintln!("recorded pipeline replay is unusable: {e:#}");
+            print_status("PIPELINE_UNAVAILABLE invalid-recorded-files".into());
+            return Ok(());
+        }
+    };
+    std::thread::scope(|scope| {
+        super::spawn_workers(scope, threads, || {
+            while replay.run_one() {}
+        })
+    })?;
+    let report = replay.finish()?;
+    println!(
+        "recorded     {} attempted, {} reusable, {} amd_skipped, {} sampler_skipped, {} missing_containers, {} failed",
+        report.attempted,
+        report.reusable,
+        report.amd_skipped,
+        report.sampler_skipped,
+        report.missing_containers,
+        report.failed,
+    );
+    if let Some(reason) = report.unavailable() {
+        print_status(format!("PIPELINE_UNAVAILABLE {reason}"));
+    } else {
+        print_status("PIPELINE_COMPLETE".into());
+    }
+    Ok(())
+}
+
 struct ScanReporter<F> {
     last: Option<(usize, usize, usize)>,
     emit: F,
@@ -729,6 +773,28 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
         .map(|h| (h, host::stub_ps()));
+    let warp = std::env::var_os("LARP_WARP").is_some_and(|v| v == "1");
+    let replay_enabled = if pipelines && recorded_replay_enabled() && device.is_some() && !warp {
+        match larp_gpu::pipeline::check_recorded_list(&cfg.cache_dir.join("pipelines")) {
+            Ok(true) => true,
+            Ok(false) => {
+                print_status("PIPELINE_UNAVAILABLE missing-list".into());
+                false
+            }
+            Err(e) => {
+                eprintln!("recorded pipeline list is unusable: {e:#}");
+                print_status("PIPELINE_UNAVAILABLE invalid-list".into());
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let _cache_lease = if replay_enabled {
+        Some(larp_gpu::pipeline::offline_cache_lease(&cfg.cache_subdir("pipelines")?)?)
+    } else {
+        None
+    };
     let adapter = device.as_ref().map(|(host, _)| {
         // SAFETY: the selected validation host owns this device, including WARP.
         let luid = unsafe { host.device.GetAdapterLuid() };
@@ -950,6 +1016,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     if let Some(warmed) = warmed {
         warmed.save();
+    }
+    if replay_enabled {
+        run_recorded_replay(threads)?;
     }
     Ok(())
 }
@@ -2171,5 +2240,16 @@ mod tests {
         assert_eq!(submitted.load(Ordering::Acquire), 2);
         assert_eq!(lock(&reports).len(), before_abort);
         Ok(())
+    }
+
+    #[test]
+    fn recorded_pipeline_replay_defaults_on_and_honours_opt_out() {
+        assert!(recorded_replay_enabled_from(None));
+        assert!(recorded_replay_enabled_from(Some("1")));
+        assert!(recorded_replay_enabled_from(Some("true")));
+        assert!(!recorded_replay_enabled_from(Some("0")));
+        assert!(!recorded_replay_enabled_from(Some(" 0 ")));
+        assert!(!recorded_replay_enabled_from(Some("off")));
+        assert!(!recorded_replay_enabled_from(Some("false")));
     }
 }

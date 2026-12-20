@@ -468,6 +468,65 @@ thread_local! {
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// This thread is replaying recorded pipelines offline ([`offline_call`]):
+    /// persist blobs synchronously and do not start gameplay writer threads.
+    static OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn offline_ready() -> anyhow::Result<()> {
+    anyhow::ensure!(dir().is_some(), "pipeline cache is not configured");
+    Ok(())
+}
+
+pub(super) fn offline_call<T>(make: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OFFLINE.set(self.0);
+        }
+    }
+    let _reset = Reset(OFFLINE.replace(true));
+    LAST_NAME.with(|name| *name.borrow_mut() = None);
+    let _ = super::samplers::take_run_own();
+    make()
+}
+
+fn persist_offline(name: &str, blob: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(!blob.is_empty(), "driver returned an empty pipeline blob");
+    let dir = entries().ok_or_else(|| anyhow::anyhow!("no blob directory"))?;
+    let path = path_of(dir, name);
+    persist_loose_offline(&path, blob)?;
+    if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
+        index.insert(key);
+    }
+    Ok(())
+}
+
+fn persist_loose_offline(path: &Path, blob: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().expect("blob parent");
+    ensure_parent_dir(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.offline", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&header(blob))?;
+        file.write_all(blob)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(super) fn offline_finish<'a>(names: impl Iterator<Item = &'a str>) -> anyhow::Result<()> {
+    for name in names {
+        anyhow::ensure!(valid_payload(name), "pipeline blob {name} was not persisted");
+    }
+    Ok(())
 }
 
 /// Takes the graphics or mesh pipeline name recorded for the warm manifest
@@ -505,6 +564,9 @@ pub(crate) fn passed_over() -> bool {
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
+        if OFFLINE.get() {
+            LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+        }
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
@@ -817,7 +879,7 @@ pub(super) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none() || (OFFLINE.get() && super::samplers::run_own()) {
         return Ok(pso);
     }
     let asked = Instant::now();
@@ -830,6 +892,17 @@ pub(super) fn pipeline(
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    if OFFLINE.get() {
+        let blob = blob.map_err(|e| {
+            tracing::error!(%e, name, "offline replay: GetCachedBlob failed");
+            e
+        })?;
+        persist_offline(name, &blob).map_err(|e| {
+            tracing::error!(%e, name, "offline replay: pipeline blob was not persisted");
+            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+        })?;
+        return Ok(pso);
+    }
     match blob {
         Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
         Ok(_) => {
