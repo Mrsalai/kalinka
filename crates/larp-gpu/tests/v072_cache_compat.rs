@@ -198,14 +198,28 @@ fn pipeline_keys() {
 // These two passes share the packed R32_UINT tile words with the
 // cascade shader. A new digest alone would not catch a typed-view mismatch.
 #[test]
+#[ignore = "requires DXC and built replacements, run with --include-ignored"]
 fn shadow_tile_words_use_an_unsigned_view() {
-    let count = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
-    let write = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
-    assert!(count.contains("RWBuffer<uint> classBuf ="));
-    assert!(count.contains("uint val = classBuf[bufIdx];"));
-    assert!(write.contains("RWBuffer<uint> words ="));
-    assert!(write.contains("word = words[min((count << 1u) + gid, MAX_ELEMENT)];"));
-    assert!(write.contains("words[min(at, MAX_ELEMENT)] = value;"));
+    let dxc = std::env::var_os("DXC").unwrap_or_else(|| "dxc".into());
+    for shader in ["eae3498e6553afa8", "b8f3f7979d6bbc50"] {
+        let path = replacement_dir().join(format!("{shader}.compute.dxil"));
+        let output = Command::new(&dxc).arg("-dumpbin").arg(&path).output().unwrap();
+        assert!(output.status.success(), "{shader}: {}", String::from_utf8_lossy(&output.stderr));
+        // Both passes have a single typed UAV. Check the emitted resource
+        // annotation independently of local names and HLSL expression spelling.
+        let dump = String::from_utf8(output.stdout).unwrap();
+        let views: Vec<_> = dump.lines()
+            .filter_map(|line| line.split_once("resource: RWTypedBuffer<"))
+            .map(|(_, ty)| ty.split('>').next().unwrap())
+            .collect();
+        assert!(!views.is_empty() && views.iter().all(|ty| *ty == "U32"), "{shader}: {views:?}");
+    }
+}
+
+fn replacement_dir() -> PathBuf {
+    std::env::var_os("VODKA_SHADER_REPLACE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("target/shader-replace"))
 }
 
 #[test]
@@ -279,10 +293,7 @@ fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
 #[test]
 fn shipped_replacements() {
     let package = std::env::var_os("VODKA_SHADER_REPLACE_DIR");
-    let dir = package
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("target/shader-replace"));
+    let dir = replacement_dir();
     assert!(
         dir.is_dir(),
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
@@ -339,7 +350,6 @@ fn shipped_replacements() {
     }
 }
 
-// Rebuilt the b8f3 and eae3 tile passes with Windows SDK 10.0.26100.0 DXC 1.9.2602.17.
 // Rebuilt the b8f3 and eae3 tile passes with Windows SDK 10.0.26100.0 DXC 1.9.2602.17.
 // Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query
 // replacement shaders with Windows SDK 10.0.26100.0 DXC. Other files come from
