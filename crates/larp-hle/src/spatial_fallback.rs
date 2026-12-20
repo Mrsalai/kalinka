@@ -19,6 +19,8 @@
 //!
 //! Adapted from larpcity/larp v1.3.0 (#3179 and #3794).
 
+mod swap_lr;
+
 use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,8 +61,10 @@ pub unsafe fn install(
             spec.init.rip_relative,
             hook_spatial_init as *const () as usize,
             &ORIGINAL,
-        )
+        )?;
+        swap_lr::install(base, spec);
     }
+    Ok(())
 }
 
 /// Summary of an active render endpoint used by the pure candidate selector.

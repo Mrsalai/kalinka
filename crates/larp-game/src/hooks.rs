@@ -1211,6 +1211,9 @@ pub struct SpatialAudioInit {
     pub init: Function,
     /// Offset in the image of the title's `u8` force-stereo flag.
     pub force_stereo_rva: usize,
+    /// Mixer call and expected destination for the planar output write.
+    pub mix_write_call: usize,
+    pub ring_write: usize,
 }
 
 /// The hooks of one build.
@@ -2064,6 +2067,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         force_stereo_rva: 0x9AE_A534,
+        mix_write_call: 0x526_7885,
+        ring_write: 0x4E6_4F00,
     }),
     // SlyWater (vodka #930), from larpcity/larp #211. After taking the lock
     // at +0x4B40, the mixer tests [rdi+0x52C]. The original JE skips the
