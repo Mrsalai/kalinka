@@ -63,6 +63,11 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// What a ray-tracing build gets whose range of the title's scratch
+    /// cannot serve it (`larp_gpu::ask_rt_build_memory`): 0 auto (the
+    /// layer's while the card's memory has room), 1 title only (refused,
+    /// default), 2 title + layer (the layer's always).
+    RtBuildMemory,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -130,6 +135,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::RtBuildMemory => Some("title only"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -165,6 +171,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::RtBuildMemory
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -332,10 +339,10 @@ impl Setting {
             || (self.target == Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
     }
 
-    /// Omitted from F10 and its generated settings.ini template. The launcher can opt in.
-    /// None is now: Reflex 2 Frame Warp is listed in F10 with its reach.
+    /// Omitted from F10 and its generated settings.ini template; the launcher lists it among its
+    /// advanced options. The experimental ray-tracing build memory alone.
     pub const fn ini_only(&self) -> bool {
-        false
+        matches!(self.target, Target::RtBuildMemory)
     }
 
 
@@ -733,6 +740,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "rt_build_memory",
+        page: Page::Picture,
+        label: "Ray tracing build memory",
+        about: "Experimental. Memory for ray-tracing builds the game's scratch cannot serve. Auto adds the layer's while VRAM has room; Title only skips them.",
+        target: Target::RtBuildMemory,
+        choices: &[c("auto", 0.0), c("title only", 1.0), c("title + layer", 2.0)],
+        when: When::Now,
+        env: Some("LARP_RT_BUILD_MEMORY"),
     },
     Setting {
         key: "depth_of_field",
@@ -1263,6 +1280,21 @@ mod tests {
     }
 
     #[test]
+    fn rt_build_memory_is_a_live_experimental_option_defaulting_to_title_only() {
+        let def = SETTINGS.iter().find(|s| s.key == "rt_build_memory").unwrap();
+        assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::RtBuildMemory, When::Now));
+        assert_eq!(def.target.layer_default(), Some("title only"));
+        assert_eq!(def.env, Some("LARP_RT_BUILD_MEMORY"));
+        // In settings.ini and the launcher's advanced options; not in F10.
+        assert!(!def.target.in_block() && !def.at_launch() && def.ini_only());
+        assert!(def.about.starts_with("Experimental"));
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        assert_eq!(def.choices, &[c("auto", 0.0), c("title only", 1.0), c("title + layer", 2.0)]);
+        // An explicit auto is a choice of its own, as for `perf_alerts`.
+        assert!(!def.is_default_value("auto") && def.is_default_value("default"));
+    }
+
+    #[test]
     fn hdr_picture_settings_are_live_and_fit_the_menu() {
         for (key, offset, first, last) in [
             ("hdr_peak_brightness", Some(0x484), 400.0, 4000.0),
@@ -1317,7 +1349,7 @@ mod tests {
         for choice in reach.choices {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
-        assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+        assert!(SETTINGS.iter().all(|s| !s.ini_only() || s.key == "rt_build_memory"));
     }
 
     #[test]

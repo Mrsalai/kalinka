@@ -555,6 +555,7 @@ export const advancedEngineFields: string[] = [
   'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
+  'rt_build_memory',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
@@ -591,6 +592,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
+  rt_build_memory: "When the game's own build memory is too small, Auto uses extra VRAM while the card has room, so objects stay in ray-traced reflections and shadows. Game's memory only skips those objects, as before.",
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
@@ -708,6 +710,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
     { value: 'boost', label: 'Boost' },
+  ],
+  rt_build_memory: [
+    { value: 'title only', label: "Game's memory only", matches: ['default', 'title only'] },
+    { value: 'auto', label: 'Auto' },
+    { value: 'title + layer', label: 'Game + extra VRAM' },
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },
@@ -835,7 +842,8 @@ export function fitBadges(key: string, launch: LaunchOptions, display?: Display)
   switch (key) {
     case 'ray_reconstruction':
     case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
-    case 'frame_warp': return ['Experimental']
+    case 'frame_warp':
+    case 'rt_build_memory': return ['Experimental']
     case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
     case 'frame_generation': return ['Heavy VRAM']
     case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
