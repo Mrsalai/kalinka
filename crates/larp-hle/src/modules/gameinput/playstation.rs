@@ -469,6 +469,10 @@ impl ReleaseRetry {
         self.left || self.right
     }
 
+    fn needs_write(&self, output_changed: bool) -> bool {
+        output_changed || self.pending()
+    }
+
     fn prepare(&mut self, fresh: Triggers) -> Triggers {
         let pending = std::mem::take(self);
         let merge = |effect: Trigger, retry| {
@@ -1810,13 +1814,8 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent
-                || wanted_triggers != sent_triggers
-                || need_lightbar
-                || retry.pending())
-                && reports.output > 0
-                && !wrote.is_null()
-            {
+            let changed = wanted != sent || wanted_triggers != sent_triggers || need_lightbar;
+            if retry.needs_write(changed) && reports.output > 0 && !wrote.is_null() {
                 let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 let outgoing_triggers = retry.prepare(fresh);
                 sent = wanted;
@@ -2530,6 +2529,33 @@ mod tests {
         assert_eq!(resent.right, active.right);
         retry.failed(wanted, unchanged);
         assert!(!retry.pending());
+    }
+
+    #[test]
+    fn failed_right_release_wakes_an_unchanged_output_once() {
+        let mut retry = super::ReleaseRetry::default();
+        let active = Triggers {
+            left: [0x21; 11],
+            right: [0x26; 11],
+        };
+        let wanted = Triggers {
+            right: [0; 11],
+            ..active
+        };
+        assert!(!retry.needs_write(false));
+        assert!(retry.needs_write(true));
+        let fresh = resolve_trigger_transition(active, wanted);
+        assert_eq!(retry.prepare(fresh).right, effect_off());
+        retry.failed(active, fresh);
+
+        // The reader cached wanted even though the write failed.
+        assert!(retry.needs_write(false));
+        let unchanged = resolve_trigger_transition(wanted, wanted);
+        let resent = retry.prepare(unchanged);
+        assert_eq!(resent.left, active.left);
+        assert_eq!(resent.right, effect_off());
+        retry.failed(wanted, unchanged);
+        assert!(!retry.needs_write(false));
     }
 
     #[test]
