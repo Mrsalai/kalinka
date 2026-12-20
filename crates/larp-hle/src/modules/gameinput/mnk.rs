@@ -501,15 +501,22 @@ fn prompt_overrides_preserve_aliases_and_unknown_values_fall_through() {
 
 /// Vehicle controls settings (`crate::vehicle`), from `bindings.ini`:
 /// `KeyboardDriving` (default 1) and `VehicleAutoCenter` (`auto` / `off` / `on`, default `auto`).
+/// `GasRiseMs` (default 0, off) eases the keyboard gas from 0 to full over that many
+/// milliseconds while the key is held; `GasFallMs` (default 250, 0 snaps) eases it back down.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VehicleSettings {
     pub keyboard_driving: bool,
     pub auto_center: AutoCenterMode,
+    pub gas_rise_ms: u16,
+    pub gas_fall_ms: u16,
 }
+
+/// Longest gas ramp `bindings.ini` may ask for.
+const GAS_RAMP_MAX_MS: u16 = 5000;
 
 impl Default for VehicleSettings {
     fn default() -> Self {
-        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto }
+        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto, gas_rise_ms: 0, gas_fall_ms: 250 }
     }
 }
 
@@ -613,6 +620,10 @@ Prompts = auto
 AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
+# Keyboard gas ramp: milliseconds for W to reach full throttle (0 = off, full gas at once).
+GasRiseMs = 0
+# Milliseconds for the gas to ease back to zero after release (0 = at once).
+GasFallMs = 250
 NativeActions = 1
 WheelWeaponSwitch = 1
 Headlights = H
@@ -1170,6 +1181,16 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("KeyboardDriving") || out.eq_ignore_ascii_case("keyboard_driving") {
             b.vehicle.keyboard_driving = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("GasRiseMs") || out.eq_ignore_ascii_case("gas_rise_ms") {
+            b.vehicle.gas_rise_ms =
+                input.trim().parse::<u16>().ok().filter(|ms| *ms <= GAS_RAMP_MAX_MS).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("GasFallMs") || out.eq_ignore_ascii_case("gas_fall_ms") {
+            b.vehicle.gas_fall_ms =
+                input.trim().parse::<u16>().ok().filter(|ms| *ms <= GAS_RAMP_MAX_MS).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
@@ -1849,6 +1870,15 @@ pub(crate) fn set_sprint_mode(mode: SprintMode) -> Result<PathBuf, String> {
     mutate_key("SprintMode", &[], mode.as_str())
 }
 
+/// Milliseconds the held keyboard gas takes to reach full throttle (`GasRiseMs`, 0 = off).
+pub(crate) fn gas_rise_ms() -> u16 {
+    load_bindings().map_or(0, |b| b.vehicle.gas_rise_ms)
+}
+
+pub(crate) fn set_gas_rise_ms(ms: u16) -> Result<PathBuf, String> {
+    mutate_key("GasRiseMs", &["gas_rise_ms"], &ms.min(GAS_RAMP_MAX_MS).to_string())
+}
+
 pub(crate) fn keyboard_driving_setting() -> bool {
     load_bindings().is_some_and(|b| b.vehicle.keyboard_driving)
 }
@@ -2148,11 +2178,45 @@ impl HeldLayout {
     }
 }
 
+/// Eases the keyboard gas like an analog trigger: the held key raises the right trigger over
+/// `rise_ms`, release lowers it over `fall_ms`, and a short tap stays a light throttle.
+#[derive(Default)]
+struct GasRamp {
+    level: f32,
+    last: Option<Instant>,
+}
+
+impl GasRamp {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The trigger to send for a keyboard gas `target` (0 or 1). With `rise_ms == 0` the target
+    /// passes through unchanged, as before.
+    fn step(&mut self, now: Instant, target: f32, rise_ms: u16, fall_ms: u16) -> f32 {
+        if rise_ms == 0 {
+            self.reset();
+            return target;
+        }
+        let dt = self.last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+        let target = target.clamp(0.0, 1.0);
+        if target > self.level {
+            self.level = (self.level + dt * 1000.0 / f32::from(rise_ms)).min(target);
+        } else if fall_ms == 0 {
+            self.level = target;
+        } else {
+            self.level = (self.level - dt * 1000.0 / f32::from(fall_ms)).max(target);
+        }
+        self.level
+    }
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
     routing: HeldLayout,
     triggers: AnalogTriggers,
+    gas: GasRamp,
     velocity: [f32; 2],
     stick: [f32; 2],
     /// Positional 360-degree virtual stick for Weapon Wheel (`Tab`), `Alt`
@@ -2768,7 +2832,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     if gameplay && !mode.paired() {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
-    let pad = eval_pad(
+    let mut pad = eval_pad(
         b,
         held,
         keys,
@@ -2781,6 +2845,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.stick,
         gameplay_controls,
     );
+    // Land and boat gas only: aircraft keep W/S as throttle, and cinematic cameras keep the
+    // original trigger for their speed prompts.
+    if route_driving && !cinematic {
+        pad.right_trigger = m.gas.step(now, pad.right_trigger, b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms);
+    } else {
+        m.gas.reset();
+    }
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
@@ -5788,5 +5859,66 @@ mod tests {
             wm::DestroyWindow(parent_hwnd);
             MENU_CHILD.set(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn gas_ramp_is_off_by_default_and_passes_the_key_through() {
+        let b = parse("").expect("empty file parses");
+        assert_eq!((b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms), (0, 250));
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        assert_eq!(ramp.step(start, 1.0, 0, 250), 1.0);
+        assert_eq!(ramp.step(start + std::time::Duration::from_millis(16), 0.0, 0, 250), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_settings_parse_and_reject_bad_values() {
+        let b = parse("GasRiseMs = 700\nGasFallMs = 0\n").expect("ramp settings parse");
+        assert_eq!((b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms), (700, 0));
+        let alias = parse("gas_rise_ms = 400\ngas_fall_ms = 100\n").expect("snake_case aliases parse");
+        assert_eq!((alias.vehicle.gas_rise_ms, alias.vehicle.gas_fall_ms), (400, 100));
+        assert!(parse("GasRiseMs = fast\n").is_err());
+        assert!(parse("GasRiseMs = -5\n").is_err());
+        assert!(parse("GasFallMs = 5001\n").is_err());
+    }
+
+    #[test]
+    fn gas_ramp_rises_over_the_configured_time_and_a_tap_stays_light() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // 10 ms frames, key held: half throttle after half the 800 ms rise, full after all of it.
+        let mut level = 0.0;
+        for frame in 0..=40 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert!((level - 0.5).abs() < 0.05, "half way: {level}");
+        for frame in 41..=90 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert_eq!(level, 1.0);
+
+        // A 160 ms tap peaks well below full throttle, then falls back to zero.
+        let mut tap = GasRamp::default();
+        let mut peak = 0.0f32;
+        for frame in 0..=16 {
+            peak = peak.max(tap.step(at(frame * 10), 1.0, 800, 250));
+        }
+        assert!(peak > 0.1 && peak < 0.3, "light tap: {peak}");
+        let mut released = peak;
+        for frame in 17..=50 {
+            released = tap.step(at(frame * 10), 0.0, 800, 250);
+        }
+        assert_eq!(released, 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_falls_at_once_when_fall_is_zero_and_limits_hitches() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        ramp.step(start, 1.0, 500, 0);
+        // A 2 s stall counts as one 100 ms frame, so it cannot jump to full gas.
+        let level = ramp.step(start + Duration::from_secs(2), 1.0, 500, 0);
+        assert!((level - 0.2).abs() < 0.01, "hitch limited: {level}");
+        assert_eq!(ramp.step(start + Duration::from_millis(2010), 0.0, 500, 0), 0.0);
     }
 }
