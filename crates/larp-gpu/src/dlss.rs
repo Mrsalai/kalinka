@@ -2118,7 +2118,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
                         idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, || {
-                            crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.budget, m.used))
+                            crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.card(), m.used))
                         })
                     }) {
                         tracing::info!("DLSS: released idle SR while RR is active");
@@ -2126,7 +2126,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
                             && crate::cardmem::fresh_figures().is_some_and(|m| {
-                                should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
+                                should_prewarm_sr(m.card(), m.used, Instant::now(), &SR_BACKOFF)
                             })
                         {
                             let standby = {

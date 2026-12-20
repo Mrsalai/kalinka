@@ -780,7 +780,7 @@ fn trim_transients() -> u64 {
     if !transient_pool_enabled() {
         return 0;
     }
-    let limit = transient_limit(tight_vram(), crate::cardmem::pressure_level(), crate::cardmem::figures());
+    let limit = transient_limit(tight_vram(), crate::cardmem::pressure_level(), crate::cardmem::own_figures());
     drain_transients(&TRANSIENT_POOLS, limit);
     limit
 }
@@ -4235,7 +4235,7 @@ fn structure_copies(enabled: bool, mut emit: impl FnMut(crate::barriers::Wait), 
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     static BUDGET: Mutex<CompactBudget> = Mutex::new(CompactBudget { frame: 0, bytes: 0 });
-    let pressure = rt_pressure(crate::cardmem::figures());
+    let pressure = rt_pressure(crate::cardmem::own_figures());
     let frame = crate::frame::current();
     let mut found = candidates(compact_most(pressure), pressure && segregate_slabs(), frame);
     if found.is_empty() {

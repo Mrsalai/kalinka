@@ -529,7 +529,7 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
     static PENDING: AtomicU64 = AtomicU64::new(0);
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
-    let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
+    let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::own_figures());
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
         return;
@@ -770,7 +770,7 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    let Some(f) = crate::cardmem::figures() else { return };
+    let Some(f) = crate::cardmem::own_figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
     let released = CARD_KINDS.map(|kind| {

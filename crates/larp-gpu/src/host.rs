@@ -5380,7 +5380,7 @@ fn trim_idle_bind_spares() {
     if !*ENABLED.get_or_init(|| default_enabled("LARP_BIND_SPARE_TRIM")) {
         return;
     }
-    let figures = crate::cardmem::figures();
+    let figures = crate::cardmem::own_figures();
     let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
     let pressure = if !PRESSURE.swap(over, Ordering::Relaxed) || !over {
         TrimPressure::Calm

@@ -310,6 +310,15 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MB',
   },
   {
+    key: 'sharedMemoryMb',
+    label: 'Shared memory limit',
+    description: '',
+    control: 'integer',
+    min: 1,
+    placeholder: 'Off',
+    unit: 'MB',
+  },
+  {
     key: 'keptMipsMb',
     label: 'Texture cache',
     description: 'Extra VRAM reserved for textures. Leave blank for Auto.',
@@ -553,6 +562,7 @@ export const advancedEngineFields: string[] = [
   'mipBias',
   'streamBudget',
   'cardBudget',
+  'sharedMemoryMb',
   'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',

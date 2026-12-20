@@ -41,6 +41,7 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
+  sharedMemoryMb: number | null
   keptMipsMb: number | null
   ultimateEdition: boolean
   viceCityPack: boolean

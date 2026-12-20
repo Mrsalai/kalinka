@@ -1956,6 +1956,8 @@ export default {
   "Rain Fix override (F10)": "雨の修正の上書き (F10)",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "F9 で簡易表示、フレームタイムのグラフ付きの詳細表示、非表示の順に切り替えます。",
   "How much VRAM the game may use.": "ゲームで使える VRAM の上限です。",
+  "Shared memory limit": "共有メモリの上限",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "VRAMがいっぱいになったとき、この容量までシステムRAMを使えるようにします。値が大きいと、カクつきやクラッシュの原因になることがあります。",
   "VRAM limit": "VRAM の上限",
   "{0} · {1} VRAM": "{0} · VRAM {1}",
   "{0} GB": "{0} GB",

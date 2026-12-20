@@ -2118,7 +2118,7 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     // Sample once outside both window locks. Recheck the same timeout
     // under the write lock, including the window's current backing.
-    let card_limit = card_window_limit(crate::cardmem::figures());
+    let card_limit = card_window_limit(crate::cardmem::own_figures());
     let old_enough = |s: &Shadow, idle_ms: u64| {
         let limit = if s.mapped || s.card.is_some() { idle_ms.min(card_limit) } else { idle_ms };
         // A window of memory the GPU owns holds its bytes alone: kept.

@@ -2029,6 +2029,8 @@ export default {
   "Rain Fix override (F10)": "覆寫降雨修正設定（F10）",
   "Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.": "按 F9 依序切換精簡顯示、含影格時間折線圖的完整顯示及隱藏。",
   "How much VRAM the game may use.": "限制遊戲可使用的 VRAM。",
+  "Shared memory limit": "共用記憶體上限",
+  "Lets the game use this much system RAM once VRAM is full. High values can cause stutter or crashes.": "顯示記憶體用滿後，允許遊戲使用這麼多系統記憶體。數值過高可能導致卡頓或當機。",
   "VRAM limit": "VRAM 上限",
   "{0} · {1} VRAM": "{0} · {1} VRAM",
   "{0} GB": "{0} GB",

@@ -94,7 +94,7 @@ fn idle_timeout_us() -> u64 {
         if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
             return false;
         }
-        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        let over = crate::cardmem::own_figures().is_some_and(|f| f.over_budget());
         if !over {
             CALM.set(Some((frame, now + 50_000)));
         }
