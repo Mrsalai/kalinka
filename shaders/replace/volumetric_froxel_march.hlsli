@@ -1118,9 +1118,9 @@ void march_segment(
                             ? float3(asfloat(asuint(v_m) & 0x7fffffffu), asfloat(asuint(u_m) & 0x7fffffffu), asfloat(asuint(w_m) & 0x7fffffffu))
                             : (float3)sqrt(w_m * w_m + u_m * u_m + v_m * v_m);
                         float3 m_edge = float3(
-                            exp2(mul_legacy(log2(saturate(mad(m_box0.w, -m_fall.z, m_box0.w))), f16tof32(asuint(m_2.w) >> 16u))),
-                            exp2(mul_legacy(log2(saturate(mad(m_box1.w, -m_fall.y, m_box1.w))), f16tof32(asuint(m_2.w) & 65535u))),
-                            exp2(mul_legacy(log2(saturate(mad(m_box2.w, -m_fall.x, m_box2.w))), f16tof32(m_3_tail.z >> 16u))));
+                            saturate(exp2(mul_legacy(log2(saturate(mad(m_box0.w, -m_fall.z, m_box0.w))), f16tof32(asuint(m_2.w) >> 16u)))),
+                            saturate(exp2(mul_legacy(log2(saturate(mad(m_box1.w, -m_fall.y, m_box1.w))), f16tof32(asuint(m_2.w) & 65535u)))),
+                            saturate(exp2(mul_legacy(log2(saturate(mad(m_box2.w, -m_fall.x, m_box2.w))), f16tof32(m_3_tail.z >> 16u)))));
                         uint m_u_byte = g.media_cb.Load(raw_addr(g.media_cb_off, (med_base + 6u) * 16u + 12u)) & 255u;
                         float m_fade = mul_legacy(mul_legacy(mul_legacy(asfloat(0x3b808081u), m_edge.x), m_edge.y), m_edge.z) * (float)m_u_byte;
                         float m_ns0 = f16tof32(m_3_tail.x & 65535u);
@@ -1153,15 +1153,15 @@ void march_segment(
                             if ((m_3_tail.z & 3u) != 0u)
                             {
                                 float om = 1.0f - m_fade;
-                                box_acc_s1 = float3(mad(mc1.z - box_acc_s1.x, m_fade, mul_legacy(om, box_acc_s1.x)),
-                                                    mad(mc1.y - box_acc_s1.y, m_fade, mul_legacy(om, box_acc_s1.y)),
-                                                    mad(mc1.x - box_acc_s1.z, m_fade, mul_legacy(om, box_acc_s1.z)));
-                                box_base_s0 = float3(mad(mc0.x - box_base_s0.x, m_fade, mul_legacy(om, box_base_s0.x)),
-                                                     mad(mc0.y - box_base_s0.y, m_fade, mul_legacy(om, box_base_s0.y)),
-                                                     mad(mc0.z - box_base_s0.z, m_fade, mul_legacy(om, box_base_s0.z)));
-                                h_s0 = float3(mad(mc0.x - h_s0.x, m_fade, mul_legacy(om, h_s0.x)),
-                                              mad(mc0.y - h_s0.y, m_fade, mul_legacy(om, h_s0.y)),
-                                              mad(mc0.z - h_s0.z, m_fade, mul_legacy(om, h_s0.z)));
+                                box_acc_s1 = float3(mad(mc1.z - box_acc_s1.x, m_fade, box_acc_s1.x),
+                                                    mad(mc1.y - box_acc_s1.y, m_fade, box_acc_s1.y),
+                                                    mad(mc1.x - box_acc_s1.z, m_fade, box_acc_s1.z));
+                                box_base_s0 = float3(mul_legacy(om, box_base_s0.x),
+                                                     mul_legacy(om, box_base_s0.y),
+                                                     mul_legacy(om, box_base_s0.z));
+                                h_s0 = float3(mad(mc0.x - h_s0.x, m_fade, h_s0.x),
+                                              mad(mc0.y - h_s0.y, m_fade, h_s0.y),
+                                              mad(mc0.z - h_s0.z, m_fade, h_s0.z));
                                 sc_phase_acc = mad(m_e.x - sc_phase_acc, m_fade, sc_phase_acc);
                                 env_lo = mad(m_e.y - env_lo, m_fade, env_lo);
                                 env_hi = mad(m_e.z - env_hi, m_fade, env_hi);
@@ -1171,7 +1171,6 @@ void march_segment(
                             else
                             {
                                 box_acc_s1 += mc1.zyx;
-                                box_base_s0 += mc0;
                                 h_s0 += mc0;
                                 sc_phase_acc += m_e.x;
                                 env_lo += m_e.y;
