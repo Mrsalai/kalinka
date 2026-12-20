@@ -242,6 +242,11 @@ pub(crate) fn held(class: Class) -> u64 {
 /// The tiled resources tier the device reports, before the layer's own choices (0 where the
 /// query fails).
 fn device_tier(device: &ID3D12Device) -> i32 {
+    static RAW: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *RAW.get_or_init(|| query_device_tier(device))
+}
+
+fn query_device_tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
@@ -296,12 +301,10 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
-/// Whether [`unmapped`] makes a reserved buffer: at tiled resources tier 1 or more on the
-/// device itself, unless `LARP_RT_WHOLE` asks for whole buffers (a capture). The whole-buffer
-/// policy (`LARP_WINE_NO_SPARSE`) is not asked: it is about mapping card memory into reserved
-/// buffers, and nothing is ever mapped into this one.
-fn reserves_unmapped(device_tier: i32, rt_whole: bool) -> bool {
-    device_tier >= D3D12_TILED_RESOURCES_TIER_1.0 && !rt_whole
+/// For the extra RT-off fallback, require defined reads of unbound tiles, and
+/// respect an explicit whole-buffer request even when it matches the vendor default.
+fn reserves_unmapped(device_tier: i32, rt_whole: bool, wine_no_sparse: Option<&str>) -> bool {
+    device_tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !rt_whole && wine_no_sparse.is_none_or(|v| v.trim() == "0")
 }
 
 /// A reserved buffer of `size` bytes (whole tiles) in `state` into which nothing is ever
@@ -310,12 +313,16 @@ fn reserves_unmapped(device_tier: i32, rt_whole: bool) -> bool {
 /// where [`reserves_unmapped`] says no or it cannot be made: the caller makes it as before.
 pub(crate) fn unmapped(size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
-    if !reserves_unmapped(device_tier(&host.device), std::env::var_os("LARP_RT_WHOLE").is_some()) {
+    if !reserves_unmapped(
+        device_tier(&host.device),
+        std::env::var_os("LARP_RT_WHOLE").is_some(),
+        std::env::var("LARP_WINE_NO_SPARSE").ok().as_deref(),
+    ) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1).next_multiple_of(TILE),
+        Width: size.max(1).checked_next_multiple_of(TILE)?,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -796,11 +803,14 @@ mod tests {
     use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for, reserves_unmapped};
 
     #[test]
-    fn unmapped_buffers_follow_the_device_tier_not_the_whole_buffer_policy() {
-        assert!(reserves_unmapped(1, false));
-        assert!(reserves_unmapped(3, false));
-        assert!(!reserves_unmapped(0, false));
-        assert!(!reserves_unmapped(1, true));
+    fn unmapped_buffers_require_tier_two_and_respect_explicit_overrides() {
+        assert!(reserves_unmapped(2, false, None));
+        assert!(reserves_unmapped(3, false, Some(" 0 ")));
+        assert!(!reserves_unmapped(0, false, None));
+        assert!(!reserves_unmapped(1, false, None));
+        assert!(!reserves_unmapped(2, true, None));
+        assert!(!reserves_unmapped(3, false, Some("1")));
+        assert!(!reserves_unmapped(3, false, Some("false")));
     }
 
     #[test]
