@@ -7412,38 +7412,9 @@ impl Module {
                 break;
             }
             let tree = self.dominator_tree();
-            let effects = self.effects();
             let nb = self.blocks.len();
-            let mut def_block = vec![usize::MAX; self.insts.len()];
-            for &b in &tree.order {
-                for &p in &self.blocks[b].phis {
-                    def_block[p as usize] = b;
-                }
-                for &id in &self.blocks[b].body {
-                    def_block[id as usize] = b;
-                }
-            }
-            let _ = &def_block;
-            let mut use_sites: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); self.insts.len()];
-            for &b in &tree.order {
-                for &p in &self.blocks[b].phis {
-                    for_each_operand(&self.insts[p as usize].op, |v| {
-                        if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(p)));
-                        }
-                    });
-                }
-                for &id in &self.blocks[b].body {
-                    for_each_operand(&self.insts[id as usize].op, |v| {
-                        if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(id)));
-                        }
-                    });
-                }
-                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                    use_sites[u as usize].push((b, None));
-                }
-            }
+            let mut effects: Option<Vec<Effect>> = None;
+            let mut use_sites: Option<Vec<Vec<(usize, Option<u32>)>>> = None;
 
             let collect_region = |start: usize,
                                   entry: usize,
@@ -7628,6 +7599,35 @@ impl Module {
                     continue;
                 }
 
+                // Build `effects` and `use_sites` lazily once per round, before the
+                // first candidate can mutate blocks, so shaders without adjacent
+                // same-condition diamonds skip the full-module scan and allocation.
+                let effects = effects.get_or_insert_with(|| self.effects());
+                let use_sites = use_sites.get_or_insert_with(|| {
+                    let mut sites: Vec<Vec<(usize, Option<u32>)>> =
+                        vec![Vec::new(); self.insts.len()];
+                    for &b in &tree.order {
+                        for &p in &self.blocks[b].phis {
+                            for_each_operand(&self.insts[p as usize].op, |v| {
+                                if let V::Inst(u) = v {
+                                    sites[u as usize].push((b, Some(p)));
+                                }
+                            });
+                        }
+                        for &id in &self.blocks[b].body {
+                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                if let V::Inst(u) = v {
+                                    sites[u as usize].push((b, Some(id)));
+                                }
+                            });
+                        }
+                        if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                            sites[u as usize].push((b, None));
+                        }
+                    }
+                    sites
+                });
+
                 let join1_body_set: FxHashSet<u32> = self.blocks[join1].body.iter().copied().collect();
                 let reg_t2_set: FxHashSet<usize> = reg_t2.iter().copied().collect();
                 let reg_f2_set: FxHashSet<usize> = reg_f2.iter().copied().collect();
@@ -7641,7 +7641,7 @@ impl Module {
                 let mut ok = true;
 
                 for &m in self.blocks[join1].body.iter().rev() {
-                    if !self.is_hoistable_pure(&effects, m, false) {
+                    if !self.is_hoistable_pure(effects, m, false) {
                         ok = false;
                         break;
                     }
@@ -11334,7 +11334,112 @@ impl Module {
             apart: Vec::new(),
         };
         state.apart = vec![false; state.loops.len()];
-        let op_uniform = |id: u32, uni: &[bool], state: &WaveUniform| -> bool {
+        struct PhiRegionCache {
+            visited: Vec<bool>,
+            can_escape: Vec<bool>,
+            region: Vec<usize>,
+            stack: Vec<usize>,
+            edges: FxHashMap<(usize, usize), Option<Vec<(V, usize)>>>,
+        }
+        impl PhiRegionCache {
+            fn guards_for(
+                &mut self,
+                blocks: &[super::Block],
+                tree: &Tree,
+                b: usize,
+                pred: usize,
+            ) -> Option<&[(V, usize)]> {
+                self.edges
+                    .entry((b, pred))
+                    .or_insert_with(|| {
+                        let n_blocks = blocks.len();
+                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
+                            return None;
+                        }
+                        if self.visited.len() < n_blocks {
+                            self.visited.resize(n_blocks, false);
+                            self.can_escape.resize(n_blocks, false);
+                        }
+                        let stop = if Module::dominates(&tree.idom, b, pred) {
+                            b
+                        } else {
+                            tree.idom[b]
+                        };
+                        for &u in &self.region {
+                            self.visited[u] = false;
+                            self.can_escape[u] = false;
+                        }
+                        self.region.clear();
+                        self.stack.clear();
+                        self.stack.push(pred);
+                        self.visited[pred] = true;
+                        self.region.push(pred);
+                        while let Some(x) = self.stack.pop() {
+                            if x == stop {
+                                continue;
+                            }
+                            if x == 0 {
+                                return None;
+                            }
+                            for &p in &tree.preds[x] {
+                                if !self.visited[p] {
+                                    self.visited[p] = true;
+                                    self.region.push(p);
+                                    self.stack.push(p);
+                                }
+                            }
+                        }
+                        let mut changed_esc = true;
+                        while changed_esc {
+                            changed_esc = false;
+                            for &u in &self.region {
+                                if u == pred || u == stop || self.can_escape[u] {
+                                    continue;
+                                }
+                                let escapes = successors(blocks[u].term).iter().any(|&s| {
+                                    !self.visited[s]
+                                        || (stop == b && s == stop)
+                                        || (s != pred && s != stop && self.can_escape[s])
+                                });
+                                if escapes {
+                                    self.can_escape[u] = true;
+                                    changed_esc = true;
+                                }
+                            }
+                        }
+                        let mut guards = Vec::new();
+                        for &x in &self.region {
+                            let Some(Term::CondBr(c, t, f)) = blocks[x].term else {
+                                continue;
+                            };
+                            if x == pred
+                                || x == stop
+                                || !self.visited[t]
+                                || !self.visited[f]
+                                || (stop == b && (t == stop || f == stop))
+                                || self.can_escape[t]
+                                || self.can_escape[f]
+                            {
+                                guards.push((c, x));
+                            }
+                        }
+                        Some(guards)
+                    })
+                    .as_deref()
+            }
+        }
+        let mut phi_cache = PhiRegionCache {
+            visited: Vec::new(),
+            can_escape: Vec::new(),
+            region: Vec::new(),
+            stack: Vec::new(),
+            edges: FxHashMap::default(),
+        };
+        let op_uniform = |id: u32,
+                          uni: &[bool],
+                          state: &WaveUniform,
+                          phi_cache: &mut PhiRegionCache|
+         -> bool {
             let here = state.block_of[id as usize];
             let is_u_at = |v: V, read: usize| match v {
                 V::Const(_) | V::Global(_) | V::Func(_) => true,
@@ -11370,80 +11475,12 @@ impl Module {
                     {
                         return false;
                     }
-                    let n_blocks = self.blocks.len();
-                    let mut visited = vec![false; n_blocks];
-                    let mut can_escape = vec![false; n_blocks];
-                    let mut region = Vec::new();
-                    let mut stack = Vec::new();
                     for &(_, pred) in incoming {
-                        if pred >= n_blocks || tree.idom[pred] == usize::MAX {
+                        let Some(guards) = phi_cache.guards_for(&self.blocks, tree, b, pred) else {
                             return false;
-                        }
-                        let stop = if Self::dominates(&tree.idom, b, pred) {
-                            b
-                        } else {
-                            tree.idom[b]
                         };
-                        for &u in &region {
-                            visited[u] = false;
-                            can_escape[u] = false;
-                        }
-                        region.clear();
-                        stack.clear();
-                        stack.push(pred);
-                        visited[pred] = true;
-                        region.push(pred);
-                        while let Some(x) = stack.pop() {
-                            if x == stop {
-                                continue;
-                            }
-                            if x == 0 {
-                                return false;
-                            }
-                            for &p in &tree.preds[x] {
-                                if !visited[p] {
-                                    visited[p] = true;
-                                    region.push(p);
-                                    stack.push(p);
-                                }
-                            }
-                        }
-                        let mut changed_esc = true;
-                        while changed_esc {
-                            changed_esc = false;
-                            for &u in &region {
-                                if u == pred || u == stop || can_escape[u] {
-                                    continue;
-                                }
-                                let escapes = successors(self.blocks[u].term).iter().any(|&s| {
-                                    !visited[s]
-                                        || (stop == b && s == stop)
-                                        || (s != pred && s != stop && can_escape[s])
-                                });
-                                if escapes {
-                                    can_escape[u] = true;
-                                    changed_esc = true;
-                                }
-                            }
-                        }
-                        for &x in &region {
-                            let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
-                                continue;
-                            };
-                            if is_u_at(c, x) {
-                                continue;
-                            }
-                            if x == pred || x == stop {
-                                return false;
-                            }
-                            if !visited[t]
-                                || !visited[f]
-                                || (stop == b && (t == stop || f == stop))
-                                || can_escape[t]
-                                || can_escape[f]
-                            {
-                                return false;
-                            }
+                        if !guards.iter().all(|&(c, x)| is_u_at(c, x)) {
+                            return false;
                         }
                     }
                     true
@@ -11552,7 +11589,7 @@ impl Module {
                 }
             }
             for id in 0..self.insts.len() as u32 {
-                if uni[id as usize] && !op_uniform(id, &uni, &state) {
+                if uni[id as usize] && !op_uniform(id, &uni, &state, &mut phi_cache) {
                     uni[id as usize] = false;
                     changed = true;
                 }
@@ -19402,5 +19439,133 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+
+    #[test]
+    fn fuse_same_cond_diamonds_skips_non_candidates_and_fuses_adjacent_pair() {
+        // Non-candidate: single diamond has no second adjacent diamond to fuse.
+        let mut s_no = crate::emit::shader::Shader::new(false);
+        let b0 = s_no.entry;
+        let b_t = s_no.m.new_block();
+        let b_f = s_no.m.new_block();
+        let b_j = s_no.m.new_block();
+        let k0 = s_no.m.i32(0);
+        let k1 = s_no.m.i32(1);
+        let tid = s_no.op(b0, "threadIdInGroup.i32", Attr::ReadNone, s_no.t.i32, 95, &[k0]);
+        let cond = s_no.m.cmp(b0, pred::EQ, tid, k0);
+        s_no.m.terminate(b0, Term::CondBr(cond, b_t, b_f));
+        let vt = s_no.m.bin(b_t, Bin::Add, tid, k1);
+        s_no.m.terminate(b_t, Term::Br(b_j));
+        s_no.m.terminate(b_f, Term::Br(b_j));
+        let p = s_no.m.phi(b_j, s_no.t.i32);
+        s_no.m.set_phi(p, vec![(vt, b_t), (k0, b_f)]);
+        let ptr = s_no.m.global("out", s_no.t.i32, 3);
+        s_no.m.store(b_j, ptr, p);
+        s_no.m.terminate(b_j, Term::Ret);
+        let before = s_no.m.write();
+        assert!(!s_no.m.fuse_same_cond_diamonds());
+        assert_eq!(s_no.m.write(), before);
+
+        // Adjacent same-condition diamonds with an instruction in join1.body
+        // sunk into t2 (exercises lazy `effects` + `use_sites` construction).
+        let mut s = crate::emit::shader::Shader::new(false);
+        let e = s.entry;
+        let t1 = s.m.new_block();
+        let f1 = s.m.new_block();
+        let j1 = s.m.new_block();
+        let t2 = s.m.new_block();
+        let f2 = s.m.new_block();
+        let j2 = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let tid = s.op(e, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+        let cond = s.m.cmp(e, pred::EQ, tid, k0);
+        s.m.terminate(e, Term::CondBr(cond, t1, f1));
+        let a1 = s.m.bin(t1, Bin::Add, tid, k1);
+        s.m.terminate(t1, Term::Br(j1));
+        let a2 = s.m.bin(f1, Bin::Add, tid, k2);
+        s.m.terminate(f1, Term::Br(j1));
+        let phi1 = s.m.phi(j1, s.t.i32);
+        s.m.set_phi(phi1, vec![(a1, t1), (a2, f1)]);
+        let only_t2 = s.m.bin(j1, Bin::Xor, tid, k1);
+        s.m.terminate(j1, Term::CondBr(cond, t2, f2));
+        let b1 = s.m.bin(t2, Bin::Add, phi1, only_t2);
+        s.m.terminate(t2, Term::Br(j2));
+        let b2 = s.m.bin(f2, Bin::Add, phi1, k2);
+        s.m.terminate(f2, Term::Br(j2));
+        let phi2 = s.m.phi(j2, s.t.i32);
+        s.m.set_phi(phi2, vec![(b1, t2), (b2, f2)]);
+        let ptr = s.m.global("out", s.t.i32, 3);
+        s.m.store(j2, ptr, phi2);
+        s.m.terminate(j2, Term::Ret);
+
+        assert!(s.m.fuse_same_cond_diamonds());
+        assert!(s.m.blocks[j1].term.is_none());
+        assert!(s.m.blocks[j1].body.is_empty());
+        assert!(!s.m.fuse_same_cond_diamonds());
+    }
+
+    #[test]
+    fn wave_uniformity_cached_phi_regions_handle_multiple_uniform_and_divergent_phis() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let entry = s.entry;
+        let uni_t = s.m.new_block();
+        let uni_f = s.m.new_block();
+        let uni_j = s.m.new_block();
+        let div_t = s.m.new_block();
+        let div_f = s.m.new_block();
+        let div_j = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let h = s.root_cbv_handle(0);
+        let cb = s.op(entry, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+        let uni_flt = s.m.extract(entry, cb, 0);
+        let uni_v = s.m.cast(entry, Cast::Bitcast, uni_flt, s.t.i32);
+        let tid = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+        let uni_cond = s.m.cmp(entry, pred::EQ, uni_v, k0);
+        s.m.terminate(entry, Term::CondBr(uni_cond, uni_t, uni_f));
+        s.m.terminate(uni_t, Term::Br(uni_j));
+        s.m.terminate(uni_f, Term::Br(uni_j));
+
+        let mut uni_phis = Vec::new();
+        for n in 0..8 {
+            let kn = s.m.i32(n);
+            let p = s.m.phi(uni_j, s.t.i32);
+            s.m.set_phi(p, vec![(kn, uni_t), (k1, uni_f)]);
+            uni_phis.push(p);
+        }
+        let div_cond = s.m.cmp(uni_j, pred::EQ, tid, k0);
+        s.m.terminate(uni_j, Term::CondBr(div_cond, div_t, div_f));
+        s.m.terminate(div_t, Term::Br(div_j));
+        s.m.terminate(div_f, Term::Br(div_j));
+
+        let mut div_phis = Vec::new();
+        for _ in 0..8 {
+            let p = s.m.phi(div_j, s.t.i32);
+            s.m.set_phi(p, vec![(k1, div_t), (k2, div_f)]);
+            div_phis.push(p);
+        }
+        let mut acc = uni_phis[0];
+        for &p in uni_phis.iter().skip(1).chain(&div_phis) {
+            acc = s.m.bin(div_j, Bin::Add, acc, p);
+        }
+        let ptr = s.m.global("out", s.t.i32, 3);
+        s.m.store(div_j, ptr, acc);
+        s.m.terminate(div_j, Term::Ret);
+
+        for strict in [false, true] {
+            s.m.set_wave_uniform(strict, true);
+            let facts = s.m.wave_uniformity();
+            for &p in &uni_phis {
+                let V::Inst(id) = p else { unreachable!() };
+                assert!(facts.uni[id as usize], "uniform diamond phi must stay uniform (strict={strict})");
+            }
+            for &p in &div_phis {
+                let V::Inst(id) = p else { unreachable!() };
+                assert!(!facts.uni[id as usize], "divergent diamond phi must be non-uniform (strict={strict})");
+            }
+        }
     }
 }
