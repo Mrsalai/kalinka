@@ -68,6 +68,27 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// When an upscaler or render-scale change takes effect: through the
+/// title's frame reset when the upscaler is taken while the title runs,
+/// unless `LARP_DEFER_UPSCALER_RESET` keeps it for the next start (the menu
+/// saves the value either way). Making the upscaler's targets again while
+/// frames are in flight lost the device on some setups.
+fn upscaler_when(live: bool, defer: bool) -> When {
+    if !live {
+        When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
+    } else if defer {
+        When::Start("upscaler changes are kept for the next start by LARP_DEFER_UPSCALER_RESET")
+    } else {
+        When::Reset
+    }
+}
+
+/// `LARP_DEFER_UPSCALER_RESET`, read once.
+fn defer_upscaler_reset() -> bool {
+    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFER.get_or_init(|| larp_core::switch::on("LARP_DEFER_UPSCALER_RESET"))
+}
+
 fn definitions() -> impl Iterator<Item = &'static Setting> {
     SETTINGS.iter().chain(panels::EXTRA)
 }
@@ -96,8 +117,8 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) => {
+                upscaler_when(larp_gpu::dlss::live(), defer_upscaler_reset())
             }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
@@ -1598,6 +1619,27 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upscaler_changes_can_wait_for_the_next_start_without_holding_frame_generation() {
+        assert_eq!(upscaler_when(true, false), When::Reset);
+        assert!(matches!(upscaler_when(true, true), When::Start(_)));
+        assert!(matches!(upscaler_when(false, false), When::Start(_)));
+        assert!(matches!(upscaler_when(false, true), When::Start(_)));
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::FrameGeneration)
+            .unwrap();
+        let opt = Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert_eq!(opt.when(true), When::Now);
+    }
 
     #[test]
     fn low_draw_scale_floors_objects_but_keeps_scaling_grass_and_culling() {
