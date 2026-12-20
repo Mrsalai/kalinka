@@ -169,7 +169,7 @@ export function applyPresetSettings(settings: Values, label?: string): Promise<v
   return flushSettingWrites(label)
 }
 
-let historyEntry: { profile: string; dataDir: string; id?: string; undo?: GraphicsPreset } | undefined
+let historyEntry: { profile: string; dataDir: string; id?: string; undo?: GraphicsPreset & { applied: GraphicsPreset } } | undefined
 
 export function clearPresetHistory(): void {
   historyEntry = undefined
@@ -196,9 +196,21 @@ export function presetUndo(edit: GraphicsPreset): GraphicsPreset {
   }
 }
 
+// Undo only what the action changed and the player hasn't edited since.
+export function prunePresetUndo(undo: GraphicsPreset, applied: GraphicsPreset): void {
+  const current = presetUndo(undo)
+  for (const key of Object.keys(undo.launch) as (keyof LaunchOptions)[]) {
+    if (undo.launch[key] === applied.launch[key] || current.launch[key] !== applied.launch[key]) delete undo.launch[key]
+  }
+  for (const key of Object.keys(undo.settings)) {
+    if (undo.settings[key] === applied.settings[key] || current.settings[key] !== applied.settings[key]) delete undo.settings[key]
+  }
+}
+
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
-  const undo = presetUndo(edit)
+  const applied = { launch: { ...edit.launch }, settings: { ...edit.settings } }
+  const undo = { ...presetUndo(edit), applied }
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }
@@ -219,6 +231,7 @@ export function applyGraphicsPreset(id: string): void {
 export function undoGraphicsPreset(): void {
   const entry = presetHistory()
   if (!entry?.undo || state.editingProfile) return
+  prunePresetUndo(entry.undo, entry.undo.applied)
   for (const key of presetOverrides()) delete entry.undo.settings[key]
   applyPreset(entry.undo, t('Undo'))
   entry.undo = undefined

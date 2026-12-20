@@ -116,6 +116,47 @@ test('all four graphics tiers preserve the console profile and personal choices 
   }
 })
 
+test('Undo restores only preset changes that have not been edited since', () => {
+  const app = fixture('rdna3')
+  app.applyGraphicsPreset('quality')
+  app.applyGraphicsPreset('balanced')
+  assert.equal(app.values.crowd_density, '75%')
+  // Both presets use Full and 2×. The draw distance was changed by Balanced, then edited again.
+  app.values.texture_detail = '1 level down'
+  delete app.values.frame_generation
+  app.pendingSettingWrites.draw_scale = '90%'
+  app.undoGraphicsPreset()
+  assert.equal(app.values.texture_detail, '1 level down')
+  assert.equal(app.settingValue('frame_generation'), 'default')
+  assert.equal(app.values.crowd_density, '100%')
+  assert.deepEqual(app.writes.at(-1), { draw_scale: '90%', crowd_density: '100%', traffic_density: '100%' })
+})
+
+test('Undo remembers the values applied even if the caller reuses the edit', () => {
+  const app = fixture()
+  const edit = { launch: { console: 'series-x' }, settings: { motion_blur: 'off' } }
+  app.applyWithUndo(edit, 'Test')
+  edit.launch.console = 'series-s'
+  edit.settings.motion_blur = 'on'
+  app.undoGraphicsPreset()
+  assert.equal(app.config.launch.console, 'series-s')
+  assert.equal(app.values.motion_blur, 'on')
+})
+
+test('Undo on Pro keeps a later detail edit even when Series X shares its console value', () => {
+  const app = fixture()
+  app.tab = 'Settings'
+  app.applyConsoleProfile('series-x')
+  app.applyConsoleProfile('ps5-pro')
+  app.values.bvh_quality = 'high'
+  assert.match(app.renderConsoleProfileControl(), /undo-preset/)
+  assert.doesNotMatch(app.renderPresetRow(), /undo-preset/)
+  app.undoGraphicsPreset()
+  assert.equal(app.activeConsoleProfile(), 'series-x')
+  assert.equal(app.values.bvh_quality, 'high')
+  assert.equal(app.settingValue('tree_tessellation_enabled'), 'default')
+})
+
 test('Series S and X switches and Undo only change the console, preserving custom detail, RR and Reflex', () => {
   const app = fixture()
   Object.assign(app.values, {
