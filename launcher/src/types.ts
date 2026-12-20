@@ -80,6 +80,11 @@ export interface LaunchOptions {
   dsGyroTightening: number | null
   dsGyroDeadzone: number | null
   dsGyroAccel: number | null
+  dsGyroTouch: boolean
+  dsGyroSteering: boolean
+  dsGyroSteeringSens: number | null
+  dsGyroSteeringDeadzone: number | null
+  dsGyroSteeringLock: number | null
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

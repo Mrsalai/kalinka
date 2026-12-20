@@ -32,14 +32,85 @@ const DEFAULT_ACCEL_MAX: f32 = 1.0;
 const DEFAULT_ACCEL_MIN_DPS: f32 = 5.0;
 const DEFAULT_ACCEL_MAX_DPS: f32 = 75.0;
 const AUTO_CAL_MAX_BIAS_DPS: f32 = 15.0;
+const DEFAULT_STEERING_SENS: f32 = 1.0;
+const DEFAULT_STEERING_DEADZONE_DEG: f32 = 1.5;
+const DEFAULT_STEERING_LOCK_DEG: f32 = 45.0;
+const STEERING_SETTLE_S: f32 = 0.4;
+const STEERING_STALE: Duration = Duration::from_millis(250);
+const STEERING_OUT_RESET: Duration = Duration::from_millis(500);
+const TAP_WINDOW: Duration = Duration::from_millis(350);
+const TAP_SLIP_FRAC: f32 = 0.06;
 
 static DRIVING_SEAT: AtomicBool = AtomicBool::new(false);
 static WEAPON_HELD: AtomicBool = AtomicBool::new(false);
 static WEAPON_DETECTION_READY: AtomicBool = AtomicBool::new(false);
 static WORLD_PAUSED: AtomicBool = AtomicBool::new(false);
+static STEERING_LIVE: AtomicBool = AtomicBool::new(false);
+static STEERING_RECENTER_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static STEERING_LAST_IN_SEAT: AtomicBool = AtomicBool::new(false);
+static STEERING_LEFT_SEAT_AT: std::sync::LazyLock<std::sync::Mutex<Option<Instant>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+static STEERING_PADS: std::sync::LazyLock<std::sync::Mutex<Vec<(u64, f32, Instant)>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
 
 pub(crate) fn enabled_from_env() -> bool {
     std::env::var("LARP_DS_GYRO").as_deref() == Ok("1")
+}
+
+pub(crate) fn steering_enabled_from_env() -> bool {
+    std::env::var("LARP_DS_GYRO_STEERING").as_deref() == Ok("1")
+}
+
+pub(crate) fn touch_gate_from_env() -> bool {
+    std::env::var("LARP_DS_GYRO_TOUCH").as_deref() == Ok("1")
+}
+
+pub(crate) fn steering_live() -> bool {
+    STEERING_LIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn update_steering_context(in_driving_seat: bool, blocked: bool, now: Instant) {
+    if !steering_enabled_from_env() {
+        STEERING_LIVE.store(false, Ordering::Release);
+        STEERING_LAST_IN_SEAT.store(false, Ordering::Release);
+        return;
+    }
+    STEERING_LIVE.store(in_driving_seat && !blocked, Ordering::Release);
+    let was_in = STEERING_LAST_IN_SEAT.swap(in_driving_seat, Ordering::AcqRel);
+    if !in_driving_seat {
+        if was_in {
+            *STEERING_LEFT_SEAT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
+        return;
+    }
+    let left_at = STEERING_LEFT_SEAT_AT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !was_in && left_at.is_none_or(|t| now.saturating_duration_since(t) >= STEERING_OUT_RESET) {
+        STEERING_RECENTER_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn forget_steering(id: u64) {
+    STEERING_PADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.0 != id);
+}
+
+pub(crate) fn current_steering() -> f32 {
+    if !steering_live() {
+        return 0.0;
+    }
+    let now = Instant::now();
+    STEERING_PADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| now.saturating_duration_since(p.2) < STEERING_STALE)
+        .max_by_key(|p| p.2)
+        .map_or(0.0, |p| p.1)
+}
+
+pub(crate) fn wheel_curve(tilt_deg: f32, deadzone_deg: f32, lock_deg: f32, sensitivity: f32) -> f32 {
+    let span = (lock_deg - deadzone_deg).max(1.0);
+    let past = (tilt_deg.abs() - deadzone_deg).max(0.0) * tilt_deg.signum();
+    (past * sensitivity / span).clamp(-1.0, 1.0)
 }
 
 pub(crate) fn set_driving_seat(driving: bool) {
@@ -64,15 +135,19 @@ pub(crate) struct SampleContext {
     pub weapon_held: bool,
     pub weapon_detection_ready: bool,
     pub paused: bool,
+    pub touched: bool,
+    pub steering_live: bool,
 }
 
 impl SampleContext {
-    fn from_globals() -> Self {
+    fn from_globals(touched: bool) -> Self {
         Self {
             in_driving_seat: DRIVING_SEAT.load(Ordering::Acquire),
             weapon_held: WEAPON_HELD.load(Ordering::Acquire),
             weapon_detection_ready: WEAPON_DETECTION_READY.load(Ordering::Acquire),
             paused: WORLD_PAUSED.load(Ordering::Acquire),
+            touched,
+            steering_live: steering_live(),
         }
     }
 }
@@ -147,6 +222,13 @@ pub struct Settings {
     pub space: GyroSpace,
     pub driving: DrivingMode,
     pub auto_calibrate: bool,
+    /// Only aim while a finger touches the DualSense / DualShock 4 touchpad (ratcheting).
+    pub touch_gate: bool,
+    /// Tilt-based gyro steering wheel while driving (from `joisful/vodka-dualsense`).
+    pub steering: bool,
+    pub steering_sensitivity: f32,
+    pub steering_deadzone_deg: f32,
+    pub steering_lock_deg: f32,
 }
 
 impl Default for Settings {
@@ -164,13 +246,20 @@ impl Default for Settings {
             space: GyroSpace::Player,
             driving: DrivingMode::R3Toggle,
             auto_calibrate: true,
+            touch_gate: false,
+            steering: false,
+            steering_sensitivity: DEFAULT_STEERING_SENS,
+            steering_deadzone_deg: DEFAULT_STEERING_DEADZONE_DEG,
+            steering_lock_deg: DEFAULT_STEERING_LOCK_DEG,
         }
     }
 }
 
 impl Settings {
     pub fn from_env() -> Option<Self> {
-        if !enabled_from_env() {
+        let gyro_on = enabled_from_env();
+        let steering = steering_enabled_from_env();
+        if !gyro_on && !steering {
             return None;
         }
         let gain = |key: &str| {
@@ -200,6 +289,10 @@ impl Settings {
         let space = GyroSpace::from_env(std::env::var("LARP_DS_GYRO_SPACE").ok().as_deref());
         let driving = DrivingMode::from_env(std::env::var("LARP_DS_GYRO_DRIVING").ok().as_deref());
         let auto_calibrate = std::env::var("LARP_DS_GYRO_AUTOCAL").as_deref() != Ok("0");
+        let touch_gate = touch_gate_from_env();
+        let steering_sensitivity = env_f32("LARP_DS_GYRO_STEERING_SENS", DEFAULT_STEERING_SENS, 0.2, 5.0);
+        let steering_deadzone_deg = env_f32("LARP_DS_GYRO_STEERING_DEADZONE", DEFAULT_STEERING_DEADZONE_DEG, 0.0, 15.0);
+        let steering_lock_deg = env_f32("LARP_DS_GYRO_STEERING_LOCK", DEFAULT_STEERING_LOCK_DEG, 10.0, 90.0);
         Some(Self {
             gain_x: gain("LARP_DS_GYRO_X"),
             gain_y: gain("LARP_DS_GYRO_Y") * if invert { -1.0 } else { 1.0 },
@@ -213,6 +306,11 @@ impl Settings {
             space,
             driving,
             auto_calibrate,
+            touch_gate,
+            steering,
+            steering_sensitivity,
+            steering_deadzone_deg,
+            steering_lock_deg,
         })
     }
 
@@ -648,6 +746,7 @@ impl Tracker {
 
     /// Reads one Sony HID input report (DualSense USB `0x01`/BT `0x31`, or
     /// DualShock 4 USB `0x01`/BT `0x11`), using global game context.
+    #[cfg(test)]
     pub fn sample_sony(
         &mut self,
         pad: Sony,
@@ -657,7 +756,56 @@ impl Tracker {
         buttons: u32,
         now: Instant,
     ) -> Option<Motion> {
-        self.sample_sony_with_context(pad, data, bluetooth, l2, buttons, SampleContext::from_globals(), now)
+        self.sample_sony_with_context(pad, data, bluetooth, l2, buttons, SampleContext::from_globals(false), now)
+    }
+
+    /// Reads one Sony HID input report with capacitive touchpad state and returns
+    /// `(motion, imu_reading)` so gravity-based gyro steering can reuse the
+    /// exact calibrated sensor values without double-parsing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_sony_full(
+        &mut self,
+        pad: Sony,
+        data: &[u8],
+        bluetooth: bool,
+        l2: f32,
+        buttons: u32,
+        touched: bool,
+        now: Instant,
+    ) -> (Option<Motion>, Option<([f32; 3], [f32; 3], f32)>) {
+        let Some((gyro_off, accel_off, tick, ts_kind)) = sony_sensor_layout(pad, data, bluetooth) else {
+            self.reset_active();
+            self.tick_initialized = false;
+            self.last_sample = None;
+            return (None, None);
+        };
+        let dt_step = self.compute_tick_dt(tick, ts_kind, now);
+        let raw_gyro = [
+            self.cal.gyro[0].rate(signed(data, gyro_off)),
+            self.cal.gyro[1].rate(signed(data, gyro_off + 2)),
+            self.cal.gyro[2].rate(signed(data, gyro_off + 4)),
+        ];
+        let raw_accel = [
+            self.cal.accel[0].rate(signed(data, accel_off)),
+            self.cal.accel[1].rate(signed(data, accel_off + 2)),
+            self.cal.accel[2].rate(signed(data, accel_off + 4)),
+        ];
+        let dt_s = dt_step.unwrap_or_default().as_secs_f32();
+        let motion = if enabled_from_env() {
+            self.process_sample(raw_gyro, Some(raw_accel), dt_step, l2, buttons, SampleContext::from_globals(touched), now)
+        } else {
+            None
+        };
+        let cal_gyro = [
+            raw_gyro[0] - self.stillness.bias[0],
+            raw_gyro[1] - self.stillness.bias[1],
+            raw_gyro[2] - self.stillness.bias[2],
+        ];
+        (motion, Some((cal_gyro, raw_accel, dt_s)))
+    }
+
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
     }
 
     #[cfg(test)]
@@ -749,7 +897,7 @@ impl Tracker {
             sensor_ns,
             l2,
             buttons,
-            SampleContext::from_globals(),
+            SampleContext::from_globals(true),
             now,
         )
     }
@@ -878,7 +1026,11 @@ impl Tracker {
         if !ctx.in_driving_seat {
             self.driving_toggle_on = false;
         }
-        if ctx.paused {
+        if ctx.paused || (self.settings.touch_gate && !ctx.touched) {
+            return false;
+        }
+        if ctx.in_driving_seat && ctx.steering_live {
+            self.driving_toggle_on = false;
             return false;
         }
 
@@ -1074,6 +1226,143 @@ fn sony_sensor_layout(
             Some((15, 21, tick, TimestampKind::Ds4Tick))
         }
         _ => None,
+    }
+}
+
+/// Detects a quick two-finger tap on the touchpad to recenter gyro steering.
+#[derive(Default)]
+pub(super) struct TwoFingerTap {
+    since: Option<Instant>,
+    from: [Option<(u8, u16, u16)>; 2],
+    both: bool,
+    spoiled: bool,
+}
+
+impl TwoFingerTap {
+    pub(super) fn update(&mut self, touch: &super::touchpad::TouchPackets, clicked: bool, now: Instant) -> bool {
+        let mut tapped = false;
+        for frame in touch.as_slice() {
+            if frame.points.iter().all(Option::is_none) {
+                tapped |= self.both
+                    && !self.spoiled
+                    && self.since.is_some_and(|s| now.saturating_duration_since(s) <= TAP_WINDOW);
+                *self = Self::default();
+                continue;
+            }
+            self.since.get_or_insert(now);
+            self.both |= frame.points.iter().all(Option::is_some);
+            for finger in frame.points.iter().flatten() {
+                let known = self.from.iter().flatten().find(|k| k.0 == finger.id).copied();
+                match known {
+                    Some((_, x, y)) => {
+                        let far = (f32::from(finger.x) - f32::from(x))
+                            .hypot(f32::from(finger.y) - f32::from(y));
+                        self.spoiled |= far > TAP_SLIP_FRAC * f32::from(frame.width);
+                    }
+                    None => match self.from.iter_mut().find(|slot| slot.is_none()) {
+                        Some(slot) => *slot = Some((finger.id, finger.x, finger.y)),
+                        None => self.spoiled = true,
+                    },
+                }
+            }
+        }
+        self.spoiled |= clicked && self.since.is_some();
+        tapped
+    }
+}
+
+/// Per-controller gravity-fused tilt tracker for gyro steering.
+pub(super) struct SteeringTilt {
+    up: Option<[f32; 3]>,
+    center_deg: Option<f32>,
+    seen_gen: u32,
+    tap: TwoFingerTap,
+    deadzone_deg: f32,
+    lock_deg: f32,
+    sensitivity: f32,
+    enabled: bool,
+}
+
+impl SteeringTilt {
+    pub(super) fn from_settings(s: Settings) -> Self {
+        Self {
+            up: None,
+            center_deg: None,
+            seen_gen: STEERING_RECENTER_GEN.load(Ordering::Acquire),
+            tap: TwoFingerTap::default(),
+            deadzone_deg: s.steering_deadzone_deg,
+            lock_deg: s.steering_lock_deg,
+            sensitivity: s.steering_sensitivity,
+            enabled: s.steering,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update(
+        &mut self,
+        id: u64,
+        gyro_dps: [f32; 3],
+        accel_g: [f32; 3],
+        dt_s: f32,
+        touch: &super::touchpad::TouchPackets,
+        clicked: bool,
+        now: Instant,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let tapped = self.tap.update(touch, clicked, now) && steering_live();
+        let Some(tilt_deg) = self.tilt_deg(gyro_dps, accel_g, dt_s) else {
+            return;
+        };
+        let recenter_gen = STEERING_RECENTER_GEN.load(Ordering::Acquire);
+        if tapped || recenter_gen != self.seen_gen || self.center_deg.is_none() {
+            self.seen_gen = recenter_gen;
+            self.center_deg = Some(tilt_deg);
+            if tapped {
+                tracing::info!("gyro steering recentered (two-finger touchpad tap)");
+            }
+        }
+        let turned = wheel_curve(
+            tilt_deg - self.center_deg.unwrap_or(tilt_deg),
+            self.deadzone_deg,
+            self.lock_deg,
+            self.sensitivity,
+        );
+        let mut pads = STEERING_PADS.lock().unwrap_or_else(|e| e.into_inner());
+        match pads.iter_mut().find(|p| p.0 == id) {
+            Some(entry) => *entry = (id, turned, now),
+            None => pads.push((id, turned, now)),
+        }
+    }
+
+    fn tilt_deg(&mut self, gyro_dps: [f32; 3], accel_g: [f32; 3], dt_s: f32) -> Option<f32> {
+        let force = (accel_g[0] * accel_g[0] + accel_g[1] * accel_g[1] + accel_g[2] * accel_g[2]).sqrt();
+        let steady = (0.7..1.3).contains(&force);
+        let up = match (self.up, dt_s > 0.0 && dt_s <= 0.1) {
+            (Some(up), true) => {
+                let to_rad = std::f32::consts::PI / 180.0 * dt_s;
+                let w = [gyro_dps[0] * to_rad, gyro_dps[1] * to_rad, gyro_dps[2] * to_rad];
+                let turned = [
+                    up[0] - (w[1] * up[2] - w[2] * up[1]),
+                    up[1] - (w[2] * up[0] - w[0] * up[2]),
+                    up[2] - (w[0] * up[1] - w[1] * up[0]),
+                ];
+                let share = if steady { 1.0 - (-dt_s / STEERING_SETTLE_S).exp() } else { 0.0 };
+                let denom = force.max(0.1);
+                [0, 1, 2].map(|i| turned[i] + (accel_g[i] / denom - turned[i]) * share)
+            }
+            _ if steady => accel_g,
+            _ => return None,
+        };
+        let len = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+        if !len.is_finite() || len < 0.1 {
+            self.up = None;
+            return None;
+        }
+        let up = [up[0] / len, up[1] / len, up[2] / len];
+        self.up = Some(up);
+        Some((-up[0]).atan2(up[1].hypot(up[2])).to_degrees())
     }
 }
 
@@ -1687,5 +1976,32 @@ mod tests {
         assert!(l2_or_weapon.sample_sony_with_context(Sony::DualSense, &data, false, 0.0, 0, SampleContext { in_driving_seat: true, weapon_held: true, ..ready }, now + Duration::from_millis(12)).is_some());
         // Unarmed driving with L2 held stays off when DrivingMode::Off (brake doesn't trigger gyro).
         assert!(l2_or_weapon.sample_sony_with_context(Sony::DualSense, &data, false, 1.0, 0, SampleContext { in_driving_seat: true, ..ready }, now + Duration::from_millis(16)).is_none());
+    }
+
+    #[test]
+    fn touch_gate_and_gyro_steering_work_accurately() {
+        let now = Instant::now();
+        let data = dualsense_usb(0, -160);
+        let mut gated = Tracker::with_settings(
+            ImuCalibration::default(),
+            Settings {
+                smoothing_ms: 0.0,
+                tightening_dps: 0.0,
+                deadzone_dps: 0.0,
+                space: GyroSpace::Local,
+                driving: DrivingMode::R3Toggle,
+                auto_calibrate: false,
+                touch_gate: true,
+                ..Settings::default()
+            },
+        );
+        gated.use_native_look();
+        assert!(gated.sample_sony_with_context(Sony::DualSense, &data, false, 1.0, 0, SampleContext { touched: false, ..Default::default() }, now).is_none());
+        assert!(gated.sample_sony_with_context(Sony::DualSense, &data, false, 1.0, 0, SampleContext { touched: true, ..Default::default() }, now + Duration::from_millis(4)).is_some());
+        assert!(gated.sample_sony_with_context(Sony::DualSense, &data, false, 1.0, RIGHT_STICK, SampleContext { in_driving_seat: true, touched: true, steering_live: true, ..Default::default() }, now + Duration::from_millis(8)).is_none());
+
+        assert_eq!(wheel_curve(1.0, 1.5, 45.0, 1.0), 0.0);
+        assert!((wheel_curve(23.25, 1.5, 45.0, 1.0) - 0.5).abs() < 1e-4);
+        assert_eq!(wheel_curve(90.0, 1.5, 45.0, 1.0), 1.0);
     }
 }

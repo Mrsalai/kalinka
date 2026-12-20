@@ -254,6 +254,48 @@ export const launchFields: LaunchFieldMeta[] = [
     placeholder: '1',
   },
   {
+    key: 'dsGyroTouch',
+    label: 'Touchpad Gyro Gate',
+    description: 'Only turn the camera while a finger touches the DualSense or DualShock 4 touchpad.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSteering',
+    label: 'Gyro Steering',
+    description: 'Tilt your DualSense or DualShock 4 to steer vehicles. Two-finger touchpad tap recenters.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSteeringSens',
+    label: 'Steering Sensitivity',
+    description: 'How sharply tilting the controller turns the wheel.',
+    control: 'decimal',
+    min: 0.2,
+    max: 5,
+    unit: '×',
+    placeholder: '1',
+  },
+  {
+    key: 'dsGyroSteeringDeadzone',
+    label: 'Steering Deadzone',
+    description: 'Tilt angle around center that does not steer.',
+    control: 'decimal',
+    min: 0,
+    max: 15,
+    unit: '°',
+    placeholder: '1.5',
+  },
+  {
+    key: 'dsGyroSteeringLock',
+    label: 'Steering Lock Angle',
+    description: 'Tilt angle in degrees for full steering lock at 1× sensitivity.',
+    control: 'integer',
+    min: 10,
+    max: 90,
+    unit: '°',
+    placeholder: '45',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: '',
@@ -591,6 +633,7 @@ export const dualsenseFields: string[] = [
   'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics',
   'dsGyro', 'dsGyroActivation', 'dsGyroDriving', 'dsGyroSpace', 'dsGyroX', 'dsGyroY',
   'dsGyroInvertY', 'dsGyroSmoothing', 'dsGyroTightening', 'dsGyroDeadzone', 'dsGyroAccel',
+  'dsGyroTouch', 'dsGyroSteering', 'dsGyroSteeringSens', 'dsGyroSteeringDeadzone', 'dsGyroSteeringLock',
 ]
 
 /** Response of each controller stick (applied live). */

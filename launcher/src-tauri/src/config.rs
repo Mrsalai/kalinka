@@ -151,6 +151,11 @@ pub struct LaunchOptions {
     pub ds_gyro_tightening: Option<f32>,
     pub ds_gyro_deadzone: Option<f32>,
     pub ds_gyro_accel: Option<f32>,
+    pub ds_gyro_touch: bool,
+    pub ds_gyro_steering: bool,
+    pub ds_gyro_steering_sens: Option<f32>,
+    pub ds_gyro_steering_deadzone: Option<f32>,
+    pub ds_gyro_steering_lock: Option<i64>,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -240,6 +245,11 @@ impl Default for LaunchOptions {
             ds_gyro_tightening: Some(3.0),
             ds_gyro_deadzone: Some(0.5),
             ds_gyro_accel: Some(1.0),
+            ds_gyro_touch: false,
+            ds_gyro_steering: false,
+            ds_gyro_steering_sens: Some(1.0),
+            ds_gyro_steering_deadzone: Some(1.5),
+            ds_gyro_steering_lock: Some(45),
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -529,6 +539,24 @@ impl Config {
                 .ds_gyro_accel
                 .is_none_or(|v| v.is_finite() && (1.0..=4.0).contains(&v)),
             "Choose gyro acceleration between 1 and 4×"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_sens
+                .is_none_or(|v| v.is_finite() && (0.2..=5.0).contains(&v)),
+            "Choose gyro steering sensitivity between 0.2 and 5×"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_deadzone
+                .is_none_or(|v| v.is_finite() && (0.0..=15.0).contains(&v)),
+            "Choose gyro steering deadzone between 0 and 15°"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_lock
+                .is_none_or(|v| (10..=90).contains(&v)),
+            "Choose gyro steering lock angle between 10 and 90°"
         );
         ensure!(
             matches!(

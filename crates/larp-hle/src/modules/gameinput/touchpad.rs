@@ -142,6 +142,12 @@ impl TouchPackets {
         &self.frames[..self.len]
     }
 
+    pub(super) fn any_touch(&self) -> bool {
+        self.as_slice()
+            .last()
+            .is_some_and(|frame| frame.points.iter().any(Option::is_some))
+    }
+
     fn push(&mut self, frame: TouchFrame) {
         if self.len < self.frames.len() {
             self.frames[self.len] = frame;

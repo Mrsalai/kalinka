@@ -7,11 +7,12 @@ test('Native gyro exposes activation, driving mode, gravity space, sensitivity, 
   assert.deepEqual(keys, [
     'dsGyro', 'dsGyroActivation', 'dsGyroDriving', 'dsGyroSpace', 'dsGyroX', 'dsGyroY',
     'dsGyroInvertY', 'dsGyroSmoothing', 'dsGyroTightening', 'dsGyroDeadzone', 'dsGyroAccel',
+    'dsGyroTouch', 'dsGyroSteering', 'dsGyroSteeringSens', 'dsGyroSteeringDeadzone', 'dsGyroSteeringLock',
   ])
   const fields = keys.map(key => launchFields.find(field => field.key === key))
   assert.deepEqual(
     fields.map(field => field.control),
-    ['toggle', 'select', 'select', 'select', 'integer', 'integer', 'toggle', 'integer', 'decimal', 'decimal', 'decimal'],
+    ['toggle', 'select', 'select', 'select', 'integer', 'integer', 'toggle', 'integer', 'decimal', 'decimal', 'decimal', 'toggle', 'toggle', 'decimal', 'decimal', 'integer'],
   )
   assert.equal(fields[0].label, 'Gyroscope Aiming')
   assert.deepEqual(fields[1].choices.map(([value]) => value), ['l2_hold', 'weapon', 'l2_or_weapon', 'always_on'])
@@ -24,4 +25,7 @@ test('Native gyro exposes activation, driving mode, gravity space, sensitivity, 
   assert.deepEqual([fields[8].min, fields[8].max, fields[8].unit], [0, 20, '°/s'])
   assert.deepEqual([fields[9].min, fields[9].max, fields[9].unit], [0, 5, '°/s'])
   assert.deepEqual([fields[10].min, fields[10].max, fields[10].unit], [1, 4, '×'])
+  assert.deepEqual([fields[13].min, fields[13].max, fields[13].unit], [0.2, 5, '×'])
+  assert.deepEqual([fields[14].min, fields[14].max, fields[14].unit], [0, 15, '°'])
+  assert.deepEqual([fields[15].min, fields[15].max, fields[15].unit], [10, 90, '°'])
 })

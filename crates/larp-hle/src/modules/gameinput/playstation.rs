@@ -1396,6 +1396,7 @@ mod host {
     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
     /// PlayStation pad remains connected.
     pub(super) fn on_pad_disconnected(id: u64) {
+        gyro::forget_steering(id);
         let any_open = {
             let mut pads = lock();
             pads.retain(|pad| pad.id != id);
@@ -1770,6 +1771,7 @@ mod host {
             dongle,
             bluetooth,
         } = link;
+        let mut tilt = tracker.as_ref().map(|t| gyro::SteeringTilt::from_settings(t.settings()));
         if let Some(gyro) = tracker.as_mut() {
             let native = crate::mouselook::gyro_installed();
             if native {
@@ -1933,21 +1935,36 @@ mod host {
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
+                    let needs_touch = gyro::touch_gate_from_env() || gyro::steering_enabled_from_env();
+                    let decoded_touch = (needs_touch || touchpad_mode != super::super::touchpad::TouchpadMode::Off).then(|| {
+                        let packets = super::super::touchpad::parse_report(kind, report, bluetooth);
+                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
+                        (packets, create_held, click_held)
+                    });
+                    let touched = decoded_touch.as_ref().is_some_and(|(p, _, _)| p.any_touch());
                     // Read L2 and R3 before merging other pads, keyboard or mouse bindings.
                     if let Some(tracker) = tracker.as_mut() {
-                        motion = tracker.sample_sony(
+                        let now = Instant::now();
+                        let (m, imu) = tracker.sample_sony_full(
                             kind,
                             report,
                             bluetooth,
                             state.left_trigger,
                             state.buttons,
-                            Instant::now(),
+                            touched,
+                            now,
                         );
+                        motion = m;
+                        if let (Some(tilt), Some((cal_gyro, accel_g, dt_s)), Some((packets, _, click_held))) =
+                            (tilt.as_mut(), imu, decoded_touch.as_ref())
+                        {
+                            tilt.update(id, cal_gyro, accel_g, dt_s, packets, *click_held, now);
+                        }
                     }
-                    if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
-                        let packets =
-                            super::super::touchpad::parse_report(kind, report, bluetooth);
-                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
+                    if touchpad_mode != super::super::touchpad::TouchpadMode::Off
+                        && !gyro::touch_gate_from_env()
+                        && let Some((packets, create_held, click_held)) = decoded_touch
+                    {
                         let now = Instant::now();
                         let out = touchpad.update(
                             touchpad_mode,

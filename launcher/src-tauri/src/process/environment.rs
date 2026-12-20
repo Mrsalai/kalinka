@@ -111,6 +111,11 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_GYRO_TIGHTENING",
     "LARP_DS_GYRO_DEADZONE",
     "LARP_DS_GYRO_ACCEL",
+    "LARP_DS_GYRO_TOUCH",
+    "LARP_DS_GYRO_STEERING",
+    "LARP_DS_GYRO_STEERING_SENS",
+    "LARP_DS_GYRO_STEERING_DEADZONE",
+    "LARP_DS_GYRO_STEERING_LOCK",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
@@ -555,6 +560,26 @@ fn build_for_adapter(
             .env(
                 "LARP_DS_GYRO_ACCEL",
                 launch.ds_gyro_accel.unwrap_or(1.0).to_string(),
+            )
+            .env(
+                "LARP_DS_GYRO_TOUCH",
+                if launch.ds_gyro_touch { "1" } else { "0" },
+            );
+    }
+    if launch.ds_gyro_steering {
+        child
+            .env("LARP_DS_GYRO_STEERING", "1")
+            .env(
+                "LARP_DS_GYRO_STEERING_SENS",
+                launch.ds_gyro_steering_sens.unwrap_or(1.0).to_string(),
+            )
+            .env(
+                "LARP_DS_GYRO_STEERING_DEADZONE",
+                launch.ds_gyro_steering_deadzone.unwrap_or(1.5).to_string(),
+            )
+            .env(
+                "LARP_DS_GYRO_STEERING_LOCK",
+                launch.ds_gyro_steering_lock.unwrap_or(45).to_string(),
             );
     }
     if !launch.ds_haptics {

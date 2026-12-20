@@ -93,7 +93,9 @@ fn empty_config_has_the_windows_wire_defaults() {
             "dsGyro": false, "dsGyroActivation": "l2_hold", "dsGyroDriving": "r3_toggle",
             "dsGyroSpace": "player", "dsGyroX": 100, "dsGyroY": 100, "dsGyroInvertY": false,
             "dsGyroSmoothing": 10, "dsGyroTightening": 3.0, "dsGyroDeadzone": 0.5,
-            "dsGyroAccel": 1.0,
+            "dsGyroAccel": 1.0, "dsGyroTouch": false, "dsGyroSteering": false,
+            "dsGyroSteeringSens": 1.0, "dsGyroSteeringDeadzone": 1.5,
+            "dsGyroSteeringLock": 45,
             "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }

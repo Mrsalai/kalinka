@@ -818,18 +818,26 @@ fn menu_input(
     }
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
+    let mut pad = pad;
     if taken {
         gyro::set_world_paused(true);
         gyro::set_driving_seat(false);
         gyro::set_weapon_held(false);
+        gyro::update_steering_context(false, true, std::time::Instant::now());
         (None, Vec::new())
     } else {
-        if gyro::enabled_from_env() {
+        if gyro::enabled_from_env() || gyro::steering_enabled_from_env() {
             gyro::set_weapon_detection_ready(crate::vehicle::weapon_detection_ready_for_gyro());
             let blocked = holding || crate::vehicle::world_blocked_for_gyro();
+            let driving = !blocked && crate::vehicle::in_driving_seat_for_gyro();
             gyro::set_world_paused(blocked);
-            gyro::set_driving_seat(!blocked && crate::vehicle::in_driving_seat_for_gyro());
+            gyro::set_driving_seat(driving);
             gyro::set_weapon_held(!blocked && crate::vehicle::holding_weapon_for_gyro());
+            gyro::update_steering_context(driving, blocked, std::time::Instant::now());
+            let steer = gyro::current_steering();
+            if steer != 0.0 {
+                pad.left_x = (pad.left_x + steer).clamp(-1.0, 1.0);
+            }
         }
         ((!holding).then_some(pad), keys)
     }
