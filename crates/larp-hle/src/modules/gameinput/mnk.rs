@@ -2212,6 +2212,27 @@ impl GasRamp {
     }
 }
 
+/// Seats whose keyboard W/S are gas and brake. Aircraft keep W/S as throttle.
+fn is_driving_seat(seat: Seat) -> bool {
+    matches!(seat, Seat::Driver | Seat::BoatDriver)
+}
+
+/// Whether the pad layout routes driving controls this frame. The gas ramp follows this, so it
+/// never touches aircraft, passengers, cinematic cameras, the radial wheel or quick navigation.
+fn routes_driving(seat: Seat, in_world: bool, radial_wheel: bool, quick_nav: bool, any_cinematic: bool) -> bool {
+    in_world && is_driving_seat(seat) && !radial_wheel && !quick_nav && !any_cinematic
+}
+
+/// The right trigger to send: eased while driving is routed, otherwise untouched and the ramp reset.
+fn apply_gas(ramp: &mut GasRamp, route_driving: bool, now: Instant, trigger: f32, rise_ms: u16, fall_ms: u16) -> f32 {
+    if route_driving {
+        ramp.step(now, trigger, rise_ms, fall_ms)
+    } else {
+        ramp.reset();
+        trigger
+    }
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
@@ -2786,7 +2807,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let seat = control_seat(
         actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
     );
-    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
+    let driving = is_driving_seat(seat);
     let cinematic = driving && any_cinematic;
     let (sprint_buttons, sprint_tap_release) =
         lock_sprint().sample(b, held, ui == UiMode::None && !driving && seat != Seat::AircraftPilot, now);
@@ -2807,7 +2828,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
-    let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
+    let route_driving = routes_driving(seat, in_world, radial_wheel, quick_nav, any_cinematic);
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
         let next = if on_foot { on_foot_layout(b, detected) } else { detected };
@@ -2846,13 +2867,11 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.stick,
         gameplay_controls,
     );
-    // Land and boat gas only: aircraft keep W/S as throttle, and cinematic cameras keep the
-    // original trigger for their speed prompts.
-    if route_driving && !cinematic {
-        pad.right_trigger = m.gas.step(now, pad.right_trigger, b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms);
-    } else {
-        m.gas.reset();
-    }
+    // Land and boat gas only: `route_driving` excludes aircraft and cinematic cameras, which keep
+    // the original trigger.
+    pad.right_trigger = apply_gas(
+        &mut m.gas, route_driving, now, pad.right_trigger, b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms,
+    );
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
@@ -5921,5 +5940,37 @@ mod tests {
         let level = ramp.step(start + Duration::from_secs(2), 1.0, 500, 0);
         assert!((level - 0.2).abs() < 0.01, "hitch limited: {level}");
         assert_eq!(ramp.step(start + Duration::from_millis(2010), 0.0, 500, 0), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_routes_only_cars_and_boats_in_the_world() {
+        let routed = |seat, in_world, wheel, nav, cinematic| routes_driving(seat, in_world, wheel, nav, cinematic);
+        assert!(routed(Seat::Driver, true, false, false, false));
+        assert!(routed(Seat::BoatDriver, true, false, false, false));
+        for seat in [Seat::None, Seat::AircraftPilot, Seat::Passenger] {
+            assert!(!routed(seat, true, false, false, false), "{seat:?}");
+        }
+        assert!(!routed(Seat::Driver, false, false, false, false), "not in the world");
+        assert!(!routed(Seat::Driver, true, true, false, false), "radial wheel");
+        assert!(!routed(Seat::Driver, true, false, true, false), "quick navigation");
+        assert!(!routed(Seat::Driver, true, false, false, true), "cinematic camera");
+    }
+
+    #[test]
+    fn gas_ramp_is_applied_only_when_driving_is_routed() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // Routed: the first held frame is eased, not full throttle.
+        apply_gas(&mut ramp, true, at(0), 1.0, 700, 250);
+        let eased = apply_gas(&mut ramp, true, at(50), 1.0, 700, 250);
+        assert!(eased > 0.0 && eased < 0.2, "eased: {eased}");
+        // Not routed (aircraft, cinematic camera): the trigger passes through even with a ramp set.
+        assert_eq!(apply_gas(&mut ramp, false, at(60), 1.0, 700, 250), 1.0);
+        assert_eq!(apply_gas(&mut ramp, false, at(70), 0.0, 700, 250), 0.0);
+        // Leaving the routed state forgets the ramp: gas starts from zero again.
+        apply_gas(&mut ramp, true, at(80), 1.0, 700, 250);
+        let restarted = apply_gas(&mut ramp, true, at(90), 1.0, 700, 250);
+        assert!(restarted < 0.05, "restarted: {restarted}");
     }
 }
