@@ -7,7 +7,9 @@
 //! layer's settings: at the start and from its menu), within what the
 //! generator offers ([`offered`]: DLSS up to three, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
-//! and offers it, else FSR where AMD's runtime does. Either generator works
+//! and offers it, else FSR where AMD's runtime does. Intel's XeSS replaces
+//! both from startup ([`crate::xefg`]); Auto starts it where it is installed
+//! and DLSS cannot generate ([`asked_xess_multiplier`]). Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
 //! dispatch, which gives frame generation its inputs.
 //!
@@ -269,9 +271,10 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
-/// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: Auto, XeSS at startup
+/// where [`auto_picks_xess`], else DLSS where it can generate, else FSR), from
+/// any thread at any time; taken at the title's next present (XeSS is picked up
+/// at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
@@ -282,14 +285,71 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
-/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generation` is
+/// non-zero (`1..=3` generated frames) and `frame_generator` is `xess` (`3`) or
+/// Auto where [`auto_picks_xess`], else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) != 3 {
+    let generated = ASKED.load(Relaxed);
+    if !(1..=3).contains(&generated) {
         return 0;
     }
-    let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    let xess = match ASKED_GENERATOR.load(Relaxed) {
+        3 => true,
+        0 => auto_picks_xess(),
+        _ => false,
+    };
+    if xess { generated + 1 } else { 0 }
+}
+
+/// Auto starts Intel's XeSS where its two libraries are installed and DLSS
+/// frame generation cannot run (no Streamline files, or no NVIDIA GPU): FSR's
+/// frame generation draws out the shadow and rear of a driven vehicle where
+/// XeSS's does not. Settled once, when [`crate::xefg`] first asks.
+fn auto_picks_xess() -> bool {
+    static PICKED: OnceLock<bool> = OnceLock::new();
+    *PICKED.get_or_init(|| {
+        let xess = crate::xefg::installed();
+        let streamline = xess && crate::streamline::files_present();
+        let nvidia = streamline && nvidia_gpu_present();
+        let picked = auto_xess_of(xess, streamline, nvidia);
+        if picked {
+            tracing::info!(
+                streamline,
+                nvidia,
+                "frame generation: Auto starts Intel XeSS (its files are there, DLSS frame generation cannot run)"
+            );
+        }
+        picked
+    })
+}
+
+/// [`auto_picks_xess`] from what is there: XeSS's files, Streamline's, and
+/// an NVIDIA GPU.
+fn auto_xess_of(xess_installed: bool, streamline_files: bool, nvidia: bool) -> bool {
+    xess_installed && !(streamline_files && nvidia)
+}
+
+/// Some adapter DXGI lists is an NVIDIA GPU. [`crate::xefg`] may ask before
+/// the host device exists, when [`crate::vendor`] cannot say yet.
+fn nvidia_gpu_present() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: DXGI calls on a factory and adapters this function owns.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut index = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(index) {
+            if adapter
+                .GetDesc1()
+                .is_ok_and(|desc| desc.VendorId == crate::vendor::NVIDIA)
+            {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
 }
 
 /// XeSS presents in this run. The swap chain settles that when it is made.
@@ -2907,7 +2967,28 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, auto_xess_of, continuous_interval, copy_slot,
+        dlss_status, recent_presents,
+    };
+
+    #[test]
+    fn auto_starts_xess_unless_dlss_frame_generation_can_run() {
+        // XeSS files, Streamline files, an NVIDIA GPU: XeSS starts.
+        for (xess, streamline, nvidia, picked) in [
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            // DLSS frame generation can run.
+            (true, true, true, false),
+            // FSR, or DLSS on NVIDIA, as before.
+            (false, false, false, false),
+            (false, true, true, false),
+        ] {
+            let label = format!("xess {xess}, streamline {streamline}, nvidia {nvidia}");
+            assert_eq!(auto_xess_of(xess, streamline, nvidia), picked, "{label}");
+        }
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {

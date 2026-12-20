@@ -577,6 +577,12 @@ pub(crate) fn load_dlss_int8() {
     });
 }
 
+/// Streamline's interposer is in its folder, so DLSS frame generation can be
+/// set up; checked without loading it.
+pub(crate) fn files_present() -> bool {
+    folder().is_some_and(|dir| dir.join("sl.interposer.dll").is_file())
+}
+
 /// The folder of Streamline's files.
 fn folder() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {

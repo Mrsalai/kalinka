@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'frameGeneratorInUse', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
@@ -162,6 +162,30 @@ test('Auto on AMD, explicit FSR and XeSS off Intel clamp high multipliers', () =
     assert.deepEqual(app.batch, { frame_generator: generator, frame_generation: '2x' })
     assert.equal(app.settingValue('frame_generation'), '2x')
   }
+})
+
+test('Auto is XeSS where it is installed and the GPU is not NVIDIA', () => {
+  const xess = status => [{ id: 'xess', status }]
+  const offered = app => app.frameGenerationOptions().filter(opt => !opt.disabled).map(opt => opt.value)
+  for (const [gpu, packages, generator, multipliers] of [
+    [amd, xess('Verified'), 'xess', ['default', '2x']],
+    [amd, xess('Missing'), 'default', ['default', '2x']],
+    [intel, xess('Installed'), 'xess', ['default', '2x', '3x', '4x']],
+    [intel, [], 'default', ['default', '2x']],
+    [nvidia, xess('Verified'), 'default', ['default', '2x', '3x', '4x']],
+  ]) {
+    const app = launcher(gpu, {})
+    app.packages = packages
+    assert.equal(app.frameGeneratorInUse(), generator)
+    assert.deepEqual(offered(app), multipliers)
+  }
+  const app = launcher(amd, { frame_generator: 'fsr' })
+  app.packages = xess('Verified')
+  assert.equal(app.frameGeneratorInUse(), 'fsr', 'a named generator stays')
+  const title = launcher(amd, {})
+  title.packages = xess('Verified')
+  const four = title.frameGenerationOptions().find(opt => opt.value === '4x')
+  assert.match(four.title, /Intel XeSS Frame Generation runs at 2×/)
 })
 
 test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choices stay untouched', () => {

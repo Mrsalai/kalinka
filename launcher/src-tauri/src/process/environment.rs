@@ -374,7 +374,19 @@ fn build_for_adapter(
     } else {
         Values::new()
     };
-    let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    let xess_files = ctx
+        .inherited("LARP_XESS_PATH")
+        .filter(|dir| !dir.is_empty())
+        .map_or(xess_dir.as_path(), Path::new);
+    // Auto: XeSS where DLSS frame generation cannot run and both of Intel's libraries are there.
+    let auto_xess = || {
+        !(streamline_dir.is_some() && nvidia_arch().is_some())
+            && ["libxess_fg.dll", "libxell.dll"]
+                .iter()
+                .all(|file| xess_files.join(file).is_file())
+    };
+    let choice =
+        FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings).or_auto_xess(auto_xess);
     if kind == Kind::Play
         && let Some(rate) = choice.xess
     {

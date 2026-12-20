@@ -739,6 +739,66 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
     assert!(choice.starts_dlss() && choice.multiplier == "3x");
 }
 
+/// Auto starts XeSS only where DLSS frame generation cannot run and Intel's
+/// libraries are there. A named generator, frame generation off and a set
+/// `LARP_XESS_FG` keep their own answer.
+#[test]
+fn auto_starts_xess_where_dlss_frame_generation_cannot_run() {
+    let cases: &[(&str, &str, Option<&str>, bool, Option<u32>)] = &[
+        ("default", "2x", None, true, Some(2)),
+        ("default", "4x", None, true, Some(4)),
+        ("default", "2x", None, false, None),
+        ("default", "off", None, true, None),
+        ("fsr", "2x", None, true, None),
+        ("dlss", "3x", None, true, None),
+        ("xess", "3x", None, false, Some(3)),
+        // The variable decides alone, also when it says off.
+        ("default", "2x", Some("0"), true, None),
+        ("default", "off", Some("3"), true, Some(3)),
+        // An empty variable is not set, as the game reads it.
+        ("default", "2x", Some(""), true, Some(2)),
+    ];
+    for &(generator, multiplier, variable, auto, xess) in cases {
+        let saved = Values::from([
+            ("frame_generator".into(), generator.into()),
+            ("frame_generation".into(), multiplier.into()),
+        ]);
+        let inherited = |key: &str| {
+            variable
+                .filter(|_| key == "LARP_XESS_FG")
+                .map(std::ffi::OsStr::new)
+        };
+        let choice = FrameGenChoice::resolve(inherited, &saved).or_auto_xess(|| auto);
+        let label = format!("{generator} {multiplier} {variable:?} {auto}");
+        assert_eq!(choice.xess, xess, "{label}");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg = shader_config(root);
+    set_frame_generation(&cfg, "default", "2x");
+    let xess = root.join("xess");
+    fs::create_dir(&xess).unwrap();
+    fs::write(xess.join("libxess_fg.dll"), b"marker").unwrap();
+    let play = |arch: fn() -> Option<String>| {
+        let child = prepare_command_for_gpu(&cfg, root, Kind::Play, None, arch).unwrap();
+        child_env(&child, "LARP_XESS_FG").map(|rate| rate.to_string_lossy().into_owned())
+    };
+    let ada: fn() -> Option<String> = || Some("ada".into());
+    assert_eq!(play(|| None), None, "XeSS without libxell.dll");
+    fs::write(xess.join("libxell.dll"), b"marker").unwrap();
+    assert_eq!(play(|| None).as_deref(), Some("2"));
+    assert_eq!(play(ada).as_deref(), Some("2"), "no Streamline");
+    let streamline = root.join("streamline");
+    fs::create_dir(&streamline).unwrap();
+    fs::write(streamline.join("sl.interposer.dll"), b"marker").unwrap();
+    assert_eq!(play(ada), None, "DLSS frame generation can run");
+    assert_eq!(play(|| None).as_deref(), Some("2"), "not an NVIDIA GPU");
+    // Only Play starts XeSS.
+    let child = prepare_command_for_gpu(&cfg, root, Kind::Shaders, None, || None).unwrap();
+    assert!(child_env(&child, "LARP_XESS_FG").is_none());
+}
+
 #[test]
 fn mfg_first_launch_menu_is_marked_seen() {
     assert_eq!(
