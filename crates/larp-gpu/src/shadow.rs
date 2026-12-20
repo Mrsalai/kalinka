@@ -186,6 +186,8 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
     /// Padded capacity and lifetime of a slice in a shared GPU_UPLOAD buffer.
     direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
+    /// Demand-committed tiled backing for the Strand Hair buffer (`crate::hairtiled`).
+    hair_tiled: Option<crate::hairtiled::HairTiledHandle>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2004,18 +2006,19 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.vram_bytes(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            let accounted = self.vram_bytes();
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(accounted, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(accounted, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2388,6 +2391,12 @@ impl Shadow {
         self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |s| s.0)
     }
 
+    /// VRAM bytes accounted to this shadow (0 for `hair_tiled`, whose backing heaps are
+    /// tracked directly by `hostmem::heap`; otherwise `copy_width()`).
+    fn vram_bytes(&self) -> u64 {
+        if self.hair_tiled.is_some() { 0 } else { self.copy_width() }
+    }
+
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
@@ -2616,6 +2625,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             direct_slab: None,
+            hair_tiled: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2692,7 +2702,19 @@ impl Shadow {
         {
             Self::direct_copy(start, len, slice)
         } else {
-            // Keep alias placements ahead of ownedslab and committed buffers.
+            // Keep alias placements ahead of hairtiled, ownedslab, and committed buffers.
+            let mut hair_tiled = None;
+            let pooled = if pooled.is_none() && taken && readback.is_none() {
+                match crate::hairtiled::try_alloc(start, len) {
+                    Some((buffer, handle)) => {
+                        hair_tiled = Some(handle);
+                        Some(buffer)
+                    }
+                    None => None,
+                }
+            } else {
+                pooled
+            };
             let mut slab = None;
             let pooled = pooled.or_else(|| {
                 let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
@@ -2708,6 +2730,7 @@ impl Shadow {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Self::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
             shadow.slab = slab;
+            shadow.hair_tiled = hair_tiled;
             shadow
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -2715,7 +2738,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.taken = taken;
         shadow.readback = readback;
-        let width = shadow.copy_width();
+        let width = shadow.vram_bytes();
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(width, Ordering::Relaxed);
         if window {
@@ -2935,7 +2958,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(shadow.copy_width(), Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(shadow.vram_bytes(), Ordering::Relaxed);
         Some(shadow)
     }
 
