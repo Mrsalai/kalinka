@@ -231,6 +231,20 @@ fn parse_panel_scale_env(text: &str, min: u32, max: u32) -> Option<f64> {
     parse_scale_env(text, f64::from(min) / 100.0, f64::from(max) / 100.0)
 }
 
+/// LARP_UPSCALER_SCALE: a factor from 0.33 to 1, or one of
+/// `upscaler_mode`'s own names (`performance`), as settings.ini takes them.
+fn upscaler_scale_env(s: &Setting, text: &str) -> Option<f64> {
+    let t = text.trim();
+    t.parse::<f64>()
+        .ok()
+        .filter(|v| (0.33..=1.0).contains(v))
+        .or_else(|| {
+            let name = t.replace(['_', '-'], " ");
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(&name)).map(|c| c.value)
+        })
+}
+
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
     let v = if let Some(pct) = t.strip_suffix('%') {
@@ -254,11 +268,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => upscaler_scale_env(s, &text),
         Target::Field { .. } => parse_frame_rate_env(&text),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
@@ -2176,6 +2186,30 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn upscaler_scale_variable_takes_the_mode_names_too() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::UpscalerScale).unwrap();
+        assert_eq!(def.env, Some("LARP_UPSCALER_SCALE"));
+        // settings.ini's upscaler_mode takes these names; the variable does too (#3975).
+        for choice in def.choices {
+            assert_eq!(upscaler_scale_env(def, choice.text), Some(choice.value), "{}", choice.text);
+        }
+        assert_eq!(upscaler_scale_env(def, " Performance "), Some(0.5));
+        for name in ["Ultra_Quality", "ultra-quality", "ULTRA  QUALITY", "ultra\tquality"] {
+            assert_eq!(upscaler_scale_env(def, name), Some(0.77), "{name}");
+        }
+        assert_eq!(upscaler_scale_env(def, "ultra-performance"), Some(1.0 / 3.0));
+        for invalid in ["NaN", "inf", "1.1", "ultra", "ultra quality extra"] {
+            assert_eq!(upscaler_scale_env(def, invalid), None, "{invalid}");
+        }
+        // Factors keep working, out of range or unknown is still refused.
+        assert_eq!(upscaler_scale_env(def, "0.75"), Some(0.75));
+        assert_eq!(upscaler_scale_env(def, "1"), Some(1.0));
+        assert_eq!(upscaler_scale_env(def, "0.2"), None);
+        assert_eq!(upscaler_scale_env(def, "fast"), None);
+        assert_eq!(upscaler_scale_env(def, ""), None);
     }
 
     #[test]
