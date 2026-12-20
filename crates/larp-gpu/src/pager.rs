@@ -419,7 +419,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, use half the lesser of dedicated
-/// memory and the process budget, rounded down to 64 KiB. Cap at 3600 MiB
+/// memory and the process budget, rounded down to 64 KiB, floored at a quarter
+/// of dedicated memory up to [`AUTO_TARGET_FLOOR_CAP`] so a briefly low process
+/// budget at launch cannot crush textures on an 8 GB card. Cap at 3600 MiB
 /// so scaling stays active below the Series S native pool of 3977 MiB.
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): keep one third
@@ -432,7 +434,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if asked != 0 {
         return asked;
     }
-    if physical == 0 {
+    if physical == 0 || process_budget == 0 {
         return 0;
     }
     let avail = process_budget.min(physical);
@@ -442,8 +444,13 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    (avail / 2).min(3600 << 20) & !0xFFFF
+    let floor = (physical / 4).min(AUTO_TARGET_FLOOR_CAP);
+    (avail / 2).max(floor).min(3600 << 20) & !0xFFFF
 }
+
+/// [`auto_category_target`]'s floor cap on small cards (from the jaxe fork's
+/// `small_card_cap`).
+const AUTO_TARGET_FLOOR_CAP: u64 = 1536 << 20;
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
@@ -511,7 +518,14 @@ fn lower_categories() {
     );
 }
 
-/// LMB v0.6.3 protects small categories and keeps this much of larger ones.
+/// Categories of 64 MiB or less keep the title's budget (from the jaxe fork).
+/// On Series S categories 5..8 are 16, 8, 16 and 1 MiB (64, 8, 64 and 1 MiB on
+/// Series X), while the five world categories are 80..1855 MiB. Scaling those
+/// small categories down starved map and interface streaming so the map never
+/// finished loading, for very little memory saved.
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// Minimum budget kept for larger categories that are scaled down (LMB v0.6.3).
 const CATEGORY_FLOOR: u64 = 16 << 20;
 
 /// Lowers category targets without restricting the admission of required loads.
@@ -532,7 +546,7 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         // SAFETY: the caller provides all ten live category budgets.
         let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
         *c = [native, native];
-        if native <= CATEGORY_FLOOR {
+        if native <= SMALL_CATEGORY {
             protected += native;
         }
     }
@@ -541,7 +555,7 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     let remaining = u128::from(asked.saturating_sub(protected));
     let base = u128::from(own.saturating_sub(protected).max(1));
     for (i, [native, scaled]) in categories.iter_mut().enumerate() {
-        if *native <= CATEGORY_FLOOR {
+        if *native <= SMALL_CATEGORY {
             continue;
         }
         let share = (u128::from(*native) * remaining / base) as u64;
@@ -2431,14 +2445,28 @@ mod tests {
     }
 
     #[test]
+    fn series_x_small_categories_up_to_64_mib_keep_native_budget() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(6236 * MIB, 1, |t, _| {
+            let mut categories = [1855, 256, 200, 160, 200, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            unsafe { scale_categories(&title, 3600 * MIB) }.unwrap();
+            assert_eq!(categories[5..], [64, 8, 64, 1, 0].map(|mb| mb * MIB));
+            assert!(categories[0] < 1855 * MIB);
+            assert_eq!(t.budget(), 6236 * MIB);
+        });
+    }
+
+    #[test]
     fn a_target_below_the_protected_sum_cannot_erase_categories() {
         const MIB: u64 = 1 << 20;
         with_map_pool(3977 * MIB, 1, |t, _| {
-            let mut categories = [1029, 17, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
+            let mut categories = [1029, 65, 64, 16, 8, 1, 0, 0, 0, 0].map(|mb| mb * MIB);
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             unsafe { scale_categories(&title, 20 * MIB) }.unwrap();
-            assert_eq!(categories, [16, 16, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB));
+            assert_eq!(categories, [16, 16, 64, 16, 8, 1, 0, 0, 0, 0].map(|mb| mb * MIB));
             assert_eq!(t.budget(), 3977 * MIB);
         });
     }
@@ -2616,6 +2644,10 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 0, 0, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+        // A briefly low process budget is floored at a quarter of the card, up to 1536 MiB.
+        assert_eq!(auto_category_target(0, 1 << 30, 8 << 30, false), 1536 * MIB);
+        assert_eq!(auto_category_target(0, 1 << 30, 4 << 30, false), 1 << 30);
+        assert_eq!(auto_category_target(0, 2 << 30, 6 << 30, false), 1536 * MIB);
     }
 
     #[test]
