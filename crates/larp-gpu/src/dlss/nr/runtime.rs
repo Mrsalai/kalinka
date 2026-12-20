@@ -87,6 +87,19 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
     }
 }
 
+fn card_for_adapter(vendor_id: u32, device_id: u32, wine: bool, name: &str) -> Option<Card> {
+    // Keep name-based RTX eligibility (and #3824 name-shape checks) intact so
+    // non-RTX or datacenter-branded adapters never gain eligibility, while
+    // letting the PCI device ID determine the silicon generation.
+    let by_name = card(Vendor::from(vendor_id), wine, name)?;
+    Some(match crate::vendor::nvidia_arch_name(vendor_id, device_id) {
+        Some("blackwell") => Card::Blackwell,
+        Some("ada") => Card::Ada,
+        Some("turing" | "ampere") => Card::Legacy,
+        _ => by_name,
+    })
+}
+
 fn card(vendor: Vendor, wine: bool, name: &str) -> Option<Card> {
     if vendor != Vendor::Nvidia || wine {
         return None;
@@ -545,7 +558,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let model = String::from_utf16_lossy(&desc.Description)
         .trim_end_matches('\0')
         .to_owned();
-    let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)
+    let card = card_for_adapter(desc.VendorId, desc.DeviceId, crate::host::on_wine(), &model)
         .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
@@ -972,6 +985,50 @@ mod tests {
         ] {
             assert_eq!(card(Vendor::Nvidia, false, name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn pci_device_id_prevents_renamed_ampere_card_from_being_treated_as_blackwell() {
+        // #4324: RTX 3060 Laptop (10DE:2520) renamed to RTX 5060 Laptop must stay Legacy.
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2520, false, "NVIDIA GeForce RTX 5060 Laptop GPU"),
+            Some(Card::Legacy)
+        );
+        // Non-RTX Turing and datacenter/malformed names stay ineligible even with known PCI IDs.
+        assert_eq!(
+            card_for_adapter(0x10de, 0x21c4, false, "GeForce GTX 1660 SUPER"),
+            None
+        );
+        assert_eq!(
+            card_for_adapter(0x10de, 0x26b5, false, "NVIDIA L40"),
+            None
+        );
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2684, false, "GeForce RTX 4090fake"),
+            None
+        );
+        // Genuine Ada and Blackwell PCI IDs override the generation on eligible RTX names.
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2684, false, "NVIDIA GeForce RTX 5090"),
+            Some(Card::Ada)
+        );
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2b85, false, "NVIDIA GeForce RTX 4090"),
+            Some(Card::Blackwell)
+        );
+        // Unknown PCI IDs preserve existing name classification, while Wine/non-NVIDIA stay excluded.
+        assert_eq!(
+            card_for_adapter(0x10de, 0x0000, false, "NVIDIA GeForce RTX 5080"),
+            Some(Card::Blackwell)
+        );
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2520, true, "NVIDIA GeForce RTX 5060 Laptop GPU"),
+            None
+        );
+        assert_eq!(
+            card_for_adapter(0x1002, 0x2b85, false, "NVIDIA GeForce RTX 5090"),
+            None
+        );
     }
 
     #[test]

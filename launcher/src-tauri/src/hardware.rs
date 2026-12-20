@@ -7,6 +7,10 @@ pub(crate) use detect as for_diagnostics;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdditionalAdapter {
     pub gpu: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<u32>,
     pub vram_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_version: Option<String>,
@@ -18,6 +22,8 @@ pub struct Hardware {
     pub gpu: Option<String>,
     pub arch: String,
     pub vendor_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_width: Option<u32>,
@@ -111,8 +117,46 @@ fn auto_ultrawide_output_is_the_display_size() {
     }
 }
 
-pub(crate) fn architecture(name: Option<&str>) -> String {
+/// Known NVIDIA client/workstation microarchitectures from PCI device ID
+/// (`0x10de`), checked against `pciutils/pciids` revision `7ee17872`
+/// (spot-checked IDs: `1e04` RTX 2080 Ti, `21c4` GTX 1660 SUPER, `2204` RTX 3090,
+/// `2484` RTX 3070, `2520` RTX 3060 Laptop, `2582` RTX 3050, `2684` RTX 4090,
+/// `2882` RTX 4060, `2b85` RTX 5090, `2c02` RTX 5080, `2d04` RTX 5060 Ti,
+/// `2d83` RTX 5050, `2e03` GB20B, `2f04` RTX 5070). Unrecognized IDs return
+/// `None` so callers fall back to adapter-name parsing for future SKUs and
+/// synthetic test fixtures. Keep in sync with `crates/larp-gpu/src/vendor.rs`
+/// (enforced by unit tests in both crates).
+fn nvidia_arch_from_device_id(device_id: u32) -> Option<&'static str> {
+    // nvidia-pci-arch-table:start
+    match device_id {
+        // TU102/TU104/TU106/TU117 and TU116
+        0x1e00..=0x1fff | 0x2180..=0x21ff => Some("turing"),
+        // GA102 and GA103/GA104/GA106/GA107
+        0x2200..=0x227f | 0x2400..=0x25ff => Some("ampere"),
+        // AD102/AD103/AD104/AD106/AD107
+        0x2680..=0x28ff => Some("ada"),
+        // GB202/GB203, GB206/GB207/GB20B, and GB205
+        0x2b80..=0x2c7f | 0x2d00..=0x2e7f | 0x2f00..=0x2f7f => Some("blackwell"),
+        _ => None,
+    }
+    // nvidia-pci-arch-table:end
+}
+
+pub(crate) fn architecture_for(
+    vendor_id: Option<u32>,
+    device_id: Option<u32>,
+    name: Option<&str>,
+) -> String {
+    if vendor_id == Some(0x10de)
+        && let Some(arch) = device_id.and_then(nvidia_arch_from_device_id)
+    {
+        return arch.into();
+    }
     adapter_family(name.unwrap_or_default()).into()
+}
+
+pub(crate) fn architecture(name: Option<&str>) -> String {
+    architecture_for(None, None, name)
 }
 
 // Keep this classifier in sync with larp-gpu's overlay/advisor.rs.
@@ -224,6 +268,73 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_pci_device_id_takes_precedence_over_renamed_adapter_strings() {
+        for (vendor, device, name, expected) in [
+            // #4324: RTX 3060 Laptop (10DE:2520) renamed to an RTX 5060 Laptop string
+            (Some(0x10de), Some(0x2520), Some("NVIDIA GeForce RTX 5060 Laptop GPU"), "ampere"),
+            // Boundary pairs pinning every block's exact lower/upper bounds and outside neighbors
+            (Some(0x10de), Some(0x1dff), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x1e00), Some("NVIDIA GeForce RTX 5090"), "turing"),
+            (Some(0x10de), Some(0x1fff), Some("NVIDIA GeForce RTX 5090"), "turing"),
+            (Some(0x10de), Some(0x2000), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x217f), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x2180), Some("NVIDIA GeForce RTX 5060"), "turing"),
+            (Some(0x10de), Some(0x21ff), Some("NVIDIA GeForce RTX 5060"), "turing"),
+            (Some(0x10de), Some(0x2200), Some("NVIDIA GeForce RTX 5090"), "ampere"),
+            (Some(0x10de), Some(0x227f), Some("NVIDIA GeForce RTX 5090"), "ampere"),
+            (Some(0x10de), Some(0x2280), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x23ff), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x2400), Some("NVIDIA GeForce RTX 5070"), "ampere"),
+            (Some(0x10de), Some(0x25ff), Some("NVIDIA GeForce RTX 5070"), "ampere"),
+            (Some(0x10de), Some(0x2600), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x267f), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x2680), Some("NVIDIA GeForce RTX 5090"), "ada"),
+            (Some(0x10de), Some(0x28ff), Some("NVIDIA GeForce RTX 5090"), "ada"),
+            (Some(0x10de), Some(0x2900), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x2b7f), Some("Custom GPU"), "unknown"),
+            (Some(0x10de), Some(0x2b80), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2c7f), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2c80), Some("Custom GPU"), "unknown"),
+            (Some(0x10de), Some(0x2cff), Some("Custom GPU"), "unknown"),
+            (Some(0x10de), Some(0x2d00), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2e7f), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2e80), Some("Custom GPU"), "unknown"),
+            (Some(0x10de), Some(0x2eff), Some("Custom GPU"), "unknown"),
+            (Some(0x10de), Some(0x2f00), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2f7f), Some("Custom GPU"), "blackwell"),
+            (Some(0x10de), Some(0x2f80), Some("Custom GPU"), "unknown"),
+            // Unrecognized or absent IDs fall back to adapter-name parsing.
+            (Some(0x10de), Some(0x0000), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), Some(0x2330), Some("NVIDIA GeForce RTX 5080"), "blackwell"),
+            (Some(0x10de), None, Some("NVIDIA GeForce RTX 3070"), "ampere"),
+            // Non-NVIDIA vendors ignore NVIDIA PCI ID ranges.
+            (Some(0x1002), Some(0x2520), Some("AMD Radeon RX 7900 XTX"), "rdna3"),
+            (Some(0x1002), Some(0x73bf), Some("card1 PCI 1002:73BF"), "unknown"),
+        ] {
+            assert_eq!(
+                architecture_for(vendor, device, name),
+                expected,
+                "{vendor:?}:{device:?} {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nvidia_pci_arch_table_matches_runtime_vendor() {
+        use std::{fs, path::Path};
+        let extract = |source: &str| -> Vec<String> {
+            let start = source.find("// nvidia-pci-arch-table:start").expect("start marker");
+            let end = source.find("// nvidia-pci-arch-table:end").expect("end marker");
+            source[start..end].lines().map(|l| l.trim().to_owned()).collect()
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let launcher_src = fs::read_to_string(root.join("src/hardware.rs")).unwrap();
+        let vendor_src =
+            fs::read_to_string(root.join("../../crates/larp-gpu/src/vendor.rs")).unwrap();
+        assert_eq!(extract(&launcher_src), extract(&vendor_src));
+    }
+
+    #[test]
     fn neural_rendering_receives_the_adapter_name_and_pci_vendor_even_without_a_driver_version() {
         for (name, vendor) in [
             (Some("NVIDIA GeForce RTX 2060"), Some(0x10de)),
@@ -238,6 +349,7 @@ mod tests {
                 arch: architecture(name),
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
+                device_id: None,
                 vram_bytes: None,
                 display_width: None,
                 display_height: None,

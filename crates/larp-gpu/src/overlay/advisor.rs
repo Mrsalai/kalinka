@@ -379,6 +379,10 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
+fn architecture_for(vendor_id: u32, device_id: u32, adapter: &str) -> &'static str {
+    crate::vendor::nvidia_arch_name(vendor_id, device_id).unwrap_or_else(|| architecture(adapter))
+}
+
 fn architecture(adapter: &str) -> &'static str {
     let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
     // Workstation model numbers overlap multiple GeForce generations.
@@ -562,7 +566,13 @@ fn current_fit() -> Option<(Config, Usage, &'static str)> {
 fn current_arch() -> &'static str {
     crate::host::host()
         .and_then(|h| h.nr_adapter())
-        .map_or("unknown", |desc| architecture(&String::from_utf16_lossy(&desc.Description)))
+        .map_or("unknown", |desc| {
+            architecture_for(
+                desc.VendorId,
+                desc.DeviceId,
+                &String::from_utf16_lossy(&desc.Description),
+            )
+        })
 }
 
 // Let frame generation, neural rendering and the in-world budget settle.
@@ -1165,6 +1175,22 @@ mod tests {
                 cfg.rr = false;
             }
         }
+        assert_eq!(
+            architecture_for(0x10de, 0x2520, "NVIDIA GeForce RTX 5060 Laptop GPU"),
+            "ampere"
+        );
+        assert_eq!(
+            architecture_for(0x10de, 0x2b85, "Custom Display Adapter"),
+            "blackwell"
+        );
+        assert_eq!(
+            architecture_for(0x10de, 0x0000, "NVIDIA GeForce RTX 5080"),
+            "blackwell"
+        );
+        assert_eq!(
+            architecture_for(0x1002, 0x2520, "AMD Radeon RX 7900 XTX"),
+            "rdna3"
+        );
     }
 
     fn usage(used: u64, budget: u64) -> Option<Usage> {

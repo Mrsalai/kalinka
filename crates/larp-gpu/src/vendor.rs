@@ -48,6 +48,38 @@ pub(crate) enum GpuFamily {
     Other,
 }
 
+/// Known NVIDIA client/workstation microarchitectures from PCI device ID
+/// (`0x10de`), checked against `pciutils/pciids` revision `7ee17872`
+/// (spot-checked IDs: `1e04` RTX 2080 Ti, `21c4` GTX 1660 SUPER, `2204` RTX 3090,
+/// `2484` RTX 3070, `2520` RTX 3060 Laptop, `2582` RTX 3050, `2684` RTX 4090,
+/// `2882` RTX 4060, `2b85` RTX 5090, `2c02` RTX 5080, `2d04` RTX 5060 Ti,
+/// `2d83` RTX 5050, `2e03` GB20B, `2f04` RTX 5070). Unrecognized IDs return
+/// `None` so callers fall back to adapter-name parsing for future SKUs and
+/// synthetic test fixtures. Keep in sync with `launcher/src-tauri/src/hardware.rs`
+/// (enforced by unit tests in both crates).
+///
+/// Excludes HD Audio / bridge blocks (`0x2280..=0x22ff`, `0x2f80..=0x2fff`),
+/// datacenter-only `GA100` (`0x2080..=0x20ff`), and Hopper `GH100`
+/// (`0x2300..=0x23ff`).
+pub(crate) fn nvidia_arch_name(vendor_id: u32, device_id: u32) -> Option<&'static str> {
+    if Vendor::from(vendor_id) != Vendor::Nvidia {
+        return None;
+    }
+    // nvidia-pci-arch-table:start
+    match device_id {
+        // TU102/TU104/TU106/TU117 and TU116
+        0x1e00..=0x1fff | 0x2180..=0x21ff => Some("turing"),
+        // GA102 and GA103/GA104/GA106/GA107
+        0x2200..=0x227f | 0x2400..=0x25ff => Some("ampere"),
+        // AD102/AD103/AD104/AD106/AD107
+        0x2680..=0x28ff => Some("ada"),
+        // GB202/GB203, GB206/GB207/GB20B, and GB205
+        0x2b80..=0x2c7f | 0x2d00..=0x2e7f | 0x2f00..=0x2f7f => Some("blackwell"),
+        _ => None,
+    }
+    // nvidia-pci-arch-table:end
+}
+
 impl GpuFamily {
     fn detect(vendor: Vendor, device: u32, name: &str) -> Self {
         match vendor {
@@ -59,7 +91,12 @@ impl GpuFamily {
                 id if emit::rdna2_device(id) => Self::Rdna2,
                 _ => Self::Other,
             },
-            Vendor::Nvidia if blackwell(name) => Self::NvidiaBlackwell,
+            Vendor::Nvidia => match nvidia_arch_name(NVIDIA, device) {
+                Some("blackwell") => Self::NvidiaBlackwell,
+                Some(_) => Self::Other,
+                None if blackwell(name) => Self::NvidiaBlackwell,
+                None => Self::Other,
+            },
             _ => Self::Other,
         }
     }
@@ -1231,7 +1268,7 @@ mod tests {
             ),
             (
                 "dlss/nr/runtime.rs",
-                "let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)",
+                "let card = card_for_adapter(desc.VendorId, desc.DeviceId, crate::host::on_wine(), &model)",
             ),
             ("drivercache.rs", "if crate::host::on_wine() {"),
             (
@@ -1499,5 +1536,99 @@ mod tests {
             }
         }
         assert!(exceptions.is_empty(), "stale policy exceptions: {exceptions:?}");
+    }
+
+    #[test]
+    fn nvidia_pci_device_id_overrides_renamed_adapter_strings() {
+        use GpuFamily::*;
+        // #4324: RTX 3060 Laptop (GA106M, 10DE:2520) renamed to an RTX 50-series string
+        // must not classify as Blackwell or enable the Blackwell shadow workaround.
+        let spoofed_3060 = HostPolicy::defaults(
+            Vendor::Nvidia,
+            0x2520,
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            false,
+            || Some((32u64 << 48) | (16 << 16) | 1692),
+        );
+        assert_eq!(spoofed_3060.family, Other);
+        assert!(!spoofed_3060.shadow_od);
+        assert_eq!(nvidia_arch_name(NVIDIA, 0x2520), Some("ampere"));
+
+        // Pin exact inclusive lower/upper bounds and immediate outside neighbors of every block.
+        for (device, expected) in [
+            (0x1dff, None),
+            (0x1e00, Some("turing")),
+            (0x1fff, Some("turing")),
+            (0x2000, None),
+            (0x2080, None),
+            (0x217f, None),
+            (0x2180, Some("turing")),
+            (0x21ff, Some("turing")),
+            (0x2200, Some("ampere")),
+            (0x227f, Some("ampere")),
+            (0x2280, None),
+            (0x22e8, None),
+            (0x2330, None),
+            (0x23ff, None),
+            (0x2400, Some("ampere")),
+            (0x2520, Some("ampere")),
+            (0x25ff, Some("ampere")),
+            (0x2600, None),
+            (0x267f, None),
+            (0x2680, Some("ada")),
+            (0x28ff, Some("ada")),
+            (0x2900, None),
+            (0x2b7f, None),
+            (0x2b80, Some("blackwell")),
+            (0x2c7f, Some("blackwell")),
+            (0x2c80, None),
+            (0x2cff, None),
+            (0x2d00, Some("blackwell")),
+            (0x2e7f, Some("blackwell")),
+            (0x2e80, None),
+            (0x2eff, None),
+            (0x2f00, Some("blackwell")),
+            (0x2f7f, Some("blackwell")),
+            (0x2f80, None),
+            (0x0000, None),
+            (0x73df, None),
+        ] {
+            assert_eq!(nvidia_arch_name(NVIDIA, device), expected, "{device:#06x}");
+            assert_eq!(nvidia_arch_name(AMD, device), None, "AMD {device:#06x}");
+            assert_eq!(nvidia_arch_name(INTEL, device), None, "Intel {device:#06x}");
+            let expected_with_blackwell_name = match expected {
+                Some("blackwell") | None => NvidiaBlackwell,
+                Some(_) => Other,
+            };
+            let expected_with_neutral_name = match expected {
+                Some("blackwell") => NvidiaBlackwell,
+                _ => Other,
+            };
+            assert_eq!(
+                GpuFamily::detect(Vendor::Nvidia, device, "NVIDIA GeForce RTX 5090"),
+                expected_with_blackwell_name,
+                "{device:#06x} with Blackwell name"
+            );
+            assert_eq!(
+                GpuFamily::detect(Vendor::Nvidia, device, "Custom Display Adapter"),
+                expected_with_neutral_name,
+                "{device:#06x} with neutral name"
+            );
+        }
+    }
+
+    #[test]
+    fn nvidia_pci_arch_table_matches_launcher_hardware() {
+        use std::{fs, path::Path};
+        let extract = |source: &str| -> Vec<String> {
+            let start = source.find("// nvidia-pci-arch-table:start").expect("start marker");
+            let end = source.find("// nvidia-pci-arch-table:end").expect("end marker");
+            source[start..end].lines().map(|l| l.trim().to_owned()).collect()
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vendor_src = fs::read_to_string(root.join("src/vendor.rs")).unwrap();
+        let launcher_src =
+            fs::read_to_string(root.join("../../launcher/src-tauri/src/hardware.rs")).unwrap();
+        assert_eq!(extract(&vendor_src), extract(&launcher_src));
     }
 }

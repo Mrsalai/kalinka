@@ -84,6 +84,9 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         let Ok(vendor) = u32::from_str_radix(vendor, 16) else {
             continue;
         };
+        let Ok(device_id) = u32::from_str_radix(id, 16) else {
+            continue;
+        };
         inventory.has_nvidia |= vendor == 0x10de;
         let driver = field("DRIVER=").unwrap_or("unknown");
         let version = fs::read_to_string(device.join("driver/module/version")).unwrap_or_default();
@@ -139,19 +142,21 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
                 .trim_end()
                 .to_owned(),
             Some(vendor),
+            Some(device_id),
             vram,
         ));
     }
     inventory.count = cards.len();
-    if let [(name, _, vendor, vram)] = cards.as_slice() {
-        hardware.arch = crate::hardware::architecture(Some(name));
+    if let [(name, _, vendor, device_id, vram)] = cards.as_slice() {
+        hardware.arch = crate::hardware::architecture_for(*vendor, *device_id, Some(name));
         hardware.vendor_id = *vendor;
+        hardware.device_id = *device_id;
         hardware.vram_bytes = *vram;
     }
     if !cards.is_empty() {
         cards.sort();
         let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, d, _, _)| (g, d)).unzip();
+            cards.into_iter().map(|(g, d, _, _, _)| (g, d)).unzip();
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
@@ -163,6 +168,7 @@ fn empty_hardware() -> Hardware {
         arch: "unknown".into(),
         gpu: None,
         vendor_id: None,
+        device_id: None,
         vram_bytes: None,
         display_width: None,
         display_height: None,
@@ -323,4 +329,31 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     assert!(check.detail.contains("Guest selection unverified"));
     assert!(hw.vendor_id.is_none() && hw.vram_bytes.is_none());
     assert_eq!(hw.arch, "unknown");
+}
+
+#[test]
+fn linux_nvidia_pci_device_id_classifies_architecture_without_relying_on_name() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("sys/class/drm/card0/device");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join("uevent"),
+        "PCI_ID=10DE:2520\nPCI_SLOT_NAME=0000:01:00.0\n",
+    )
+    .unwrap();
+    let mut without_smi = empty_hardware();
+    assert_eq!(describe(&mut without_smi, t.path(), "").count, 1);
+    assert_eq!(without_smi.vendor_id, Some(0x10de));
+    assert_eq!(without_smi.device_id, Some(0x2520));
+    assert_eq!(without_smi.arch, "ampere");
+
+    let mut renamed = empty_hardware();
+    describe(
+        &mut renamed,
+        t.path(),
+        "00000000:01:00.0, NVIDIA GeForce RTX 5060 Laptop GPU, 12288",
+    );
+    assert_eq!(renamed.vendor_id, Some(0x10de));
+    assert_eq!(renamed.device_id, Some(0x2520));
+    assert_eq!(renamed.arch, "ampere");
 }
