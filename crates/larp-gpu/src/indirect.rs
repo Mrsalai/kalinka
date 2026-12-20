@@ -1573,6 +1573,10 @@ mod tests {
         let mut expected = [[0, 1, 2]; SPLIT as usize];
         expected[0][0] = PART;
         assert_eq!(split_on_card_for("2561af9577c47289", [PART + 1, 1, 2]), expected);
+        // Another OVER shader without SPLIT_2D stays clamped to one part when y > 1.
+        let mut expected_y2 = [[0, 2, 1]; SPLIT as usize];
+        expected_y2[0][0] = PART;
+        assert_eq!(split_on_card_for("2dc364df5d3278b8", [PART + 1, 2, 1]), expected_y2);
     }
 
     #[test]
