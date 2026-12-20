@@ -206,6 +206,31 @@ fn set(t: (Luid, u32), on: bool) -> bool {
     unsafe { DisplayConfigSetDeviceInfo(&s.header) == 0 }
 }
 
+/// Restores Windows HDR on an unhandled exception (the title's fastfail, an
+/// access violation in the host). A hard kill (`TerminateProcess`) and power
+/// loss cannot be caught.
+unsafe extern "system" fn on_unhandled(
+    _: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    restore();
+    windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Installs [`on_unhandled`] once per process.
+fn watch_for_crash() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: Windows' own call; `on_unhandled` stays valid for the
+        // process lifetime and chains to whatever filter was there before.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(
+                on_unhandled,
+            ));
+        }
+    });
+}
+
 /// At the start, before the swap chain is made: Windows HDR on for the game's monitor if the game is to
 /// show HDR, the monitor can, and it is off.
 pub fn start() {
@@ -224,6 +249,7 @@ pub fn start() {
         Some((true, false)) => {
             if set(t, true) {
                 *TURNED_ON.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                watch_for_crash();
                 tracing::info!(
                     device,
                     "HDR auto-toggle: Windows HDR switched on for the game (off again when it ends; LARP_HDR_AUTO=0 leaves it)"
