@@ -345,3 +345,85 @@ fn source_tails_are_bounded_independent_and_chronological() {
             .contains("omitted")
     );
 }
+
+#[test]
+fn report_includes_redacted_stalls_and_linux_runtime_tail_without_following_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.paths.cache_dir = temp.path().join("cache");
+    config.paths.data_dir = temp.path().join("data");
+    fs::create_dir_all(&config.paths.cache_dir).unwrap();
+    fs::create_dir_all(&config.paths.data_dir).unwrap();
+
+    let secret = temp.path().join("secret.txt");
+    fs::write(&secret, "secret-should-not-appear\n").unwrap();
+    let stall_log = config.paths.data_dir.join("stalls.log");
+    fs::write(
+        &stall_log,
+        format!(
+            "stall: thread 796 \"larp-relay\" path={}\n",
+            config.paths.data_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let last_run = config.paths.cache_dir.join("last-run.log");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, &last_run).unwrap();
+    let with_symlink = report(
+        &config,
+        temp.path(),
+        &History::default(),
+        10,
+        &hardware_fixture(),
+    );
+    assert!(with_symlink.contains("Stall log tail (stalls.log; append-only across sessions)"));
+    assert!(with_symlink.contains("<DATA>"));
+    assert!(!with_symlink.contains("secret-should-not-appear"));
+
+    // Large (>32 KiB) file seeks past old prefix, omits oversized lines, and tolerates invalid UTF-8.
+    let mut big = b"OLD_PREFIX_LINE\n".to_vec();
+    big.extend(std::iter::repeat_n(b'a', (FILE_TAIL_BYTES as usize) + 512));
+    big.push(b'\n');
+    big.extend_from_slice(b"valid prefix \xff invalid utf8\n");
+    big.extend(std::iter::repeat_n(b'z', MAX_LINE_BYTES + 128));
+    big.extend_from_slice(b"\nFINAL_TAIL_LINE\n");
+    fs::write(&stall_log, &big).unwrap();
+    let tail = read_plain_tail_lines(&stall_log);
+    assert!(!tail.iter().any(|l| l.contains("OLD_PREFIX_LINE")));
+    assert!(tail.iter().any(|l| l.contains("[oversized line omitted]")));
+    assert!(tail.iter().any(|l| l.contains("valid prefix")));
+    assert_eq!(tail.last().map(String::as_str), Some("FINAL_TAIL_LINE"));
+
+    let _ = fs::remove_file(&last_run);
+    fs::write(
+        &last_run,
+        format!(
+            "INFO vodka: cache={}\nWARN larp_gpu::stall: CardWait timeout\n",
+            config.paths.cache_dir.display()
+        ),
+    )
+    .unwrap();
+    let text = report(
+        &config,
+        temp.path(),
+        &History::default(),
+        10,
+        &hardware_fixture(),
+    );
+    if cfg!(target_os = "linux") {
+        assert!(text.contains("Runtime log (last-run.log; may be from an earlier session)"));
+        assert!(text.contains("<CACHE>"));
+        assert!(text.contains("CardWait timeout"));
+    }
+    assert!(
+        !report(
+            &config,
+            temp.path(),
+            &History::default(),
+            0,
+            &hardware_fixture()
+        )
+        .contains("CardWait timeout")
+    );
+}

@@ -10,7 +10,13 @@ use crate::{
 };
 use redact::Redactor;
 use serde::Serialize;
-use std::{collections::VecDeque, fmt::Write, path::Path};
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 use tauri::{State, async_runtime};
 
 // The repository disables blank issues. Use the bug form's actual field IDs.
@@ -24,6 +30,7 @@ pub(crate) const ISSUE_URL: &str = concat!(
 const MAX_LINES: usize = 100;
 const MAX_LINE_BYTES: usize = 4096;
 const SOURCE_BYTES: usize = 12 * 1024;
+const FILE_TAIL_BYTES: u64 = 32 * 1024;
 const REPORT_BYTES: usize = 48 * 1024;
 const UNKNOWN: &str = "unknown";
 
@@ -118,6 +125,84 @@ pub(crate) struct History {
     crash: Option<Crash>,
 }
 
+fn append_bounded_lines<'a>(
+    report: &mut String,
+    heading: &str,
+    lines: impl DoubleEndedIterator<Item = &'a str>,
+    scrub: &Redactor,
+    count: usize,
+) {
+    let _ = writeln!(report, "\n{heading}");
+    let mut remaining = SOURCE_BYTES;
+    let mut tail = Vec::new();
+    for text in lines.rev().take(count.min(MAX_LINES)) {
+        let line = scrub.line(text);
+        if line.len() + 1 > remaining {
+            break;
+        }
+        remaining -= line.len() + 1;
+        tail.push(line);
+    }
+    for line in tail.iter().rev() {
+        let _ = writeln!(report, "{line}");
+    }
+}
+
+fn open_regular_tail_source(path: &Path) -> Option<(File, u64)> {
+    #[cfg(unix)]
+    let (file, meta) = {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?;
+        let file = File::from(fd);
+        let meta = file.metadata().ok()?;
+        (file, meta)
+    };
+    #[cfg(not(unix))]
+    let (file, meta) = {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        (File::open(path).ok()?, meta)
+    };
+    meta.file_type().is_file().then_some((file, meta.len()))
+}
+
+fn read_plain_tail_lines(path: &Path) -> Vec<String> {
+    let Some((mut file, len)) = open_regular_tail_source(path) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(FILE_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.take(FILE_TAIL_BYTES).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if start > 0 {
+        // Seek can land mid-line; discard the partial leading fragment.
+        lines.next();
+    }
+    lines
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            if line.len() > MAX_LINE_BYTES {
+                "[oversized line omitted]".to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
+}
+
 impl History {
     pub(crate) fn last_crash(&self) -> Option<&Crash> {
         self.crash.as_ref()
@@ -144,20 +229,13 @@ impl History {
 
     fn append_logs(&self, report: &mut String, scrub: &Redactor, count: usize) {
         for (name, lines) in ["Launcher", "Game", "Shaders"].into_iter().zip(&self.lines) {
-            let _ = writeln!(report, "\n{name} (current session)");
-            let mut remaining = SOURCE_BYTES;
-            let mut tail = Vec::new();
-            for text in lines.iter().rev().take(count.min(MAX_LINES)) {
-                let line = scrub.line(text);
-                if line.len() + 1 > remaining {
-                    break;
-                }
-                remaining -= line.len() + 1;
-                tail.push(line);
-            }
-            for line in tail.iter().rev() {
-                let _ = writeln!(report, "{line}");
-            }
+            append_bounded_lines(
+                report,
+                &format!("{name} (current session)"),
+                lines.iter().map(String::as_str),
+                scrub,
+                count,
+            );
         }
     }
 }
@@ -334,6 +412,35 @@ fn report(
         crash.map(|c| scrub.line(&c)).as_deref().unwrap_or("none")
     );
     history.append_logs(&mut text, &scrub, count);
+    if count > 0 {
+        if cfg!(target_os = "linux")
+            && history.lines[Category::Game as usize].is_empty()
+            && config.paths.cache_dir.is_absolute()
+        {
+            let lines = read_plain_tail_lines(&config.paths.cache_dir.join("last-run.log"));
+            if !lines.is_empty() {
+                append_bounded_lines(
+                    &mut text,
+                    "Runtime log (last-run.log; may be from an earlier session)",
+                    lines.iter().map(String::as_str),
+                    &scrub,
+                    count,
+                );
+            }
+        }
+        if config.paths.data_dir.is_absolute() {
+            let lines = read_plain_tail_lines(&config.paths.data_dir.join("stalls.log"));
+            if !lines.is_empty() {
+                append_bounded_lines(
+                    &mut text,
+                    "Stall log tail (stalls.log; append-only across sessions)",
+                    lines.iter().map(String::as_str),
+                    &scrub,
+                    count.min(10),
+                );
+            }
+        }
+    }
     text.truncate(text.floor_char_boundary(REPORT_BYTES));
     text
 }
