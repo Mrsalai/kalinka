@@ -93,15 +93,15 @@ jobs:
         run: .\scripts\tests\release-check.ps1
       - name: Verify mock playtest and rollback
         run: .\scripts\tests\stage-playtest.ps1
-      - name: Build shader replacements with the Windows SDK compiler
+      - name: Build shader replacements with the release DXC
         run: |
-          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-          $compiler = Get-ChildItem "$kits\*\x64\dxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $compiler) { throw 'Release DXC unavailable' }
+          # The image's newest SDK DXC changes the bytecode checked by
+          # v072_cache_compat (#4063). Use the pinned release compiler.
+          $compiler = Get-Item -LiteralPath (.\scripts\ci-dxc.ps1)
           $env:DXC = $compiler.FullName
           $validator = Join-Path $compiler.DirectoryName dxil.dll
           if (-not (Test-Path -LiteralPath $validator)) { throw 'DXIL validator unavailable' }
-          "LARP_DXIL=$validator" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "DXC=$env:DXC", "LARP_DXIL=$validator" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           cargo build --locked -p larp
       - name: Require each exact test and DXIL validation, report hardware separately
         run: |
