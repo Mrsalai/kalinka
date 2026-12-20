@@ -95,11 +95,21 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
+    // Fork divergence: the wide-tile port edits larp-shader sources (the
+    // WIDE_TILES table, the wide_tiles word helpers, the key later-switch
+    // list) and adds a per-program rule file under emit/by_hash/, so both
+    // translation pins move off v0.7.2. Re-pinned so this guard keeps
+    // catching future drift instead of pinning the v0.7.2 bytes forever;
+    // the edits are tracked in the wide-tiles commits on
+    // fix/wide-tiles-native-5120x2160. After merging v0.8.1 (origin/main)
+    // all three divergent pins - translator, per-program rules and the
+    // replacement sources - were recomputed against the merged tree:
+    // upstream moved the same inputs, and the port's edits sit on top.
     // build() hashes both the translator and shader_cache.rs itself.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "5c0cd71f6f1dfd810718e3a999338cfbc9019624ca56540eb37102d1f2e465a9",
+        "9544c01eca8aacd21f1b25cd95470214ed11a620204505b537b89a68314c9be4",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -115,7 +125,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "8e98aed8558714b998a6822a17caee07dae1efb67df0bac9e7bf077544a043a6",
+        "fbc3383ad6fc57e501d392e65c1e5a362e6fa370d3b5471ddd136c21f1d30cf1",
     );
 }
 
@@ -213,6 +223,11 @@ fn replacement_inputs() {
             ]
         });
     let build = include_str!("../../../apps/larp/build.rs");
+    // Fork divergence: the wide-tile port edits 16 replacement sources under
+    // shaders/replace to decode the widened tile word (x on bits 0-8, y on
+    // 9-16). Re-pinned so this guard keeps catching future drift instead of
+    // pinning the v0.7.2 bytes forever; the edit is tracked in the wide-tiles
+    // commit on fix/wide-tiles-native-5120x2160.
     pin(
         "replacement sources and compiler options",
         sources.chain([
@@ -220,7 +235,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "258a724a4be19cc64745aa1a3f097b0ef5c82178fec659d3033d5fdf047c71f8",
+        "21b71b3e70b437b33519219c2c80d9f652883a758663e21c0b5dc6f4f7023040",
     );
 }
 

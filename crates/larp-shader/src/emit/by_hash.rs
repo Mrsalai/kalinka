@@ -132,6 +132,42 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// Adapted from fablinoo/kelvaroq (GPL-3.0-or-later): the title's lighting-tile
+// programs carry a tile's column in the low 8 bits of their coordinate word,
+// whole to 255; a render of more than the title's 3840 columns overflows it at
+// pixel 4096, and every lighting tile past the overflow loses the sun, the dark
+// band at the right of a 5120x2160 frame. The entries rewrite one packing
+// (Writer) or unpacking (Reader) site of each of the title's lighting-tile
+// programs to the widened word (9 column bits, whole to 511, decoding as the
+// title's below 256, [`crate::wide_tiles`]). They are the title's own stored
+// code, keyed as the tables above are; every entry holds on every host.
+// The patches hold at every width and there is no switch: below column 256
+// the widened word decodes as the title's own (crate::wide_tiles), and the
+// revert path is the stock build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileRole {
+    Writer,
+    Reader,
+}
+
+pub(crate) struct WideTile {
+    /// Which side of the tile pipeline the patch is on. Nothing in the
+    /// translation reads it; the source layer's verification tooling does, and
+    /// the table carries it.
+    #[allow(dead_code)]
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -143,6 +179,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(wide_tile_rules(len, fnv))
 }
 
 fn code_rules_with(
@@ -1376,5 +1413,92 @@ mod tiled_shadow_tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+}
+
+#[cfg(test)]
+mod wide_tiles_audit {
+    use super::*;
+
+    /// The table as maintained: 36 programs (2 writers, 34 readers), every
+    /// stretch a whole-word run inside its program, and no stretch of a
+    /// program colliding with another table's stretch of the same program -
+    /// a collision would apply one rule over the other in table order.
+    #[test]
+    fn the_wide_tiles_table_is_well_formed_and_clear_of_the_other_tables() {
+        let writers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Writer)
+            .count();
+        let readers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Reader)
+            .count();
+        assert_eq!((WIDE_TILES.len(), writers, readers), (36, 2, 34));
+        for t in WIDE_TILES {
+            let c = &t.code;
+            assert!(
+                c.from <= c.to && c.to <= c.len,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is outside its code",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+            assert!(
+                (c.to - c.from) % 4 == 0,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is not whole words",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+        }
+        // v0.8.1 adds per-program tables for other features (cube-array
+        // samples, wave-local bodies, rounded point samples). The wide-tile
+        // programs must stay clear of their keys: if the two dispatches ever
+        // meet on one program, the stretches they rewrite have to be checked
+        // by hand before either is trusted.
+        for t in WIDE_TILES {
+            assert!(
+                !CUBE_ARRAYS.iter().any(|e| e.0 == t.code.fnv),
+                "program {:#x}:{:#x} is also keyed in CUBE_ARRAYS",
+                t.code.len,
+                t.code.fnv
+            );
+            assert!(
+                !LOCAL_WAVE_BODY.iter().any(|e| e.0 == t.code.fnv),
+                "program {:#x}:{:#x} is also keyed in LOCAL_WAVE_BODY",
+                t.code.len,
+                t.code.fnv
+            );
+            assert!(
+                !ROUNDED_POINT_SAMPLES.contains(&t.code.fnv),
+                "program {:#x}:{:#x} is also keyed in ROUNDED_POINT_SAMPLES",
+                t.code.len,
+                t.code.fnv
+            );
+        }
+        for other in CODE
+            .iter()
+            .chain(SUN_TILE_PACK.iter())
+            .chain(WATER_TAPS.iter())
+        {
+            for t in WIDE_TILES {
+                if t.code.len == other.len && t.code.fnv == other.fnv {
+                    let (a, b) = (&t.code, other);
+                    assert!(
+                        a.to <= b.from || b.to <= a.from,
+                        "program {:#x}:{:#x}: wide stretch {:#x}..{:#x} collides with another table's {:#x}..{:#x}",
+                        a.len,
+                        a.fnv,
+                        a.from,
+                        a.to,
+                        b.from,
+                        b.to
+                    );
+                }
+            }
+        }
     }
 }
