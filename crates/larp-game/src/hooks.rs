@@ -1310,6 +1310,18 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// From larp-more-better v0.6.3 (GPL-3.0-or-later, its issue #12), via vodka-rdna: where the
+    /// strand-hair submit composes bit 28 of the hair's draw flags from three bytes that the
+    /// title sets once at boot, only when `rt_local_shadows` is above Low. With the bit the
+    /// submit adds a box of type 4 around the hair, and the tile classifier sends the tiles in
+    /// it to the sun's hair shadow programs (`CS_ShadowRenderTiledMiscHair*`); without it (Low,
+    /// the title's own) the hair's tiles go through `CS_ShadowRenderTiledMiscAlpha` and hair
+    /// lit from behind glows through its volume. The `cmp`, `je` and `mov cl` that start the
+    /// composition become `mov eax, [rbp-10h] ; mov ecx, 10000000h ; jmp` to where its two
+    /// paths meet, so the bit is set whatever the three bytes say; the bytes themselves, and
+    /// the local lights' ray-traced shadows they turn on, are left as the title made them
+    /// (`apps/larp` `hooks.rs` `hair_tile_shadows`).
+    pub hair_tile_shadows: Option<Load>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2081,6 +2093,19 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    hair_tile_shadows: Some(Load {
+        rva: 0x3B_10A5,
+        // cmp byte [rip+89C9A34h], 0; je +1Ah; mov cl, [rip+89A8B75h].
+        old: &[
+            0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A,
+            0x08,
+        ],
+        // mov eax, [rbp-10h]; mov ecx, 10000000h; jmp +1Eh; nop5 (never reached).
+        new: &[
+            0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00,
+            0x00,
+        ],
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2522,6 +2547,46 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    /// The hair tile shadow patch gives three whole instructions way to three whole
+    /// instructions of the same length that load the flags, set bit 28 alone and jump to
+    /// where the title's flags-on and flags-off paths meet, past both.
+    #[test]
+    fn the_hair_tile_shadows_set_bit_28_and_jump_past_both_paths() {
+        let p = retail()
+            .hair_tile_shadows
+            .expect("1.0.2.1 hair_tile_shadows entry");
+        assert_eq!(p.rva, 0x3B_10A5);
+        assert_eq!(p.old.len(), p.new.len());
+        // The address a rip-relative displacement at `at` in the old bytes reads, from the
+        // end of its instruction at `end`.
+        let rip = |at: usize, end: usize| {
+            let disp = i32::from_le_bytes(p.old[at..at + 4].try_into().unwrap());
+            (p.rva + end).wrapping_add_signed(disp as isize)
+        };
+        // cmp byte [rip+disp32], 0 (7 bytes), je rel8 (2), mov cl, [rip+disp32] (6): two of
+        // the three boot bytes, and the flags-off path.
+        assert_eq!(p.old[..2], [0x80, 0x3D]);
+        assert_eq!(p.old[6], 0x00);
+        assert_eq!(rip(2, 7), 0x8D7_AAE0);
+        assert_eq!(p.old[7], 0x74, "je rel8");
+        assert_eq!(p.rva + 9 + p.old[8] as usize, 0x3B_10C8);
+        assert_eq!(p.old[9..11], [0x8A, 0x0D]);
+        assert_eq!(rip(11, 15), 0x8D5_9C29);
+        // mov eax, [rbp-10h] (3), mov ecx, imm32 (5), jmp rel8 (2), a five-byte nop: the
+        // jump lands where both paths meet, past the flags-off path.
+        assert_eq!(p.new[..3], [0x8B, 0x45, 0xF0]);
+        assert_eq!(p.new[3], 0xB9);
+        assert_eq!(u32::from_le_bytes(p.new[4..8].try_into().unwrap()), 1 << 28);
+        assert_eq!(p.new[8], 0xEB, "jmp rel8");
+        assert_eq!(p.rva + 10 + p.new[9] as usize, 0x3B_10CD);
+        assert_eq!(p.new[10..], [0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        assert!(
+            hooks(&"0".repeat(64))
+                .and_then(|h| h.hair_tile_shadows)
+                .is_none()
+        );
     }
 
     #[test]

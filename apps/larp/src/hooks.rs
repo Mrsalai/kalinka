@@ -3055,6 +3055,42 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// From larp-more-better v0.6.3 (GPL-3.0-or-later, its issue #12), via vodka-rdna: puts strand
+/// hair in the sun's tiled hair shadows whatever `rt_local_shadows` is, so hair lit from behind
+/// no longer glows through its volume at Low, the title's own
+/// (`larp_game::hooks::Hooks::hair_tile_shadows`). `LARP_HAIR_TILE_SHADOWS=0` (or `off`) leaves
+/// the title as it is. Call before the title runs.
+pub fn hair_tile_shadows(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.hair_tile_shadows) else {
+        tracing::warn!(
+            "hook: none for this build (hair tile shadows): hair glows in the sun at rt_local_shadows Low"
+        );
+        return;
+    };
+    if matches!(
+        larp_core::switch::word("LARP_HAIR_TILE_SHADOWS", &["0", "off", "1", "on"]),
+        Some("0" | "off")
+    ) {
+        tracing::info!(
+            "hook: the hair's draw flags are left as the title makes them (LARP_HAIR_TILE_SHADOWS=off)"
+        );
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed, and are three whole
+    // instructions at the start of a block entered only there, given way to whole instructions.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            "hook: hair in the sun's tiled hair shadows whatever rt_local_shadows is (title+{:#x})",
+            p.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: the hair's draw flags at title+{:#x} not patched: {e}; hair glows in the sun at rt_local_shadows Low",
+            p.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were. Eligibility is shared with the
 /// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
