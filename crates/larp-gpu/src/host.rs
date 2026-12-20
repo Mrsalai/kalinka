@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+pub(crate) mod mip_early;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -11263,7 +11264,7 @@ impl Host {
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         crate::mips::land_needed();
-        let ops = crate::mips::take();
+        let (mut ops, ticket) = crate::mips::take_with_ticket();
         if ops.is_empty() {
             return;
         }
@@ -11316,12 +11317,7 @@ impl Host {
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
-        #[derive(Clone, Copy)]
-        enum ResolvedOp<'a> {
-            Upload { op_idx: usize, into: usize },
-            GpuUpload { prepared: &'a crate::detile_gpu::Prepared, subresource: u32, into: usize },
-            Copy { op_idx: usize, from: usize, into: usize },
-        }
+        use mip_early::ResolvedOp;
         let mut complete = true;
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
         for (op_idx, op) in ops.iter().enumerate() {
@@ -11333,11 +11329,11 @@ impl Host {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
-                Op::GpuUpload { into, prepared, subresource } => {
+                Op::GpuUpload { into, prepared, .. } => {
                     buffers.push(prepared.raw.clone());
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::GpuUpload { prepared, subresource: *subresource, into: i });
+                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                     }
                 }
                 Op::Copy { from, into, .. } => {
@@ -11363,6 +11359,15 @@ impl Host {
             }),
         );
         self.texture_upload_order(crate::queues::SEND_MIP_HANDLES, private);
+        // Consume a complete, closed list only if all of its uploads remain
+        // independent after resolution. The normal list still owns transitions.
+        let prefix = ticket.adopt(
+            &mut ops,
+            &resolved,
+            seen.len(),
+            |i| seen[i].state == D3D12_RESOURCE_STATE_COPY_DEST && !seen[i].hosted.ready(),
+            |i, texture| &seen[i].texture == texture,
+        );
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -11396,39 +11401,32 @@ impl Host {
                     // Only private scratch writes can move ahead. Keep the
                     // existing wave boundaries and all texture copies in order.
                     crate::detile_gpu::record_wave(&list, wave_ops, |rop| match *rop {
-                        ResolvedOp::GpuUpload { prepared, .. } => Some(prepared),
+                        ResolvedOp::GpuUpload { op_idx, .. } => match &ops[op_idx] {
+                            Op::GpuUpload { prepared, .. } => Some(prepared),
+                            _ => None,
+                        },
                         _ => None,
                     }, |&rop| {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
                                 if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
-                                    for &(subresource, footprint) in copies {
-                                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(&seen[into].texture),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                        };
-                                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                                            pResource: std::mem::transmute_copy(buffer),
-                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                        };
-                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    }
+                                    mip_early::record(&list, &seen[into].texture, buffer, copies);
                                 }
                             }
-                            ResolvedOp::GpuUpload { prepared, subresource, into } => {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[into].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&prepared.output),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            ResolvedOp::GpuUpload { op_idx, into } => {
+                                if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
                                 if let Op::Copy { subresources, .. } = &ops[op_idx] {
@@ -11496,7 +11494,15 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
+                        if let Some((_, first)) = &prefix {
+                            batch.push(first.cast()?);
+                        }
                         batch.push(list.cast()?);
+                    } else if let Some((_, first)) = &prefix {
+                        crate::residency::execute(
+                            &self.queues[crate::queues::GRAPHICS],
+                            &[Some(first.cast()?), Some(list.cast()?)],
+                        );
                     } else {
                         crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     }
@@ -11525,6 +11531,9 @@ impl Host {
         }
         if !ahead {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+        }
+        if let Some(first) = prefix {
+            keep_small(number, first, Vec::new());
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
@@ -18532,6 +18541,7 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            mip_early::line();
             crate::slotfree::line(frames);
             crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
