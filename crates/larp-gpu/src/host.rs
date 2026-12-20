@@ -15000,8 +15000,12 @@ impl HostList {
     fn close_inline(&self) {
         // SAFETY: this recording was never handed to the closer.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Name the last recorded commands like the async closer does
+            // (`closing::join`); without GPU crash diagnostics this only
+            // says the notes are unavailable.
             fail_hr(e.code(), format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid{}",
+                last_notes(&[self]),
             ));
         }
         self.closed_side(LEASE_LIST);
