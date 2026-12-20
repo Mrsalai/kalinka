@@ -65,6 +65,19 @@ impl GpuFamily {
     }
 }
 
+/// Pixel programs excluded from `kills_go_on` by default on native AMD hosts beyond RDNA 2:
+/// the five RDNA hang shaders (`vodka-rdna` #63 / v1.3.3) plus the #1928 glass shader.
+/// Left off under Wine (`vodka-rdna` #87), where RADV handles them without device removal
+/// and excluding `b37565055f2f7d3b` causes glass sparkles and black frames.
+const NATIVE_AMD_KILL_EXCLUSIONS: [u64; 6] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranslatorPolicy {
     pub wine: bool,
@@ -93,9 +106,9 @@ impl TranslatorPolicy {
             },
             loop_exit: enabled("LARP_LOOP_EXIT"),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
-            // #1928 and VGLALALA's vodka-rdna #87: native glass only.
+            // #1928 and VGLALALA's vodka-rdna #63 / #87: native AMD beyond RDNA 2 only.
             kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
-                &[0xc5d4_ff74_b695_d1f2]
+                &NATIVE_AMD_KILL_EXCLUSIONS
             } else {
                 &[]
             },
@@ -954,6 +967,27 @@ mod tests {
     }
 
     #[test]
+    fn native_amd_kill_exclusions_apply_off_wine_and_beyond_rdna2() {
+        assert!(NATIVE_AMD_KILL_EXCLUSIONS.windows(2).all(|w| w[0] < w[1]));
+        for (vendor, device, wine, expected) in [
+            (Vendor::Amd, 0x744c, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x7550, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x731f, false, NATIVE_AMD_KILL_EXCLUSIONS.as_slice()),
+            (Vendor::Amd, 0x744c, true, &[]),
+            (Vendor::Amd, 0x7550, true, &[]),
+            (Vendor::Amd, 0x73df, false, &[]),
+            (Vendor::Nvidia, 0x2484, false, &[]),
+            (Vendor::Intel, 0x56a0, false, &[]),
+        ] {
+            let policy = HostPolicy::defaults(vendor, device, "", wine, || None);
+            assert_eq!(
+                policy.translator.kill_exclusions, expected,
+                "vendor={vendor:?} device={device:#06x} wine={wine}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_and_runtime_publish_same_settings() {
         const CHILD: &str = "TEST_TRANSLATION_FIXTURE";
         if let Ok(name) = std::env::var(CHILD) {
@@ -971,10 +1005,16 @@ mod tests {
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
             assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
-            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
+            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) {
+                &NATIVE_AMD_KILL_EXCLUSIONS
+            } else {
+                &[]
+            };
             assert_eq!(simulated.facts.kill_exclusions, excluded);
             assert_eq!(simulated.kills.as_deref(), match profile {
-                Amd | AmdRdna4 => Some("all-but:c5d4ff74b695d1f2"),
+                Amd | AmdRdna4 => Some(
+                    "all-but:35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a,c5d4ff74b695d1f2"
+                ),
                 AmdWine => Some("all"),
                 Nvidia | AmdRdna2 => None,
             });
