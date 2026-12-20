@@ -5,7 +5,7 @@
 //! - Lower half (`[0, total / 2)`): active strand payload (median ~2.4 MiB, peak ~32 MiB).
 //! - Upper half (`[total / 2, total)`): secondary scratch and previous-frame history tail.
 //!
-//! Instead of committing all 90 MiB eagerly, `LARP_HAIR_TILED` (default on) creates a
+//! Instead of committing all 90 MiB eagerly, `LARP_HAIR_TILED=1` (opt-in, default off) creates a
 //! `CreateReservedResource2` buffer and backs only active 2 MiB (`32 x 64 KiB` tile) chunks with
 //! `DEFAULT` `ALLOW_ONLY_BUFFERS` `ID3D12Heap`s accounted under `Pool::Copies`, expanding on demand
 //! ahead of `ExecuteCommandLists` and unmapping idle chunks to `NULL` after a grace period.
@@ -53,10 +53,20 @@ static TOTAL_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static MAPS: AtomicU64 = AtomicU64::new(0);
 static UNMAPS: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_HAIR_TILED` runtime toggle (enabled by default).
+fn parse_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some(v) if v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// `LARP_HAIR_TILED` runtime toggle (opt-in, default off).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_HAIR_TILED"))
+    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_HAIR_TILED").ok().as_deref()))
 }
 
 /// Registers the verified mapped title base (called from `apps/larp/src/pieces.rs` only after
@@ -87,7 +97,8 @@ fn baseline_mask(total_bytes: u64) -> u64 {
 
 /// Computes the bitmask of 2 MiB chunks required for the current 7 `(offset, len)` regions,
 /// always including `baseline_mask(total_bytes)` and adding one headroom chunk above the
-/// highest active lower-half chunk when any lower-half region is non-empty.
+/// highest active lower-half chunk (below `half_chunk`) and one above the highest active
+/// upper-half chunk (clamped to `chunk_count - 1`).
 fn needed_chunk_mask(pairs: &[(u32, u32); 7], total_bytes: u64) -> u64 {
     if total_bytes == 0 {
         return 0;
@@ -96,6 +107,7 @@ fn needed_chunk_mask(pairs: &[(u32, u32); 7], total_bytes: u64) -> u64 {
     let half_chunk = (((total_bytes / 2) / CHUNK_BYTES) as usize).min(chunk_count);
     let mut mask = baseline_mask(total_bytes);
     let mut max_low_chunk: Option<usize> = None;
+    let mut max_upper_chunk: Option<usize> = None;
 
     for &(off, len) in pairs {
         let s = u64::from(off);
@@ -113,6 +125,8 @@ fn needed_chunk_mask(pairs: &[(u32, u32); 7], total_bytes: u64) -> u64 {
             mask |= 1u64 << c;
             if c < half_chunk {
                 max_low_chunk = Some(max_low_chunk.map_or(c, |cur| cur.max(c)));
+            } else if c + 1 < chunk_count {
+                max_upper_chunk = Some(max_upper_chunk.map_or(c, |cur| cur.max(c)));
             }
         }
     }
@@ -120,6 +134,12 @@ fn needed_chunk_mask(pairs: &[(u32, u32); 7], total_bytes: u64) -> u64 {
     if let Some(hi_low) = max_low_chunk {
         let headroom = hi_low + 1;
         if headroom < half_chunk {
+            mask |= 1u64 << headroom;
+        }
+    }
+    if let Some(hi_upper) = max_upper_chunk {
+        let headroom = hi_upper + 1;
+        if headroom < chunk_count {
             mask |= 1u64 << headroom;
         }
     }
@@ -184,6 +204,7 @@ fn plan_entry_step(
     last_used: &[u64; MAX_CHUNKS],
     oom_until_frame: u64,
     next_trim_check: &mut u64,
+    allow_unmaps: bool,
     idle_frames: impl FnOnce() -> u64,
 ) -> (u64, u64) {
     let missing = if frame >= oom_until_frame {
@@ -191,7 +212,7 @@ fn plan_entry_step(
     } else {
         0
     };
-    let evict = if frame >= *next_trim_check {
+    let evict = if allow_unmaps && frame >= *next_trim_check {
         *next_trim_check = frame.saturating_add(TRIM_CHECK_INTERVAL_FRAMES);
         pick_idle_chunks(mapped_mask, pinned_mask | needed, last_used, frame, idle_frames())
     } else {
@@ -461,9 +482,22 @@ struct UnmapOp {
     tile_count: u32,
 }
 
-/// Applies pending/on-demand chunk mappings and idle NULL unmaps ahead of `ExecuteCommandLists`.
-/// Called from `Host::submit` under the submission lock.
+/// Applies pending and on-demand chunk mappings ONLY (no `NULL` unmaps and no
+/// dead-entry teardown). Safe to call ahead of `copy_batch.flush()` so newly
+/// mapped chunks exist before uploads run without unmapping chunks still
+/// targeted by queued copies.
+pub(crate) fn send_maps(host: &crate::host::Host) {
+    send_inner(host, false);
+}
+
+/// Applies pending/on-demand chunk mappings and idle/dead `NULL` unmaps ahead
+/// of `ExecuteCommandLists`. Call strictly after `copy_batch.flush()` +
+/// `signal_copies()` (matching `sparse::send`).
 pub(crate) fn send(host: &crate::host::Host) {
+    send_inner(host, true);
+}
+
+fn send_inner(host: &crate::host::Host, allow_unmaps: bool) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -483,6 +517,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         let mut dead_ids = Vec::new();
         for (&id, entry) in &mut s.entries {
             if entry.dead {
+                if !allow_unmaps {
+                    continue;
+                }
                 dead_ids.push(id);
                 let mut m = entry.mapped_mask;
                 while m != 0 {
@@ -544,6 +581,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 &entry.last_used,
                 entry.oom_until_frame,
                 &mut entry.next_trim_check,
+                allow_unmaps,
                 || *cached_idle_frames.get_or_insert_with(trim_idle_frames),
             );
             while missing != 0 {
@@ -707,11 +745,12 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
     }
 
-    for h in retire_heaps {
-        crate::host::retire(h);
-    }
+    // Retire resources before backing heaps (matching `sparse.rs`).
     for r in retire_resources {
         crate::host::retire(r);
+    }
+    for h in retire_heaps {
+        crate::host::retire(h);
     }
 }
 
@@ -732,6 +771,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enabled_switch_defaults_off_and_honors_opt_in_values() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some(" 1 ")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("TRUE")));
+        assert!(parse_enabled(Some("yes")));
+    }
+
+    #[test]
     fn baseline_pins_low_mid_and_top_chunks() {
         let total = 90u64 << 20; // 45 chunks: 0..=44, mid = 22 (44 MiB), last = 44 (88 MiB)
         let mask = baseline_mask(total);
@@ -745,8 +798,8 @@ mod tests {
         let half = (total / 2) as u32;
         let mib = 1u32 << 20;
         let pairs = [
-            (0, 3 * mib),            // chunks 0, 1 -> headroom chunk 2
-            (half, 3 * mib),         // 45..48 MiB -> chunks 22, 23
+            (0, 3 * mib),              // chunks 0, 1 -> low headroom chunk 2
+            (half, 3 * mib),           // 45..48 MiB -> chunks 22, 23 -> upper headroom chunk 24
             (total as u32 - mib, mib), // chunk 44
             (0, 0),
             (0, 0),
@@ -754,8 +807,42 @@ mod tests {
             (0, 0),
         ];
         let mask = needed_chunk_mask(&pairs, total);
-        let expected = (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << 22) | (1u64 << 23) | (1u64 << 44);
+        let expected = (1u64 << 0)
+            | (1u64 << 1)
+            | (1u64 << 2)
+            | (1u64 << 22)
+            | (1u64 << 23)
+            | (1u64 << 24)
+            | (1u64 << 44);
         assert_eq!(mask, expected);
+    }
+
+    #[test]
+    fn needed_mask_adds_upper_headroom_and_clamps_at_last_chunk() {
+        let total = 90u64 << 20; // chunks 0..=44
+        let pairs = [
+            (84u32 << 20, 4096), // chunk 42 -> upper headroom chunk 43
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ];
+        let mask = needed_chunk_mask(&pairs, total);
+        assert_eq!(mask, (1u64 << 0) | (1u64 << 22) | (1u64 << 42) | (1u64 << 43) | (1u64 << 44));
+
+        // Upper range already on the last chunk must not overflow chunk_count.
+        let at_end = [
+            (88u32 << 20, 1u32 << 20), // chunk 44 (last)
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ];
+        assert_eq!(needed_chunk_mask(&at_end, total), baseline_mask(total));
     }
 
     #[test]
@@ -832,15 +919,15 @@ mod tests {
 
         let mut next_trim = u64::MAX;
         assert_eq!(
-            plan_entry_step(100, needed, pinned, pinned, &last_used, until, &mut next_trim, || 300),
+            plan_entry_step(100, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             (0, 0)
         );
         assert_eq!(
-            plan_entry_step(until - 1, needed, pinned, pinned, &last_used, until, &mut next_trim, || 300),
+            plan_entry_step(until - 1, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             (0, 0)
         );
         assert_eq!(
-            plan_entry_step(until, needed, pinned, pinned, &last_used, until, &mut next_trim, || 300),
+            plan_entry_step(until, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             ((1u64 << 3) | (1u64 << 4), 0)
         );
     }
@@ -858,7 +945,7 @@ mod tests {
         let mut next_trim = 400;
         let mut called = false;
         assert_eq!(
-            plan_entry_step(399, needed, pinned, mapped, &last_used, 0, &mut next_trim, || {
+            plan_entry_step(399, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || {
                 called = true;
                 300
             }),
@@ -867,15 +954,27 @@ mod tests {
         assert!(!called);
         assert_eq!(next_trim, 400);
 
+        // With `allow_unmaps = false` (maps-only before copy_batch.flush), even a
+        // due trim produces zero evictions and leaves `next_trim` untouched.
         assert_eq!(
-            plan_entry_step(400, needed, pinned, mapped, &last_used, 0, &mut next_trim, || 300),
+            plan_entry_step(400, needed | (1u64 << 6), pinned, mapped, &last_used, 0, &mut next_trim, false, || {
+                called = true;
+                300
+            }),
+            (1u64 << 6, 0)
+        );
+        assert!(!called);
+        assert_eq!(next_trim, 400);
+
+        assert_eq!(
+            plan_entry_step(400, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || 300),
             (0, (1u64 << 2) | (1u64 << 5))
         );
         assert_eq!(next_trim, 400 + TRIM_CHECK_INTERVAL_FRAMES);
 
         // Next frame before `next_trim` must not evict again.
         assert_eq!(
-            plan_entry_step(401, needed, pinned, mapped, &last_used, 0, &mut next_trim, || 1),
+            plan_entry_step(401, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || 1),
             (0, 0)
         );
     }

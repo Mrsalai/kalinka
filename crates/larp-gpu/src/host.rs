@@ -10652,7 +10652,7 @@ impl Host {
             batch.flush(self, number);
         }
         crate::poolheap::send(self);
-        crate::hairtiled::send(self);
+        crate::hairtiled::send_maps(self);
         if !up.is_empty() {
             let copies: Vec<_> = up
                 .iter()
@@ -14068,7 +14068,7 @@ impl Host {
             copy_batch.publish(self, this_submission);
         }
         crate::poolheap::send(self);
-        crate::hairtiled::send(self);
+        crate::hairtiled::send_maps(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
