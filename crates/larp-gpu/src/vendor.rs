@@ -1233,6 +1233,10 @@ mod tests {
                 "dlss/nr/runtime.rs",
                 "let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)",
             ),
+            (
+                "dlss/nr/runtime.rs",
+                "check_component(attributes, tag, directory, crate::host::on_wine())?;",
+            ),
             ("drivercache.rs", "if crate::host::on_wine() {"),
             (
                 "host.rs",
@@ -1457,7 +1461,7 @@ mod tests {
                 "dlss.rs",
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),
-            ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
+            ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia {"),
             (
                 "reflex.rs",
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",

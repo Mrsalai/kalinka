@@ -79,6 +79,36 @@ class PackageTests(unittest.TestCase):
             self.assertEqual([n for n in archive.getnames() if "launcher" in n], [item.name])
             self.assertNotIn("vodka/vodka-launcher.exe", archive.getnames())
 
+    def test_mingw_runtime_beside_executable_is_preserved(self):
+        names = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
+        for name in names:
+            (self.portable / name).write_bytes(("beside:" + name).encode())
+        self.package()
+        with tarfile.open(self.output) as archive:
+            for name in names:
+                extracted = archive.extractfile("vodka/" + name)
+                assert extracted is not None
+                self.assertEqual(extracted.read(), (self.portable / name).read_bytes())
+
+    def test_mingw_runtime_is_packaged_from_an_explicit_directory(self):
+        mingw = self.base / "MinGW runtime"
+        mingw.mkdir()
+        names = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
+        for name in names:
+            (mingw / name).write_bytes(("mingw:" + name).encode())
+        self.package("--mingw-dir", str(mingw))
+        with tarfile.open(self.output) as archive:
+            for name in names:
+                item = archive.getmember("vodka/" + name)
+                self.assertEqual(item.mode, 0o644)
+                extracted = archive.extractfile(item)
+                assert extracted is not None
+                self.assertEqual(extracted.read(), (mingw / name).read_bytes())
+        (mingw / names[0]).unlink()
+        self.output.write_bytes(b"previous")
+        self.package("--mingw-dir", str(mingw), success=False)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+
     def test_missing_launcher_arguments_preserve_previous_archive(self):
         self.output.write_bytes(b"previous")
         for args in ([], self.args[:2], self.args[2:]):

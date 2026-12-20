@@ -9,8 +9,10 @@
 //! Feature 18 is reserved in the public NGX headers. The parameter names
 //! come from the community integrations and may change with the driver.
 //!
-//! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
-//! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
+//! GeForce RTX only. Windows installs runtimes through the launcher; on
+//! Linux under Wine/Proton, use F10 or `settings.ini` with manually installed
+//! DLLs. The launcher runtime installer remains Windows-only. Every copy of
+//! nvngx_dlssnr.dll on NGX's search path must be Authenticode-signed by NVIDIA Corporation.
 //! Prefer the signed model when NGX reports support. The separate openNR
 //! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
 //! folders (larpcity/larp#3157, @Git-Uzair, @morphberry, @clshortfuse).

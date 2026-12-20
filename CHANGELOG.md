@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2 - Wine/Proton Neural Rendering and Linux packaging fixes
+
+**Upgrade from v0.8.1.** Keep your shader cache. No shader or pipeline changes.
+
+### Wine and Proton
+- Enable DLSS 5 Neural Rendering for eligible NVIDIA RTX GPUs under Wine/Proton, including signed NGX models and the hash-pinned openNR fallback. Accept Wine mount-point reparse directories without allowing other reparse redirects, and update the runtime guidance in the README and settings ([skuza-oss/vodka#2999](https://github.com/skuza-oss/vodka/pull/2999), [abibire/vodka#1](https://github.com/abibire/vodka/pull/1)).
+- Preserve the MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll`) in Linux archives. The packager accepts an explicit `--mingw-dir` and rejects incomplete runtime sets.
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).

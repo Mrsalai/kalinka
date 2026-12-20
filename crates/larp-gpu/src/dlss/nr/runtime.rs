@@ -87,8 +87,10 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
     }
 }
 
-fn card(vendor: Vendor, wine: bool, name: &str) -> Option<Card> {
-    if vendor != Vendor::Nvidia || wine {
+fn card(vendor: Vendor, _wine: bool, name: &str) -> Option<Card> {
+    // Wine/Proton is an eligible host: the signed NGX route and the
+    // hash-pinned openNR fallback both run under it (abibire/vodka#1).
+    if vendor != Vendor::Nvidia {
         return None;
     }
     let name = name.to_ascii_uppercase();
@@ -182,16 +184,54 @@ struct LocalCopy {
     model: File,
 }
 
+/// `IO_REPARSE_TAG_MOUNT_POINT`.
+const MOUNT_POINT: u32 = 0xA000_0003;
+
+/// Rejects redirects and the wrong kind of component. Wine reports Unix
+/// mount points as mount-point reparse directories; accept only that tag,
+/// only for a directory, and only under Wine.
 fn check_component(
     attributes: u32,
-    is_directory: bool,
+    tag: u32,
     directory: bool,
+    wine: bool,
 ) -> Result<(), &'static str> {
+    const DIRECTORY: u32 = 0x10;
     const REPARSE_POINT: u32 = 0x400;
-    if attributes & REPARSE_POINT != 0 || is_directory != directory {
+    let is_directory = attributes & DIRECTORY != 0;
+    let wine_mount = wine && directory && tag == MOUNT_POINT;
+    if (attributes & REPARSE_POINT != 0 && !wine_mount) || is_directory != directory {
         return Err(NOT_LOCAL);
     }
     Ok(())
+}
+
+/// The reparse tag of an open component, 0 when it is not a reparse point.
+fn reparse_tag(file: &File, attributes: u32) -> Result<u32, &'static str> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            data: *mut u8,
+            size: u32,
+        ) -> i32;
+    }
+    if attributes & 0x400 == 0 {
+        return Ok(0);
+    }
+    // FILE_ATTRIBUTE_TAG_INFO: the attributes, then the reparse tag.
+    let mut info = [0u32; 2];
+    // SAFETY: FileAttributeTagInfo (9), live handle, aligned output of the exact size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            9,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    (ok != 0).then_some(info[1]).ok_or(UNVERIFIED)
 }
 
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
@@ -212,8 +252,9 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNVERIFIED),
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
-    check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
+    let attributes = file.metadata().map_err(|_| UNVERIFIED)?.file_attributes();
+    let tag = reparse_tag(&file, attributes)?;
+    check_component(attributes, tag, directory, crate::host::on_wine())?;
     Ok(Some(file))
 }
 
@@ -546,7 +587,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         .trim_end_matches('\0')
         .to_owned();
     let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)
-        .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
+        .ok_or("Requires an eligible NVIDIA RTX GPU")?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
@@ -818,12 +859,56 @@ mod tests {
     fn compatibility_rejects_redirected_directory_and_dll() {
         // Exercise both kinds of final component without requiring permission
         // to create reparse points. The system junction test walks a real link.
-        assert_eq!(check_component(0x410, true, true), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x420, false, false), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x10, true, false), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x20, false, true), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x10, true, true), Ok(()));
-        assert_eq!(check_component(0x20, false, false), Ok(()));
+        for wine in [false, true] {
+            assert_eq!(
+                check_component(0x410, 0xA000_000C, true, wine),
+                Err(NOT_LOCAL)
+            );
+            assert_eq!(
+                check_component(0x420, 0xA000_0003, false, wine),
+                Err(NOT_LOCAL)
+            );
+            assert_eq!(check_component(0x10, 0, false, wine), Err(NOT_LOCAL));
+            assert_eq!(check_component(0x20, 0, true, wine), Err(NOT_LOCAL));
+            assert_eq!(check_component(0x10, 0, true, wine), Ok(()));
+            assert_eq!(check_component(0x20, 0, false, wine), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wine_mount_points_are_accepted_only_as_wine_directories() {
+        // Wine reports `/` and a separately mounted `/home` as mount points.
+        assert_eq!(
+            check_component(0x410, 0xA000_0003, true, false),
+            Err(NOT_LOCAL)
+        );
+        assert_eq!(check_component(0x410, 0xA000_0003, true, true), Ok(()));
+        assert_eq!(check_component(0x411, 0xA000_0003, true, true), Ok(()));
+        assert_eq!(
+            check_component(0x420, 0xA000_0003, false, true),
+            Err(NOT_LOCAL)
+        );
+        assert_eq!(
+            check_component(0x410, 0xA000_000C, true, true),
+            Err(NOT_LOCAL)
+        );
+    }
+
+    #[test]
+    fn wine_mount_point_roots_pass_the_handle_check() {
+        if !crate::host::on_wine() {
+            return;
+        }
+        for path in [Path::new(r"Z:\"), Path::new(r"Z:\home")] {
+            let file = open_component(path, true).unwrap().unwrap();
+            let attributes = file.metadata().unwrap().file_attributes();
+            assert_eq!(
+                reparse_tag(&file, attributes).unwrap(),
+                MOUNT_POINT,
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -932,7 +1017,7 @@ mod tests {
             "NVIDIA GeForce RTX 5080\0",
         ] {
             assert!(card(Vendor::Nvidia, false, name).is_some());
-            assert!(card(Vendor::Nvidia, true, name).is_none());
+            assert!(card(Vendor::Nvidia, true, name).is_some());
             assert!(card(Vendor::Amd, false, name).is_none());
             assert!(card(Vendor::Intel, false, name).is_none());
         }
@@ -1018,7 +1103,7 @@ mod tests {
         ] {
             for name in names {
                 assert_eq!(card(Vendor::Nvidia, false, name), Some(expected), "{name}");
-                assert_eq!(card(Vendor::Nvidia, true, name), None, "{name}");
+                assert_eq!(card(Vendor::Nvidia, true, name), Some(expected), "{name}");
                 assert_eq!(card(Vendor::Amd, false, name), None, "{name}");
                 assert_eq!(card(Vendor::Intel, false, name), None, "{name}");
             }

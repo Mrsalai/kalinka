@@ -23,6 +23,9 @@ REQUIRED = (
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
     "linux/README.md",
 )
+# GNU Rust binaries need these beside vodka.exe under Wine. Keep them
+# optional for MSVC packages, but never package an incomplete runtime.
+MINGW = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
 SHADER = re.compile(r"[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 SHADOW = "191ecaed66eea3b1.compute.dxil"
 LAUNCHER = "vodka-launcher"
@@ -66,7 +69,7 @@ def native_digest(blob: bytes, sha256: str, commit: str, version: str, build_id:
         raise ValueError("Linux launcher SHA-256 mismatch")
 
 
-def payload(root: Path) -> dict[str, Path]:
+def payload(root: Path, mingw_dir: Path | None = None) -> dict[str, Path]:
     checked(root, directory=True)
     for folder in ("linux", "licenses", "shader-replace"):
         checked(root / folder, directory=True)
@@ -78,6 +81,16 @@ def payload(root: Path) -> dict[str, Path]:
         checked(shaders / "nvidia-od", directory=True)
         names.append(f"nvidia-od/{SHADOW}")
     files = {name: checked(root / name) for name in REQUIRED}
+    if mingw_dir is not None:
+        for name in MINGW:
+            files[name] = checked(mingw_dir / name)
+    else:
+        present = [name for name in MINGW if os.path.lexists(root / name)]
+        if present:
+            if len(present) != len(MINGW):
+                raise ValueError(f"Incomplete MinGW runtime beside {root / 'vodka.exe'}")
+            for name in MINGW:
+                files[name] = checked(root / name)
     for name in sorted(names):
         files[f"shader-replace/{name}"] = checked(shaders / name)
     return files
@@ -106,9 +119,10 @@ def write_archive(archive: tarfile.TarFile, files: dict[str, Path]) -> None:
 
 
 def package(root: Path, output: Path, native: Path, sha256: str,
-            commit: str, version: str, build_id: str) -> None:
+            commit: str, version: str, build_id: str,
+            mingw_dir: Path | None = None) -> None:
     native_digest(checked(native).read_bytes(), sha256, commit, version, build_id)
-    files = payload(root)
+    files = payload(root, mingw_dir)
     check_identity(files["vodka.exe"].read_bytes(), build_id)
     files[LAUNCHER] = native
     if native.resolve() == output.resolve():
@@ -150,8 +164,12 @@ if __name__ == "__main__":
     parser.add_argument("--commit", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--build-id", required=True)
+    parser.add_argument(
+        "--mingw-dir", type=Path,
+        help="directory containing libstdc++-6.dll, libgcc_s_seh-1.dll and libwinpthread-1.dll for a GNU build",
+    )
     args = parser.parse_args()
     try:
-        package(args.portable, args.output, args.native, args.sha256, args.commit, args.version, args.build_id)
+        package(args.portable, args.output, args.native, args.sha256, args.commit, args.version, args.build_id, args.mingw_dir)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
