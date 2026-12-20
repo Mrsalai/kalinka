@@ -2103,6 +2103,57 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     }
 }
 
+/// [`find`] for an ordinary or placed-entry table record with its shape and
+/// shift from the same snapshot. None when the metadata is unavailable or the
+/// view is carried/framed, so callers fall back to [`find`] and the host's
+/// slot metadata.
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn find_meta(r: &Record, live: &Live) -> Option<(Taken, u8, u8)> {
+    debug_assert!(live.serial() != 0, "a staged view found for a list not live");
+    if !quick_meta_enabled() {
+        return None;
+    }
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            let e = entry_made(r.i)?;
+            let (_key, meta, kept) = e.snapshot(r.generation, None)?;
+            (!kept.is_null()).then_some((
+                Taken { shows: Shows::Kept(kept), found: Found::Table, made: false },
+                meta as u8,
+                (meta >> 8) as u8,
+            ))
+        }
+        PLACED | MIP if r.carried[3] == ENTRY => {
+            let (i, generation) = carried_entry(r)?;
+            let e = PLACED_TABLE.made(i)?;
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            let (_key, meta, kept) = e.snapshot(generation, Some(words))?;
+            if kept.is_null() {
+                return None;
+            }
+            touch(&e.used, now());
+            Some((
+                Taken { shows: Shows::Kept(kept), found: Found::Table, made: false },
+                meta as u8,
+                (meta >> 8) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Notes a use of the staged entry `r` names in the table, as a successful
+/// [`probe_or_take`] snapshot does for a `kind`-0 record.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn touch_found(r: &Record) {
+    if r.generation >> KIND_SHIFT == 0
+        && let Some(e) = entry_made(r.i)
+    {
+        touch(&e.used, now());
+    }
+}
+
 /// The view of per-frame memory in carried slot `c` of a record, whose
 /// set had it at [`carried`]'s look. That look was a live list's: the slot
 /// and the view there stay until the list ends ([`Live`]), so the view

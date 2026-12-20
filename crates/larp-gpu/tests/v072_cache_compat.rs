@@ -171,7 +171,10 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "166e4234f6dee1ad79e7d08bcb762b7b6fb540ba45a82ca0430f1d6720b3ec29",
+        // The snapshot changed only for Stage gather metadata and BundlePlan
+        // construction inside build(); root parameter/range construction is
+        // unchanged.
+        "e5c3c84d71f5962bcbfff31f4c6781b4308ebe4bd163a73d398b6fd445c0fc99",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.

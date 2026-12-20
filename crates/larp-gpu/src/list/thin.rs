@@ -49,7 +49,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::draw::{IndexView, VertexView};
+use crate::draw::{IndexView, VertexView, stages};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -844,12 +844,19 @@ fn handoff(
     Some(next)
 }
 
+/// Thread priority levels handed to [`set_thread_priority_os`], matching Windows.
+const PRIORITY_NORMAL: i32 = 0;
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
+/// Above the title's `ABOVE_NORMAL` cap (`THREAD_PRIORITY_HIGHEST` on Windows).
+const PRIORITY_HIGH: i32 = 2;
+
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
 /// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
+///   6C/8C CPUs (#2091), with instant priority inheritance to `HIGH` (+2, above the
+///   title's `ABOVE_NORMAL` cap) only while translating a `required` recording for a
+///   blocked submission, a recording a waiter is actively blocked on, or while a
+///   submission is under way.
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
 /// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
@@ -882,6 +889,14 @@ impl PriorityMode {
         match self {
             Self::Normal | Self::NormalUnthrottled => 0,
             Self::Demand | Self::AboveNormal => 1,
+        }
+    }
+
+    fn boost_priority(self) -> i32 {
+        match self {
+            Self::Demand => PRIORITY_HIGH,
+            Self::AboveNormal => PRIORITY_ABOVE_NORMAL,
+            Self::Normal | Self::NormalUnthrottled => PRIORITY_NORMAL,
         }
     }
 
@@ -950,10 +965,11 @@ fn duplicate_current_thread_handle() -> usize {
 }
 
 #[cfg(windows)]
-fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+fn set_thread_priority_os(handle: usize, is_self: bool, priority: i32) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -963,13 +979,17 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = match priority {
+        PRIORITY_HIGH => THREAD_PRIORITY_HIGHEST,
+        PRIORITY_ABOVE_NORMAL => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => THREAD_PRIORITY_NORMAL,
+    };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
 
 #[cfg(not(windows))]
-fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+fn set_thread_priority_os(_handle: usize, _is_self: bool, _priority: i32) -> bool {
     false
 }
 
@@ -1047,9 +1067,10 @@ impl WorkerSlot {
     }
 
     fn boost_if_epoch(&self, ep: u64, is_self: bool, blocked: bool) -> bool {
-        self.boost_if_epoch_with(ep, is_self, |handle, own, above| {
+        let priority = priority_mode().boost_priority();
+        self.boost_if_epoch_level(ep, is_self, priority, |handle, own, priority| {
             let limit = boost_limit(stream_pressure(), blocked);
-            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
+            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, priority))
         })
     }
 
@@ -1057,7 +1078,17 @@ impl WorkerSlot {
         &self,
         ep: u64,
         is_self: bool,
-        set_prio: impl FnOnce(usize, bool, bool) -> bool,
+        set_prio: impl FnOnce(usize, bool, i32) -> bool,
+    ) -> bool {
+        self.boost_if_epoch_level(ep, is_self, PRIORITY_ABOVE_NORMAL, set_prio)
+    }
+
+    fn boost_if_epoch_level(
+        &self,
+        ep: u64,
+        is_self: bool,
+        priority: i32,
+        set_prio: impl FnOnce(usize, bool, i32) -> bool,
     ) -> bool {
         if ep & 1 == 0 || self.epoch.load(Acquire) != ep || self.boosted.load(Acquire) {
             return false;
@@ -1074,7 +1105,7 @@ impl WorkerSlot {
             self.boosted.store(false, Release);
             return false;
         }
-        if set_prio(ctrl.handle, is_self, true) {
+        if set_prio(ctrl.handle, is_self, priority) {
             ctrl.boosted = true;
             true
         } else {
@@ -1084,8 +1115,8 @@ impl WorkerSlot {
     }
 
     fn ensure_normal(&self) -> bool {
-        self.ensure_normal_with(|handle, own, above| {
-            if !set_thread_priority_os(handle, own, above) {
+        self.ensure_normal_with(|handle, own, priority| {
+            if !set_thread_priority_os(handle, own, priority) {
                 return false;
             }
             BOOSTED_WORKERS.fetch_sub(1, AcqRel);
@@ -1093,7 +1124,7 @@ impl WorkerSlot {
         })
     }
 
-    fn demote_excess(&self, count: &AtomicUsize, limit: usize, set_prio: impl FnMut(usize, bool, bool) -> bool) {
+    fn demote_excess(&self, count: &AtomicUsize, limit: usize, set_prio: impl FnMut(usize, bool, i32) -> bool) {
         // Claim the reduction before entering the OS. A failed restore still
         // owns its boost, including when both handle attempts failed.
         if claim_excess(count, limit) && !self.ensure_normal_with(set_prio) {
@@ -1101,7 +1132,7 @@ impl WorkerSlot {
         }
     }
 
-    pub(crate) fn ensure_normal_with(&self, mut set_prio: impl FnMut(usize, bool, bool) -> bool) -> bool {
+    pub(crate) fn ensure_normal_with(&self, mut set_prio: impl FnMut(usize, bool, i32) -> bool) -> bool {
         if !self.is_boosted() {
             return false;
         }
@@ -1112,8 +1143,8 @@ impl WorkerSlot {
         }
         // Only this worker restores its own priority. A zero handle selects
         // GetCurrentThread, also used directly when duplication failed.
-        let restored =
-            set_prio(ctrl.handle, true, false) || (ctrl.handle != 0 && set_prio(0, true, false));
+        let restored = set_prio(ctrl.handle, true, PRIORITY_NORMAL)
+            || (ctrl.handle != 0 && set_prio(0, true, PRIORITY_NORMAL));
         if !restored {
             // Keep the boost recorded for a later work cycle. The idle path
             // must still park even if the OS keeps rejecting both handles.
@@ -1234,6 +1265,10 @@ fn reserve_boost(count: &AtomicUsize, limit: usize, apply: impl FnOnce() -> bool
 
 fn should_demote(required: bool, waiting: bool) -> bool {
     !required && !waiting
+}
+
+fn boost_needed(required: bool, waiting: bool, submitting: bool) -> bool {
+    required || waiting || submitting
 }
 
 fn boost_owner(rec: &Recording, blocked: bool) {
@@ -1558,12 +1593,13 @@ impl Recording {
                 token,
             }
         });
-        if demand_prio
-            && let Some((s, ep)) = active_epoch
-            && self.required.load(Acquire)
-            && SUBMITTING.load(Acquire) != 0
-        {
-            WORKER_SLOTS[s].boost_if_epoch(ep, true, false);
+        if demand_prio && let Some((s, ep)) = active_epoch {
+            let required = self.required.load(Acquire);
+            let waiting = self.waiters.load(Acquire) != 0;
+            let submitting = SUBMITTING.load(Acquire) != 0;
+            if boost_needed(required, waiting, submitting) {
+                WORKER_SLOTS[s].boost_if_epoch(ep, true, waiting);
+            }
         }
 
         let by_size = largest_first();
@@ -1571,6 +1607,7 @@ impl Recording {
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
         let mut timing = None;
+        let mut stage_totals = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done, need_back) = {
@@ -1578,6 +1615,9 @@ impl Recording {
                 if let Some((done_chunk, closed)) = prev.take() {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
                         t.chunk(sample);
+                        if let Some(totals) = stage_totals.take() {
+                            t.add_stages(&totals);
+                        }
                     }
                     let done_words = done_chunk.len() as u64;
                     inner.finish_chunk(done_chunk);
@@ -1694,23 +1734,35 @@ impl Recording {
                 let slot = &WORKER_SLOTS[s];
                 let required = self.required.load(Acquire);
                 let waiting = self.waiters.load(Acquire) != 0;
+                let submitting = SUBMITTING.load(Acquire) != 0;
                 if slot.is_boosted() {
-                    if demand_prio && should_demote(required, waiting) {
+                    if demand_prio && should_demote(required, waiting) && !submitting {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
-                } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
+                } else if mode == PriorityMode::AboveNormal || boost_needed(required, waiting, submitting) {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, self);
+            let (calls, closed, profiled) = if tracing {
+                let mut totals = stages::Totals::default();
+                let (calls, closed) = {
+                    let _collector = stages::Collector::install(&mut totals);
+                    translate(back, &chunk, self)
+                };
+                (calls, closed, Some(totals))
+            } else {
+                let (calls, closed) = translate(back, &chunk, self);
+                (calls, closed, None)
+            };
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
+            stage_totals = profiled;
             prev = Some((chunk, closed));
         }
     }
@@ -1874,7 +1926,11 @@ fn start() {
                 loop {
                     if prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
-                        && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
+                        && !boost_needed(
+                            recording.required.load(Acquire),
+                            recording.waiters.load(Acquire) != 0,
+                            SUBMITTING.load(Acquire) != 0,
+                        )
                     {
                         WORKER_SLOTS[slot].ensure_normal();
                     }
@@ -2129,7 +2185,7 @@ impl crate::queue::ThinBatch<'_> {
 ///
 /// Batch-aware submission drain (VODKA Wave 8 + v0.7.3): marks the entire batch
 /// `required` upfront so workers immediately preempt background/next-frame lists
-/// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
+/// and inherit the Demand boost priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
@@ -2425,6 +2481,7 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
     if !on() {
         return None;
     }
+    let _stage = stages::measure_lock(stages::Stage::TableRead);
     let lane = SHARD.get().min(lanes() - 1);
     Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
 }
@@ -2993,6 +3050,64 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+/// Broad stage a translated opcode is charged to (decode/dispatch and its
+/// handler; draw work is further split in `crate::draw::stages`).
+fn stage_for(op: u64) -> stages::Stage {
+    use stages::Stage;
+    match op {
+        op if op == Plain::DRAW as u64
+            || op == Plain::DRAW_INDEXED as u64
+            || op == Plain::DISPATCH_MESH as u64
+            || op == Plain::DISPATCH_MESH_X as u64
+            || op == Plain::EXECUTE_INDIRECT as u64 => Stage::TranslateDraw,
+        op if op == Plain::TOPOLOGY as u64
+            || op == Plain::STENCIL_REF as u64
+            || op == Plain::DEPTH_BOUNDS as u64
+            || op == Plain::QUAD_MASK as u64
+            || op == Plain::COMPUTE_CONSTANT as u64
+            || op == Plain::GRAPHICS_CONSTANT as u64
+            || op == Plain::SET_PIPELINE as u64
+            || op == Plain::DISPATCH as u64
+            || op == Plain::DISPATCH_X as u64
+            || op == COMPUTE_CONSTANTS
+            || op == GRAPHICS_CONSTANTS
+            || op == RESET
+            || op == CLOSE
+            || op == VIEWPORTS
+            || op == SCISSORS
+            || op == BLEND_FACTOR
+            || op == INDEX_BUFFER
+            || op == VERTEX_BUFFERS
+            || op == TARGETS => Stage::TranslateState,
+        op if op == TABLE
+            || op == ROOT_VIEW
+            || op == HEAPS
+            || op == Plain::COMPUTE_VIEW as u64
+            || op == Plain::GRAPHICS_VIEW as u64 => Stage::TranslateTable,
+        op if op == UPLOAD
+            || op == BARRIER
+            || op == BARRIER_GROUPS
+            || op == CLEAR_RTV
+            || op == CLEAR_DSV
+            || op == COPY_TEXTURE
+            || op == Plain::COPY_BUFFER as u64
+            || op == Plain::COPY_RESOURCE as u64
+            || op == Plain::COPY_RESOURCE_X as u64
+            || op == Plain::COPY_MEMORY as u64
+            || op == Plain::RESOLVE as u64
+            || op == Plain::BEGIN_QUERY as u64
+            || op == Plain::END_QUERY as u64
+            || op == Plain::RESOLVE_QUERIES as u64
+            || op == Plain::WRITE32 as u64
+            || op == Plain::WRITE64 as u64
+            || op == Plain::WAIT_VALUE as u64
+            || op == Plain::WAIT_VALUE64 as u64
+            || op == Plain::SYNC_CACHE as u64
+            || op == Plain::SYNC_WAIT as u64 => Stage::TranslateResource,
+        _ => Stage::TranslateOther,
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -3000,11 +3115,15 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
     let mut commands = commands(stream);
     let mut closed = false;
+    let stage_token = stages::token();
     // SAFETY: `list` is always a non-thin back `List` owned exclusively by
     // this translator. The borrow ends with each run of calls, before a call
     // that takes the list itself and so makes its own.
-    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+    while let Some((op, w, stage)) =
+        translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress, stage_token)
+    {
         closed |= translate_call(list, op, w, recording);
+        drop(stage);
     }
     (progress.calls, closed)
 }
@@ -3025,8 +3144,10 @@ fn translate_run<'a>(
     commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
     recording: &Recording,
     Progress { calls, skip, counts }: &mut Progress,
-) -> Option<(u64, &'a [u64])> {
+    stage_token: Option<stages::Token>,
+) -> Option<(u64, &'a [u64], Option<stages::Measure>)> {
     for (op, w) in commands {
+        let stage = stage_token.map(|token| token.measure(stage_for(op)));
         *calls += 1;
         if *calls % 64 == 0 {
             *skip = recording.abandoned.load(Acquire);
@@ -3239,7 +3360,7 @@ fn translate_run<'a>(
                 let depth = if w[2] != 0 { place(count) } else { 0 };
                 super::with_back_state(back, |host, s| s.set_targets(host, &handles[..count], depth));
             }
-            _ => return Some((op, w)),
+            _ => return Some((op, w, stage)),
         }
     }
     None
@@ -3432,6 +3553,67 @@ mod scheduler_tests {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
         }
+    }
+
+    #[test]
+    fn demand_boost_clears_the_title_above_normal_cap_and_keeps_existing_modes() {
+        assert_eq!(PriorityMode::Normal.boost_priority(), PRIORITY_NORMAL);
+        assert_eq!(PriorityMode::NormalUnthrottled.boost_priority(), PRIORITY_NORMAL);
+        assert_eq!(PriorityMode::AboveNormal.boost_priority(), PRIORITY_ABOVE_NORMAL);
+        assert_eq!(PriorityMode::Demand.boost_priority(), PRIORITY_HIGH);
+        assert!(PRIORITY_HIGH > PRIORITY_ABOVE_NORMAL);
+        // `translator_priority()`/`priority()` keep their configured value.
+        for asked in [None, Some("demand"), Some("auto")] {
+            assert_eq!(priority_for(asked), 1);
+        }
+    }
+
+    #[test]
+    fn demand_boost_is_kept_for_required_awaited_and_submitting_work() {
+        for (required, waiting, submitting, expected) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (true, false, true, true),
+            (false, true, true, true),
+        ] {
+            assert_eq!(boost_needed(required, waiting, submitting), expected);
+            assert_eq!(should_demote(required, waiting) && !submitting, !expected);
+        }
+    }
+
+    #[test]
+    fn high_boost_uses_the_demand_level_and_restores_normal() {
+        let slot = WorkerSlot::new();
+        held(&slot.ctrl).handle = 0x4321;
+        let calls = std::sync::Mutex::new(Vec::new());
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch_level(ep, true, PriorityMode::Demand.boost_priority(), |handle, is_self, priority| {
+            calls.lock().unwrap().push((handle, is_self, priority));
+            true
+        }));
+        assert_eq!(calls.lock().unwrap().as_slice(), [(0x4321, true, PRIORITY_HIGH)]);
+        assert!(slot.is_boosted());
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(|handle, is_self, priority| {
+            calls.lock().unwrap().push((handle, is_self, priority));
+            true
+        }));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(0x4321, true, PRIORITY_HIGH), (0x4321, true, PRIORITY_NORMAL)]
+        );
+        assert!(!slot.is_boosted());
+
+        // A high boost still counts and demotes through the existing cap path.
+        let count = AtomicUsize::new(1);
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch_level(ep, true, PRIORITY_HIGH, |_, _, _| true));
+        slot.demote_excess(&count, 0, |_, _, priority| priority == PRIORITY_NORMAL);
+        assert_eq!(count.load(Relaxed), 0);
+        assert!(!slot.is_boosted());
+        slot.end_recording();
     }
 
     #[test]
@@ -3751,8 +3933,8 @@ mod scheduler_tests {
                     let epoch = slot.begin_recording();
                     assert!(slot.boost_if_epoch_with(epoch, true, |_, _, _| true));
                     start.wait();
-                    slot.demote_excess(&count, 3, |_, _, above| {
-                        assert!(!above);
+                    slot.demote_excess(&count, 3, |_, _, priority| {
+                        assert_eq!(priority, PRIORITY_NORMAL);
                         calls.fetch_add(1, Relaxed);
                         true
                     });
@@ -3785,7 +3967,7 @@ mod scheduler_tests {
             r.required.store(required, Release);
             r.waiters.store(waiters, Release);
             if should_demote(r.required.load(Acquire), r.waiters.load(Acquire) != 0) {
-                assert!(slot.ensure_normal_with(|_, _, above| !above));
+                assert!(slot.ensure_normal_with(|_, _, priority| priority == PRIORITY_NORMAL));
             }
             assert_eq!(slot.is_boosted(), required || waiters != 0);
         }
@@ -4179,12 +4361,12 @@ mod scheduler_tests {
         held(&slot.ctrl).handle = 0x1234;
         let level = AtomicI32::new(0);
         let calls = AtomicU64::new(0);
-        let mock_set = |handle: usize, is_self: bool, above: bool| {
+        let mock_set = |handle: usize, is_self: bool, priority: i32| {
             if handle == 0 && !is_self {
                 return false;
             }
             calls.fetch_add(1, Relaxed);
-            level.store(i32::from(above), Relaxed);
+            level.store(priority, Relaxed);
             true
         };
 
@@ -4244,11 +4426,11 @@ mod scheduler_tests {
         slot.end_recording();
 
         let mut calls = Vec::new();
-        assert!(slot.ensure_normal_with(|handle, is_self, above| {
-            calls.push((handle, is_self, above));
+        assert!(slot.ensure_normal_with(|handle, is_self, priority| {
+            calls.push((handle, is_self, priority));
             handle == 0 && is_self
         }));
-        assert_eq!(calls, [(0x1234, true, false), (0, true, false)]);
+        assert_eq!(calls, [(0x1234, true, PRIORITY_NORMAL), (0, true, PRIORITY_NORMAL)]);
         assert!(!slot.is_boosted());
         assert!(!held(&slot.ctrl).boosted);
     }
@@ -4290,8 +4472,8 @@ mod scheduler_tests {
         let slot = WorkerSlot::new();
         held(&slot.ctrl).handle = 0x5678;
         let level = AtomicI32::new(0);
-        let mock_set = |_handle: usize, _is_self: bool, above: bool| {
-            level.store(i32::from(above), Release);
+        let mock_set = |_handle: usize, _is_self: bool, priority: i32| {
+            level.store(priority, Release);
             true
         };
         let owner = AtomicU64::new(0);

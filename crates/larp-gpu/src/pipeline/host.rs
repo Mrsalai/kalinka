@@ -614,6 +614,61 @@ pub(crate) struct Stage {
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Precompiled record-gather runs for the promoted root arrays.
+    pub(crate) promoted_srv_gather: RecordGather,
+    pub(crate) promoted_table_srv_gather: RecordGather,
+    pub(crate) promoted_cbv_gather: RecordGather,
+    /// One immutable gather shared by compatible promoted SRV consumers
+    /// (root SRVs, table SRVs and the SRV bundle), deduplicated by table and
+    /// entry, with each consumer's index into its records.
+    pub(crate) promoted_shared_gather: RecordGather,
+    pub(crate) promoted_shared_root: Vec<u16>,
+    pub(crate) promoted_shared_table: Vec<u16>,
+    pub(crate) promoted_shared_bundle: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordRun {
+    pub(crate) first: u16,
+    pub(crate) len: u16,
+    pub(crate) table_slot: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct RecordGather {
+    pub(crate) runs: Vec<RecordRun>,
+    pub(crate) entries: Vec<u32>,
+}
+
+impl RecordGather {
+    pub(crate) fn new(entries: impl IntoIterator<Item = (u8, u32)>) -> Self {
+        let mut runs = Vec::new();
+        let mut run_entries = Vec::new();
+        let mut previous: Option<u8> = None;
+        let mut first = 0usize;
+        for (slot, entry) in entries {
+            if let Some(was) = previous
+                && was != slot
+            {
+                runs.push(RecordRun {
+                    first: first as u16,
+                    len: (run_entries.len() - first) as u16,
+                    table_slot: was,
+                });
+                first = run_entries.len();
+            }
+            run_entries.push(entry);
+            previous = Some(slot);
+        }
+        if let Some(was) = previous {
+            runs.push(RecordRun {
+                first: first as u16,
+                len: (run_entries.len() - first) as u16,
+                table_slot: was,
+            });
+        }
+        Self { runs, entries: run_entries }
+    }
 }
 
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
@@ -626,6 +681,40 @@ pub(crate) struct BundlePlan {
     /// Its views: `(descriptor of the range, raw_shift_idx_or_ff, table root
     /// parameter, table entry index, encoded_shape)`.
     pub(crate) entries: Vec<(u8, u8, u8, u32, u8)>,
+    /// Runs of entries sharing one table, compiled once with the stage.
+    pub(crate) runs: Vec<BundleRun>,
+    /// Entry indices in `entries` order, aligned with the runs' slices.
+    pub(crate) run_entries: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BundleRun {
+    pub(crate) first: u8,
+    pub(crate) len: u8,
+    pub(crate) table_slot: u8,
+}
+
+impl BundlePlan {
+    pub(crate) fn new(param: u32, count: u8, entries: Vec<(u8, u8, u8, u32, u8)>) -> Self {
+        let mut plan = Self { param, count, entries, runs: Vec::new(), run_entries: Vec::new() };
+        plan.rebuild_gather();
+        plan
+    }
+
+    pub(crate) fn rebuild_gather(&mut self) {
+        self.runs.clear();
+        self.run_entries.clear();
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let slot = self.entries[i].2;
+            let first = i;
+            while i < self.entries.len() && self.entries[i].2 == slot {
+                self.run_entries.push(self.entries[i].3);
+                i += 1;
+            }
+            self.runs.push(BundleRun { first: first as u8, len: (i - first) as u8, table_slot: slot });
+        }
+    }
 }
 
 /// The range flags of promoted table SRVs of `shapes` (DXIL shapes, the
@@ -672,6 +761,20 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// Root constants precompiled once with the plan, in user-data order.
+    pub(crate) constant_ops: Vec<ConstantOp>,
+    /// At least two pure value dwords, with unique output indices, can retain
+    /// and incrementally re-evaluate unchanged values.
+    pub(crate) constant_incremental: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConstantOp {
+    PromotedSrvShifts { index: u32 },
+    ViewBias { index: u32, slot: u8 },
+    Host { index: u32, kind: u32, slot: u8, dword: u32 },
+    TableOffset { index: u32, slot: u8, dword: u32 },
+    Value { index: u32, slot: u8, root: larp_shader::RootType, dword: u32 },
 }
 
 /// One table of a [`Plan`].
@@ -781,6 +884,36 @@ impl Plan {
                 }
             })
             .collect();
+        let constant_ops: Vec<ConstantOp> = host
+            .user_data
+            .iter()
+            .map(|u| match u.root {
+                RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) => {
+                    ConstantOp::PromotedSrvShifts { index: u.index }
+                }
+                RootType::Other(USER_VIEW_BIAS) => ConstantOp::ViewBias { index: u.index, slot: u.slot },
+                RootType::Other(kind) => ConstantOp::Host { index: u.index, kind, slot: u.slot, dword: u.dword },
+                RootType::Table => ConstantOp::TableOffset { index: u.index, slot: u.slot, dword: u.dword },
+                root => ConstantOp::Value { index: u.index, slot: u.slot, root, dword: u.dword },
+            })
+            .collect();
+        let pure_values = constant_ops
+            .iter()
+            .filter(|op| matches!(op, ConstantOp::Value { .. }))
+            .count();
+        let mut outputs: Vec<u32> = constant_ops
+            .iter()
+            .map(|op| match *op {
+                ConstantOp::PromotedSrvShifts { index }
+                | ConstantOp::ViewBias { index, .. }
+                | ConstantOp::Host { index, .. }
+                | ConstantOp::TableOffset { index, .. }
+                | ConstantOp::Value { index, .. } => index,
+            })
+            .collect();
+        outputs.sort_unstable();
+        outputs.dedup();
+        let constant_incremental = pure_values >= 2 && outputs.len() == constant_ops.len();
         Plan {
             promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
@@ -790,6 +923,8 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            constant_ops,
+            constant_incremental,
         }
     }
 
@@ -797,6 +932,26 @@ impl Plan {
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
     }
+}
+
+pub(crate) fn promoted_srv_slots(
+    srvs: &[(u8, u8, u32, u32, u32)],
+    table_srvs: &[(u8, u8, u32, u8, u32)],
+    bundle: Option<&BundlePlan>,
+) -> Option<smallvec::SmallVec<[u8; 4]>> {
+    let mut slots = smallvec::SmallVec::new();
+    for slot in srvs.iter().map(|v| v.1)
+        .chain(table_srvs.iter().map(|v| v.1))
+        .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| v.2)))
+    {
+        if !slots.contains(&slot) {
+            if slots.len() == crate::draw::PROMOTED_STAGE_MAX_TABLES {
+                return None;
+            }
+            slots.push(slot);
+        }
+    }
+    Some(slots)
 }
 
 pub(crate) fn promoted_slots(
@@ -822,8 +977,66 @@ pub(crate) fn promoted_slots(
 }
 
 impl Stage {
+    pub(crate) fn finish_gathers(&mut self) {
+        const BATCH: usize = 24;
+        let eligible = |len: usize| (2..=BATCH).contains(&len);
+        if eligible(self.promoted_srvs.len()) {
+            self.promoted_srv_gather = RecordGather::new(self.promoted_srvs.iter().map(|e| (e.1, e.2)));
+        }
+        if eligible(self.promoted_table_srvs.len()) {
+            self.promoted_table_srv_gather = RecordGather::new(self.promoted_table_srvs.iter().map(|e| (e.1, e.2)));
+        }
+        if eligible(self.promoted_cbvs.len()) {
+            self.promoted_cbv_gather = RecordGather::new(self.promoted_cbvs.iter().map(|e| (e.0, e.1)));
+        }
+        // One gather across all compatible promoted SRV consumers, with
+        // duplicate physical entries read once and per-consumer mappings.
+        const SHARED_MAX: usize = 32;
+        let bundle_len = self.promoted_bundle.as_ref().map_or(0, |b| b.entries.len());
+        let total = self.promoted_srvs.len() + self.promoted_table_srvs.len() + bundle_len;
+        let groups = usize::from(!self.promoted_srvs.is_empty())
+            + usize::from(!self.promoted_table_srvs.is_empty())
+            + usize::from(bundle_len > 0);
+        self.promoted_shared_root.clear();
+        self.promoted_shared_table.clear();
+        self.promoted_shared_bundle.clear();
+        if total >= 2 {
+            let mut pairs = Vec::with_capacity(total);
+            pairs.extend(self.promoted_srvs.iter().map(|e| (e.1, e.2)));
+            pairs.extend(self.promoted_table_srvs.iter().map(|e| (e.1, e.2)));
+            if let Some(bundle) = &self.promoted_bundle {
+                pairs.extend(bundle.entries.iter().map(|e| (e.2, e.3)));
+            }
+            let mut unique = pairs;
+            unique.sort_unstable();
+            unique.dedup();
+            let shared_benefit = groups >= 2 || unique.len() < total;
+            if shared_benefit && unique.len() <= SHARED_MAX {
+                let index = |pair: (u8, u32)| unique.iter().position(|&p| p == pair).unwrap() as u16;
+                self.promoted_shared_root.extend(self.promoted_srvs.iter().map(|e| index((e.1, e.2))));
+                self.promoted_shared_table.extend(self.promoted_table_srvs.iter().map(|e| index((e.1, e.2))));
+                if let Some(bundle) = &self.promoted_bundle {
+                    self.promoted_shared_bundle.extend(bundle.entries.iter().map(|e| index((e.2, e.3))));
+                }
+                self.promoted_shared_gather = RecordGather::new(unique);
+            } else {
+                self.promoted_shared_gather = RecordGather::default();
+            }
+        } else {
+            self.promoted_shared_gather = RecordGather::default();
+        }
+    }
+
     pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
         self.plan.promoted_slots.get()?.as_deref()
+    }
+
+    pub(crate) fn promoted_slots_for(&self, srv_only: bool) -> Option<smallvec::SmallVec<[u8; 4]>> {
+        if srv_only {
+            promoted_srv_slots(&self.promoted_srvs, &self.promoted_table_srvs, self.promoted_bundle.as_ref())
+        } else {
+            self.promoted_slots().map(|slots| slots.iter().copied().collect())
+        }
     }
 
     pub(crate) fn translated(&self) -> &Translated {
@@ -1324,6 +1537,13 @@ impl HostPipeline {
                 fallback: stage_fallback,
                 lean: stage_lean,
                 plan: translated.plan(),
+                promoted_srv_gather: RecordGather::default(),
+                promoted_table_srv_gather: RecordGather::default(),
+                promoted_cbv_gather: RecordGather::default(),
+                promoted_shared_gather: RecordGather::default(),
+                promoted_shared_root: Vec::new(),
+                promoted_shared_table: Vec::new(),
+                promoted_shared_bundle: Vec::new(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -1530,10 +1750,10 @@ impl HostPipeline {
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.promoted_bundle = Some(BundlePlan {
-                    param: params.len() as u32,
+                stage.promoted_bundle = Some(BundlePlan::new(
+                    params.len() as u32,
                     count,
-                    entries: bundled
+                    bundled
                         .iter()
                         .map(|&(t_reg, table_slot, entry, encoded_shape)| {
                             let shift_idx = if encoded_shape == 11 {
@@ -1544,7 +1764,7 @@ impl HostPipeline {
                             (t_reg - first_reg, shift_idx, table_slot, entry, encoded_shape)
                         })
                         .collect(),
-                });
+                ));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1638,11 +1858,10 @@ impl HostPipeline {
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.promoted_uav_bundle = Some(BundlePlan {
-                    param: params.len() as u32,
+                stage.promoted_uav_bundle = Some(BundlePlan::new(
+                    params.len() as u32,
                     count,
-                    entries: t
-                        .promoted_table_uavs
+                    t.promoted_table_uavs
                         .iter()
                         .map(|&(u_reg, table_slot, entry, encoded_shape)| {
                             let shift_idx = if (encoded_shape & 0x3F) == 11 {
@@ -1653,7 +1872,7 @@ impl HostPipeline {
                             (u_reg - first_u, shift_idx, table_slot, entry, encoded_shape)
                         })
                         .collect(),
-                });
+                ));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1683,6 +1902,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.finish_gathers();
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -2583,7 +2803,7 @@ mod tests {
         };
         let plan = translated.plan();
         assert!(shader.translated.set(Some(translated)).is_ok());
-        Stage {
+        let mut stage = Stage {
             shader,
             user_data: Some((0, 8)),
             root_cbvs: vec![(1, 1)],
@@ -2594,10 +2814,10 @@ mod tests {
             ],
             promoted_srvs: vec![(0, 0, 0, 4, 9)],
             promoted_table_srvs: vec![(0, 0, 0, 11, 10)],
-            promoted_bundle: Some(BundlePlan { param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
+            promoted_bundle: Some(BundlePlan::new(11, 2, vec![(0, 0, 0, 0, 10)])),
             root_uavs: vec![(1, 12)],
             promoted_table_uavs: vec![(0, 0, 0, 11, 13)],
-            promoted_uav_bundle: Some(BundlePlan { param: 14, count: 2, entries: vec![] }),
+            promoted_uav_bundle: Some(BundlePlan::new(14, 2, vec![])),
             promoted_samplers: vec![(0, 0, 1, 15)],
             walks_listed: false,
             heap_structures: false,
@@ -2605,7 +2825,50 @@ mod tests {
             fallback: false,
             lean: false,
             plan,
-        }
+            promoted_srv_gather: RecordGather::default(),
+            promoted_table_srv_gather: RecordGather::default(),
+            promoted_cbv_gather: RecordGather::default(),
+            promoted_shared_gather: RecordGather::default(),
+            promoted_shared_root: Vec::new(),
+            promoted_shared_table: Vec::new(),
+            promoted_shared_bundle: Vec::new(),
+        };
+        stage.finish_gathers();
+        stage
+    }
+
+    #[test]
+    fn promoted_shared_srv_gather_deduplicates_and_maps_consumers() {
+        let stage = binding_stage(false);
+        assert_eq!(stage.promoted_shared_gather.entries, vec![0]);
+        assert_eq!(stage.promoted_shared_gather.runs.len(), 1);
+        assert_eq!(stage.promoted_shared_gather.runs[0].table_slot, 0);
+        assert_eq!(stage.promoted_shared_root, vec![0]);
+        assert_eq!(stage.promoted_shared_table, vec![0]);
+        assert_eq!(stage.promoted_shared_bundle, vec![0]);
+
+        // A single consumer group without duplicates keeps its own gather.
+        let mut single = binding_stage(false);
+        single.promoted_srvs = vec![(0, 0, 1, 4, 9), (1, 0, 2, 4, 10)];
+        single.promoted_table_srvs.clear();
+        single.promoted_bundle = None;
+        single.promoted_cbvs.clear();
+        single.finish_gathers();
+        assert!(single.promoted_shared_gather.entries.is_empty());
+        assert!(single.promoted_shared_root.is_empty());
+        // Within one group, duplicate physical entries still justify sharing.
+        single.promoted_srvs = vec![(0, 0, 1, 4, 9), (1, 0, 1, 4, 10)];
+        single.finish_gathers();
+        assert_eq!(single.promoted_shared_gather.entries, vec![1]);
+        assert_eq!(single.promoted_shared_root, vec![0, 0]);
+    }
+
+    #[test]
+    fn record_gather_groups_consecutive_table_entries() {
+        let gather = RecordGather::new([(5, 1), (5, 2), (7, 4), (5, 3)]);
+        let runs: Vec<_> = gather.runs.iter().map(|r| (r.first, r.len, r.table_slot)).collect();
+        assert_eq!(runs, vec![(0, 2, 5), (2, 1, 7), (3, 1, 5)]);
+        assert_eq!(gather.entries, vec![1, 2, 4, 3]);
     }
 
     #[test]

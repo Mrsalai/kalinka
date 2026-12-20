@@ -4965,6 +4965,24 @@ impl Drop for Scratch {
     }
 }
 
+/// Per-recording-thread cursor inside the current host list's constant
+/// scratch slab. Keyed by [`HostList::id`], which advances on reset, so a
+/// stale slab is never used for the next list.
+#[derive(Default)]
+struct ConstantSlab {
+    list: u64,
+    raw: *mut core::ffi::c_void,
+    offset: u64,
+    gpu: u64,
+    ptr: *mut u8,
+    rem: u64,
+    refills: u32,
+}
+
+thread_local! {
+    static CONSTANT_SLAB: std::cell::RefCell<ConstantSlab> = std::cell::RefCell::new(ConstantSlab::default());
+}
+
 const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
@@ -15350,18 +15368,23 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
-        let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
-        let cacheable = !cfg!(feature = "diagnostics") && !write && copy.rest().is_none() && !crate::copyback::writes(legal);
         let set = &self.used_lately[held_lately_set(copy_ptr)];
-        let hit = cacheable && set.hit(copy_ptr, wanted);
-        // A read preserves a synced twin. Keep the original flush point if
-        // a barrier is queued, even for callers outside the draw path.
-        if hit && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
-            && !self.has_pending_barriers.load(Ordering::Relaxed)
-        {
+        // A read hit needs neither flags, rest nor legal class: those fields
+        // are immutable, and only the hit stored at update time reaches here.
+        if !cfg!(feature = "diagnostics") && !write && set.hit(copy_ptr, wanted) {
+            // A read preserves a synced twin. Keep the original flush point if
+            // a barrier is queued, even for callers outside the draw path.
+            if self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
+                && !self.has_pending_barriers.load(Ordering::Relaxed)
+            {
+                return false;
+            }
+            self.note_gpu_commands(|| true);
             return false;
         }
+        let legal = legal_for(copy.flags(), wanted);
+        let cacheable = !cfg!(feature = "diagnostics") && !write && copy.rest().is_none() && !crate::copyback::writes(legal);
         if write && self.tracks_twins() {
             // Preserve synchronized depth/twin pairs of unrelated resources;
             // only invalidate pairs that reference the written texture itself.
@@ -15369,9 +15392,6 @@ impl HostList {
             self.invalidate_twin_for(copy.texture.as_raw() as usize);
         } else {
             self.note_gpu_commands(|| !write);
-        }
-        if hit {
-            return false;
         }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -16161,6 +16181,27 @@ impl HostList {
         self.mark_dirty(DIRTY_GPU_WRITES);
     }
 
+    /// Brings `[address, address + len)` up to date and declares the same
+    /// range written by shaders, under one deferred lock and in refresh-
+    /// before-write order. A range already refreshed in this list still
+    /// gets its write declaration.
+    pub(crate) fn defer_refresh_and_write(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        ask: Ask,
+    ) {
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.refreshed.insert(key) {
+            deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        deferred.note_gpu_write(address, len);
+        self.mark_dirty(DIRTY_GPU_WRITES);
+    }
+
     /// A submission-time fill precedes these GPU writes. Ordinary Step::Copy
     /// destinations are already ordered with fills at submission.
     pub(crate) fn defers_gpu_write(&self, address: usize, len: usize) -> bool {
@@ -16300,6 +16341,71 @@ impl HostList {
         Some((buffer, offset, gpu, data))
     }
 
+    /// Small 256-byte-aligned constant/padded-buffer scratch allocations
+    /// carved from a thread-local slab per host list, so many constants in one
+    /// bind take one scratch session lock instead of one per allocation. Each
+    /// allocation still has its own slice, CPU fill and lifetime; oversized
+    /// requests use [`Self::scratch_view`] directly.
+    pub(crate) fn scratch_constant_view(
+        &self,
+        len: u64,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+        const SLAB_MIN: u64 = 4 << 10;
+        const SLAB_MAX: u64 = 64 << 10;
+        let need = len.max(1).next_multiple_of(256);
+        if need > SLAB_MAX {
+            return self.scratch_view(len);
+        }
+        let list = self.id();
+        CONSTANT_SLAB.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.list != list {
+                *state = ConstantSlab::default();
+                state.list = list;
+            }
+            if state.rem < need {
+                let refills = state.refills;
+                let slab = (SLAB_MIN << refills.min(3)).max(need).min(SLAB_MAX);
+                let (place, gpu, data, reserved) = match self.scratch_at(slab, true, 256) {
+                    Some((place, gpu, data)) => (place, gpu, data, slab),
+                    // Under allocation pressure, fall back to what the current
+                    // chunk can still give for this exact request; only that
+                    // exact length is reserved, never the larger slab.
+                    None if slab > need => {
+                        let (place, gpu, data) = self.scratch_at(need, true, 256)?;
+                        (place, gpu, data, need)
+                    }
+                    None => return None,
+                };
+                let (buffer, offset) = place?;
+                *state = ConstantSlab {
+                    list,
+                    raw: buffer.as_raw(),
+                    offset,
+                    gpu,
+                    ptr: data,
+                    rem: reserved,
+                    refills: refills.saturating_add(1),
+                };
+            }
+            let offset = state.offset;
+            let gpu = state.gpu;
+            let ptr = state.ptr;
+            let raw = state.raw;
+            state.offset += need;
+            state.gpu += need;
+            // SAFETY: `rem >= need`, so the pointer stays inside the live slab
+            // (one past its end after the last allocation).
+            state.ptr = unsafe { ptr.add(need as usize) };
+            state.rem -= need;
+            let non_null = std::ptr::NonNull::new(raw)?;
+            // SAFETY: the raw buffer belongs to a scratch chunk the list holds
+            // until its reset, and this list's id still matches the slab's id.
+            let buffer = unsafe { windows::core::InterfaceRef::from_raw(non_null) };
+            Some((buffer, offset, gpu, ptr))
+        })
+    }
+
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
     /// read through a whole-chunk `ByteAddressBuffer` SRV (`State::place`).
     /// Cuts scratch consumption for small 1–16 word table lists by up to 16×,
@@ -16334,15 +16440,18 @@ impl HostList {
             return Some((place, gpu, data));
         }
         let reserve = |s: &mut Scratch| {
-            // A 256-byte allocation may follow a 16-byte one.
+            // Decide without advancing the cursor: a failed reservation must
+            // leave room in earlier chunks available to a smaller retry.
+            let mut current = s.current;
             let mut at = s.used.next_multiple_of(align);
-            while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
-                (s.current, s.used) = (s.current + 1, 0);
+            while current < s.chunks.len() && at + len > s.chunks[current].1 {
+                current += 1;
                 at = 0;
             }
-            let Some((chunk, _)) = s.chunks.get(s.current) else {
+            let Some((chunk, _)) = s.chunks.get(current) else {
                 return Err(if s.chunks.is_empty() && len <= SCRATCH_FIRST { SCRATCH_FIRST } else { SCRATCH_CHUNK });
             };
+            s.current = current;
             s.used = at + len;
             let place = place.then(|| (lent(&chunk.buffer), at));
             Ok((place, chunk.gpu + at, (chunk.data + at as usize) as *mut u8))
@@ -17077,10 +17186,14 @@ struct Batch {
 /// What a batch has gathered for one copy.
 struct Gathered {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    /// The span that covers its plain refreshes (`Step::Refresh`; `from >
-    /// to`: none).
+    /// The broad span that covers its plain refreshes (`Step::Refresh`;
+    /// `from > to`: none).
     from: usize,
     to: usize,
+    /// Sparse merged plain-refresh intervals in order; requests sharing a
+    /// watch page coalesce, and a dense fallback stays broad.
+    ranges: smallvec::SmallVec<[(usize, usize); 4]>,
+    dense: bool,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
@@ -17100,6 +17213,45 @@ fn take_indexed<T>(items: &mut Vec<T>, index: &mut FastMap<usize, usize>, key: u
     Some(item)
 }
 
+/// Merges `[address, end)` into a small sorted list of disjoint refresh
+/// intervals; overlapping/adjacent intervals and intervals in the same watch
+/// page coalesce. More than eight disjoint intervals collapse to their broad
+/// span and report a sticky dense fallback without growing first.
+fn merge_plain_range(ranges: &mut smallvec::SmallVec<[(usize, usize); 4]>, address: usize, end: usize) -> bool {
+    const PAGE: usize = crate::watch::PAGE;
+    let same_page = |a: usize, b: usize| (a.saturating_sub(1) / PAGE) == (b / PAGE);
+    if address >= end {
+        return false;
+    }
+    let mut start = address;
+    let mut stop = end;
+    let mut i = 0usize;
+    while i < ranges.len() && ranges[i].1 < start && !same_page(ranges[i].1, start) {
+        i += 1;
+    }
+    let mut j = i;
+    while j < ranges.len()
+        && (ranges[j].0 <= stop || (stop > 0 && ranges[j].0 / PAGE == (stop - 1) / PAGE))
+    {
+        start = start.min(ranges[j].0);
+        stop = stop.max(ranges[j].1);
+        j += 1;
+    }
+    let count = ranges.len() - (j - i) + 1;
+    if count > 8 {
+        let first = ranges.first().map_or(start, |r| r.0.min(start));
+        let last = ranges.last().map_or(stop, |r| r.1.max(stop));
+        ranges.clear();
+        ranges.push((first, last));
+        return true;
+    }
+    if j > i {
+        ranges.drain(i..j);
+    }
+    ranges.insert(i, (start, stop));
+    false
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
@@ -17112,6 +17264,8 @@ impl Batch {
                     shadow: shadow.clone(),
                     from: usize::MAX,
                     to: 0,
+                    ranges: smallvec::SmallVec::new(),
+                    dense: false,
                     exact: Vec::new(),
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
@@ -17128,6 +17282,9 @@ impl Batch {
         let end = address + len;
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
+        if address < end && !r.dense {
+            r.dense = merge_plain_range(&mut r.ranges, address, end);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.members.push((address, len, ask));
@@ -17172,22 +17329,45 @@ impl Batch {
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
-            // Why it asks (`crate::askwhy`).
+            // Why it asks (`crate::askwhy`): the broad report path keeps its
+            // exact broad span and member list.
             #[cfg(feature = "diagnostics")]
             let why = !gathered.members.is_empty();
+            let span = to - from;
+            let covered: usize = gathered.ranges.iter().map(|&(a, b)| b - a).sum();
             #[cfg(feature = "diagnostics")]
-            if why {
-                crate::askwhy::begin();
+            let use_broad =
+                why || gathered.dense || gathered.ranges.len() <= 1 || covered.saturating_mul(2) >= span;
+            #[cfg(not(feature = "diagnostics"))]
+            let use_broad = gathered.dense || gathered.ranges.len() <= 1 || covered.saturating_mul(2) >= span;
+            if use_broad {
+                #[cfg(feature = "diagnostics")]
+                if why {
+                    crate::askwhy::begin();
+                }
+                let started = timer();
+                let copied = shadow.update(*from, span);
+                let _us = record(started, copied);
+                #[cfg(feature = "diagnostics")]
+                if why {
+                    crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::range(*from, span, _us, 0);
+            } else {
+                let started = timer();
+                let mut copied = 0usize;
+                for &(a, b) in &gathered.ranges {
+                    copied += shadow.update(a, b - a);
+                }
+                let _us = record(started, copied);
+                #[cfg(feature = "diagnostics")]
+                for &(a, b) in &gathered.ranges {
+                    crate::copystat::range(a, b - a, 0, 0);
+                }
+                #[cfg(feature = "diagnostics")]
+                let _ = _us;
             }
-            let started = timer();
-            let copied = shadow.update(*from, to - from);
-            let _us = record(started, copied);
-            #[cfg(feature = "diagnostics")]
-            if why {
-                crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::range(*from, to - from, _us, 0);
         }
         if !gathered.exact.is_empty() {
             let started = timer();
@@ -22108,6 +22288,45 @@ mod lazy_touch_and_submit_tests {
         assert!(!has_plans);
         assert_eq!(waits[&1], [(12, 20)]);
         assert!(!waits.contains_key(&3));
+    }
+
+    #[test]
+    fn plain_refresh_ranges_merge_overlaps_adjacent_pages_and_dense_fallback() {
+        use super::merge_plain_range;
+        const PAGE: usize = crate::watch::PAGE;
+        let mut ranges = smallvec::SmallVec::<[(usize, usize); 4]>::new();
+        assert!(!merge_plain_range(&mut ranges, 4 * PAGE + 100, 4 * PAGE + 120));
+        assert!(!merge_plain_range(&mut ranges, PAGE + 10, PAGE + 20));
+        assert!(!merge_plain_range(&mut ranges, PAGE + 20, PAGE + 30));
+        assert!(!merge_plain_range(&mut ranges, 2 * PAGE + 50, 2 * PAGE + 60));
+        assert_eq!(
+            &ranges[..],
+            &[
+                (PAGE + 10, PAGE + 30),
+                (2 * PAGE + 50, 2 * PAGE + 60),
+                (4 * PAGE + 100, 4 * PAGE + 120)
+            ]
+        );
+        // Same watch page coalesces across a gap so one update covers both.
+        assert!(!merge_plain_range(&mut ranges, 4 * PAGE + 4000, 4 * PAGE + 4010));
+        assert_eq!(
+            &ranges[..],
+            &[
+                (PAGE + 10, PAGE + 30),
+                (2 * PAGE + 50, 2 * PAGE + 60),
+                (4 * PAGE + 100, 4 * PAGE + 4010)
+            ]
+        );
+        let mut many = smallvec::SmallVec::<[(usize, usize); 4]>::new();
+        let mut dense = false;
+        for i in 0..8 {
+            dense |= merge_plain_range(&mut many, i * 2 * PAGE, i * 2 * PAGE + 10);
+        }
+        assert!(!dense);
+        assert_eq!(many.len(), 8);
+        dense = merge_plain_range(&mut many, 16 * PAGE, 16 * PAGE + 10);
+        assert!(dense);
+        assert_eq!(&many[..], &[(0, 16 * PAGE + 10)]);
     }
 
     #[test]

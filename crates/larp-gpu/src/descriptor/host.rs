@@ -1743,6 +1743,16 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
+    /// The initialized heap-view range `(start, end)`, if [`Self::heap_view`]
+    /// already published one. Used to hoist its atomic loads across a bind.
+    #[inline]
+    pub(crate) fn heap_view_span(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let range = &self.heap_view.0;
+        let end = range[1].load(Acquire);
+        (end != 0).then(|| (range[0].load(Acquire), end))
+    }
+
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
