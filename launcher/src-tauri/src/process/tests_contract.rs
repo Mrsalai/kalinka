@@ -21,6 +21,30 @@ fn fixture(root: &Path) -> Config {
     }
 }
 
+#[test]
+fn overlay_language_follows_only_explicit_launcher_russian() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    for (launcher, game, expected) in [
+        ("ru", "en-US", Some("ru")),
+        ("en", "ru-RU", None),
+        ("auto", "ru-RU", None),
+        ("zh-CN", "ru-RU", None),
+    ] {
+        config.language = launcher.into();
+        config.launch.game_language = game.into();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command_for_adapter(&config, root, kind, None).unwrap();
+            let language = child.get_envs()
+                .find(|(key, _)| *key == "LARP_OVERLAY_LANGUAGE")
+                .and_then(|(_, value)| value)
+                .and_then(std::ffi::OsStr::to_str);
+            assert_eq!(language, expected);
+        }
+    }
+}
+
 // Expand only the expected paths. Keep the actual argv and env byte-for-byte,
 // including Windows separators, spaces and the spelling of the supplied root.
 fn expand(root: &Path, value: &str) -> String {
@@ -495,7 +519,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
-    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME OVERLAY_LANGUAGE XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS

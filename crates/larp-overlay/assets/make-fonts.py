@@ -1,8 +1,21 @@
-"""Rebuild the overlay fonts from the launcher's Archivo. Requires fonttools[woff] (tested with 4.66.0)."""
+"""Rebuild Archivo with Russian glyphs from Roboto (both SIL OFL 1.1).
+
+With fonttools[woff] 4.66.0, run in this directory:
+    npm pack @fontsource-variable/roboto@5.3.1
+    python make-fonts.py fontsource-variable-roboto-5.3.1.tgz
+"""
+
+import hashlib
+import io
+import sys
+import tarfile
 
 from pathlib import Path
 
 from fontTools import subset
+from fontTools.pens.transformPen import TransformPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.reorderGlyphs import reorderGlyphs
 from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0
@@ -65,7 +78,35 @@ def legacy_kern(font):
     font["kern"].kernTables = [kern]
 
 
-def make_face(face, weight, width):
+def add_russian(font, archive, face, weight, width):
+    style = "italic" if face.startswith("Italic") else "normal"
+    data = archive.extractfile(f"package/files/roboto-cyrillic-wght-{style}.woff2").read()
+    source = TTFont(io.BytesIO(data))
+    instantiateVariableFont(source, {"wght": weight}, inplace=True)
+    glyphs = source.getGlyphSet()
+    cmap = source.getBestCmap()
+    # Match Archivo's cap height and each face's width. Flatten composites
+    # (e.g. Ё) so no other Roboto glyphs need to be shipped.
+    sy = font["OS/2"].sCapHeight / source["OS/2"].sCapHeight
+    sx = sy * width / 100
+    for code in [0x401, *range(0x410, 0x450), 0x451]:
+        glyph = glyphs[cmap[code]]
+        outline = DecomposingRecordingPen(glyphs)
+        glyph.draw(outline)
+        pen = TTGlyphPen(None)
+        outline.replay(TransformPen(pen, (sx, 0, 0, sy, 0, 0)))
+        name = f"uni{code:04X}"
+        shape = pen.glyph()
+        shape.recalcBounds(font["glyf"])
+        font["glyf"][name] = shape
+        font["hmtx"][name] = (round(glyph.width * sx), shape.xMin)
+        for table in font["cmap"].tables:
+            if table.isUnicode():
+                table.cmap[code] = name
+    font["name"].setName(font["name"].getDebugName(0) + "; " + source["name"].getDebugName(0), 0, 3, 1, 0x409)
+
+
+def make_face(archive, face, weight, width):
     source = "archivo-italic-latin.woff2" if face.startswith("Italic") else "archivo-latin.woff2"
     font = TTFont(SOURCE / source, recalcTimestamp=False)
     font.flavor = None
@@ -80,6 +121,8 @@ def make_face(face, weight, width):
     for tag in ("GPOS", "GDEF", "GSUB"):
         del font[tag]
 
+    add_russian(font, archive, face, weight, width)
+
     # Give each static instance its own name instead of the variable font's default.
     family = f"Overlay {face}"
     for key, value in [(1, family), (2, "Regular"), (4, family), (6, f"Overlay-{face}")]:
@@ -93,6 +136,11 @@ def make_face(face, weight, width):
 
 if __name__ == "__main__":
     lines = (SOURCE / "OFL.txt").read_text(encoding="utf-8").splitlines()
+    lines.insert(1, "Copyright 2011 The Roboto Project Authors (https://github.com/googlefonts/roboto-classic)")
     (HERE / "OFL.txt").write_text("".join(line.rstrip() + "\n" for line in lines), encoding="utf-8", newline="\n")
-    for face in FACES:
-        make_face(*face)
+    data = Path(sys.argv[1]).read_bytes()
+    if hashlib.sha256(data).hexdigest() != "10690e8480dba12f4b8c5380d47388b0e5757937cd1c4aad23c76742c15a08b7":
+        raise ValueError("Expected @fontsource-variable/roboto 5.3.1")
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        for face in FACES:
+            make_face(archive, *face)

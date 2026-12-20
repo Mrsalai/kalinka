@@ -87,20 +87,27 @@ pub(crate) fn ready() -> bool {
 
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
-        return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
+        return larp_overlay::tr(
+            "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).",
+            "Нет NGX SuperSamplingDenoising. Проверьте bin/dlss/nvngx_dlssd.dll.",
+        ).to_owned();
     }
     if GIVEN_UP.load(Relaxed) {
-        return "Fell back to DLSS SR after driver refusals.".to_owned();
+        return larp_overlay::tr("Fell back to DLSS SR after driver refusals.", "После отказов драйвера включён DLSS SR.").to_owned();
     }
     if !asked() {
-        return "Off (DLSS Super Resolution active).".to_owned();
+        return larp_overlay::tr("Off (DLSS Super Resolution active).", "Отключено. Работает DLSS Super Resolution.").to_owned();
     }
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        if larp_overlay::russian() {
+            format!("Активно. Масштабирований: {used}, переходов на SR: {fell}.")
+        } else {
+            format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        }
     } else {
-        "On (waiting for G-buffer pass).".to_owned()
+        larp_overlay::tr("On (waiting for G-buffer pass).", "Включено. Ожидание прохода G-buffer.").to_owned()
     }
 }
 

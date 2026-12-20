@@ -296,8 +296,12 @@ pub fn live() -> bool {
 fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
     let detail = asked.checked_sub(1).and_then(|i| missing.get(i as usize)).and_then(OnceLock::get);
     match detail {
-        Some(error) => format!("Not there: {why}. {}: {error}.", name(asked)),
-        None => format!("Not there: {why}."),
+        Some(error) => if larp_overlay::russian() {
+            format!("Недоступно: {why}. {}: {error}.", name(asked))
+        } else {
+            format!("Not there: {why}. {}: {error}.", name(asked))
+        },
+        None => if larp_overlay::russian() { format!("Недоступно: {why}.") } else { format!("Not there: {why}.") },
     }
 }
 
@@ -311,20 +315,41 @@ pub fn status() -> String {
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
-        let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
-        said.push(format!("{} not there: {why}.", name(asked)));
+        let why = MISSING[asked as usize - 1].get().map_or(larp_overlay::tr("not readied", "не инициализирован"), String::as_str);
+        said.push(if larp_overlay::russian() {
+            format!("{} недоступен: {why}.", name(asked))
+        } else {
+            format!("{} not there: {why}.", name(asked))
+        });
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            said.push(if live() { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
+            said.push(if live() { larp_overlay::tr(
+                "Waits for the title's frame reset.",
+                "Ожидание сброса кадра игрой.",
+            ) } else { larp_overlay::tr(
+                "Taken at the next start.",
+                "Вступит в силу после перезапуска.",
+            ) }.to_owned());
         }
         taken if taken != NOT_TAKEN && native_fallback(taken) => {
-            said.push("Series S native mode unavailable. Using Quality.".to_owned());
+            said.push(larp_overlay::tr(
+                "Series S native mode unavailable. Using Quality.",
+                "На Series S нативный режим недоступен. Выбран режим «Качество».",
+            ).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS is active.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS is active.".to_owned(), |v| format!("XeSS {v} is active."))),
+            DLSS => said.push(larp_overlay::tr("DLSS is active.", "DLSS активен.").to_owned()),
+            FSR => said.push(crate::fsr::version().map_or(larp_overlay::tr("FSR is active.", "FSR активен.").to_owned(), |v| if larp_overlay::russian() {
+                format!("FSR {v} активен.")
+            } else {
+                format!("FSR {v} is active.")
+            })),
+            XESS => said.push(crate::xess::version().map_or(larp_overlay::tr("XeSS is active.", "XeSS активен.").to_owned(), |v| if larp_overlay::russian() {
+                format!("XeSS {v} активен.")
+            } else {
+                format!("XeSS {v} is active.")
+            })),
             _ => {}
         },
     }

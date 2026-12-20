@@ -387,11 +387,18 @@ fn feature_creation_error(result: u32) -> String {
 
 fn failure_status(why: &str) -> String {
     // One 74-column F10 row. Long driver errors remain in the local log.
-    let message = format!("{why}. Restart to retry.");
+    let message = if larp_overlay::russian() {
+        format!("{why}. Перезапустите игру для повтора.")
+    } else {
+        format!("{why}. Restart to retry.")
+    };
     if message.chars().count() <= 74 {
         message
     } else {
-        "Unavailable. See local log for details. Restart to retry.".into()
+        larp_overlay::tr(
+            "Unavailable. See local log for details. Restart to retry.",
+            "Недоступно. См. журнал. Перезапустите игру для повтора.",
+        ).into()
     }
 }
 
@@ -409,27 +416,48 @@ pub fn status() -> String {
         return String::new();
     }
     match PAUSE.load(Relaxed) {
-        MEMORY => return "Paused for GPU memory. Waiting for 300 stable frames.".into(),
-        DIRECT => return DIRECT_PAUSE.into(),
+        MEMORY => return larp_overlay::tr(
+            "Paused for GPU memory. Waiting for 300 stable frames.",
+            "Мало видеопамяти. Ожидание 300 стабильных кадров.",
+        ).into(),
+        DIRECT => return larp_overlay::tr(DIRECT_PAUSE, "Риск зависания GPU с MFG Unlocker. Обход: LARP_NR_DIRECT_LEGACY=1").into(),
         _ => {}
     }
     if !crate::dlss::on() {
-        return "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering.".into();
+        return larp_overlay::tr(
+            "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering.",
+            "Для Neural Rendering включите апскейлинг DLSS, FSR или XeSS.",
+        ).into();
     }
     let applied = f32::from_bits(ACTIVE_SCALE.load(Relaxed));
     if applied == 0.0 {
-        return "Waiting for depth and motion vectors from DLSS, FSR or XeSS.".into();
+        return larp_overlay::tr(
+            "Waiting for depth and motion vectors from DLSS, FSR or XeSS.",
+            "Ожидание глубины и векторов движения от DLSS, FSR или XeSS.",
+        ).into();
     }
-    let mut text = format!("Active at {}.", scale_name(applied));
+    let mut text = if larp_overlay::russian() {
+        format!("Активно: {}.", scale_name(applied))
+    } else {
+        format!("Active at {}.", scale_name(applied))
+    };
     let requested = scale();
     if requested != applied {
-        text.push_str(&format!(" Pending {}.", scale_name(requested)));
+        text.push_str(&if larp_overlay::russian() {
+            format!(" Ожидается: {}.", scale_name(requested))
+        } else {
+            format!(" Pending {}.", scale_name(requested))
+        });
     }
     text
 }
 
 fn scale_name(scale: f32) -> String {
-    format!("{:.0}% resolution", scale.min(1.0) * 100.0)
+    if larp_overlay::russian() {
+        format!("{:.0}% разрешения", scale.min(1.0) * 100.0)
+    } else {
+        format!("{:.0}% resolution", scale.min(1.0) * 100.0)
+    }
 }
 
 /// Keep the saved preference, but require fresh guides when upscaling resumes.

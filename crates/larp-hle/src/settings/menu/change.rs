@@ -1,6 +1,7 @@
 //! Choice order, preview and commit. A pending choice uses the same indices
 //! as the file, independent of the display order and the currently visible rows.
 
+use larp_overlay::tr;
 use super::*;
 use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choice, scaled_default};
 use larp_game::settings::{Setting, Target, When};
@@ -102,7 +103,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
                 return false;
             }
             if s.menu.armed {
-                s.menu.report(controls::reset(Id::ResetDefaults), "Mouse and keyboard reset.");
+                s.menu.report(controls::reset(Id::ResetDefaults), tr("Mouse and keyboard reset.", "Настройки мыши и клавиатуры сброшены."));
             }
             s.menu.armed = !s.menu.armed;
             return true;
@@ -146,7 +147,7 @@ fn commit(s: &mut State, item: Item, index: Pick) {
     match item {
         Item::Control(id) => {
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));
-            s.menu.report(result, &format!("{} saved.", controls::words(id).0));
+            s.menu.report(result, &format!("{}{}", controls::words(id).0, tr(" saved.", ": сохранено.")));
         }
         Item::Option(key) => {
             let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return };
@@ -182,7 +183,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         if previews(def) {
             ours(def, opt.written());
         }
-        s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
+        s.menu.report(Err(tr("Could not save settings.ini. Check file access and try again.", "Не удалось сохранить settings.ini. Проверьте права доступа к файлу.").into()), "");
         tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
         return;
     }
@@ -190,11 +191,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let value = to.map_or_else(|| tr("Default", "По умолчанию").into(), |i| catalog::choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({tag})"),
-        None if later => ", from the next start".into(),
+        None if later => tr(", from the next start", ", при следующем запуске").into(),
         None => String::new(),
     };
     s.menu.report(Ok(()), &format!("{label}: {value}{suffix}"));

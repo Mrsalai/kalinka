@@ -164,17 +164,17 @@ fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool
             break;
         }
         let name = match pool {
-            Pool::Streamed => "Streamed",
-            Pool::Textures => "Textures",
-            Pool::Geometry => "Geometry",
-            Pool::RayTracing => "Ray tracing",
-            Pool::Copies => "Copies",
-            Pool::Bind => "Bindings",
-            Pool::FrameGen => "Frame generation",
-            Pool::Sharpen => "Sharpening",
+            Pool::Streamed => larp_overlay::tr("Streamed", "Стриминг"),
+            Pool::Textures => larp_overlay::tr("Textures", "Текстуры"),
+            Pool::Geometry => larp_overlay::tr("Geometry", "Геометрия"),
+            Pool::RayTracing => larp_overlay::tr("Ray tracing", "Трассировка"),
+            Pool::Copies => larp_overlay::tr("Copies", "Копии"),
+            Pool::Bind => larp_overlay::tr("Bindings", "Привязки"),
+            Pool::FrameGen => larp_overlay::tr("Frame generation", "Генерация кадров"),
+            Pool::Sharpen => larp_overlay::tr("Sharpening", "Резкость"),
             Pool::RayReconstruction => "Ray Reconstruction",
-            Pool::Upload => "Upload",
-            Pool::ReadBack => "Readback",
+            Pool::Upload => larp_overlay::tr("Upload", "Загрузка"),
+            Pool::ReadBack => larp_overlay::tr("Readback", "Чтение"),
             Pool::FedHeap | Pool::Diagnostics | Pool::AliasPool => continue,
         };
         entries.push(larp_overlay::Pool { name: name.into(), bytes });
@@ -185,7 +185,7 @@ fn pools(account: &crate::hostmem::Account, used: u64) -> Vec<larp_overlay::Pool
             other += entries.pop().unwrap().bytes;
         }
         let at = entries.partition_point(|p| p.bytes >= other);
-        entries.insert(at, larp_overlay::Pool { name: "Other".into(), bytes: other });
+        entries.insert(at, larp_overlay::Pool { name: larp_overlay::tr("Other", "Прочее").into(), bytes: other });
     }
     entries
 }
@@ -738,14 +738,14 @@ mod sampler {
     fn frame_warp(fw: crate::framewarp::OverlayStats) -> FrameWarp {
         use crate::framewarp::WarpState;
         let (text, problem) = match fw.state {
-            WarpState::Ready => ("Ready", false),
-            WarpState::MissingDll => ("Missing Frame Warp library", true),
-            WarpState::NgxFailed => ("NVIDIA feature failed", true),
-            WarpState::BlockedByFg if !fw.with_fg => ("Off with frame generation", false),
-            WarpState::BlockedByFg => ("Incompatible frame generation", true),
-            WarpState::FieldRefused => ("Warp rejected", true),
-            WarpState::Stretched => ("Off while stretched", false),
-            WarpState::CalibratingMouse => ("Calibrating mouse", false),
+            WarpState::Ready => (larp_overlay::tr("Ready", "Готово"), false),
+            WarpState::MissingDll => (larp_overlay::tr("Missing Frame Warp library", "Нет библиотеки Frame Warp"), true),
+            WarpState::NgxFailed => (larp_overlay::tr("NVIDIA feature failed", "Сбой функции NVIDIA"), true),
+            WarpState::BlockedByFg if !fw.with_fg => (larp_overlay::tr("Off with frame generation", "Откл. при генерации кадров"), false),
+            WarpState::BlockedByFg => (larp_overlay::tr("Incompatible frame generation", "Несовместимо с генерацией кадров"), true),
+            WarpState::FieldRefused => (larp_overlay::tr("Warp rejected", "Warp отклонён"), true),
+            WarpState::Stretched => (larp_overlay::tr("Off while stretched", "Откл. при растяжении"), false),
+            WarpState::CalibratingMouse => (larp_overlay::tr("Calibrating mouse", "Калибровка мыши"), false),
             WarpState::Active => return FrameWarp::Active {
                 input_age_ms: fw.age_ms,
                 gpu_ms: fw.gpu_us as f32 / 1000.0,

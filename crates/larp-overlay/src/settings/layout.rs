@@ -12,24 +12,28 @@ const FOOT_HEIGHT: f32 = 52.0;
 pub(super) const FOOT: Rect = Rect::new(0.0, SIZE.height - FOOT_HEIGHT, SIZE.width, FOOT_HEIGHT);
 const MARK: f32 = 28.0;
 pub(super) const LOGO: Rect = Rect::new(EDGE, (LEAD.y - MARK) / 2.0, MARK, MARK);
-const CLOSE_WIDTH: f32 = 102.0;
 const TAB_HEIGHT: f32 = 36.0;
-pub(super) const CLOSE: Rect =
-    Rect::new(SIZE.width - 16.0 - CLOSE_WIDTH, (LEAD.y - TAB_HEIGHT) / 2.0, CLOSE_WIDTH, TAB_HEIGHT);
+pub(super) fn close_rect() -> Rect {
+    let width = if crate::russian() { 124.0 } else { 102.0 };
+    Rect::new(SIZE.width - 16.0 - width, (LEAD.y - TAB_HEIGHT) / 2.0, width, TAB_HEIGHT)
+}
 pub(super) const TAB: TextStyle = TextStyle::new(Face::ItalicBold, 18.0);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 18.0);
 pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 14.0);
 pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
 pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
-pub(super) const RESET: &str = "Reset to default";
+pub(super) fn reset_label() -> &'static str {
+    crate::tr("Reset to default", "Сбросить по умолчанию")
+}
 
 pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
     const GAP: f32 = 2.0;
+    let close = close_rect();
     let mut x = LOGO.right() + 16.0;
     view.tabs.iter().enumerate().map(move |(i, name)| {
-        let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
+        let available = (close.x - x) / (view.tabs.len() - i) as f32 - GAP;
         let width = (measure(name, TAB) + 32.0).min(available.max(0.0));
-        let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
+        let rect = Rect::new(x, close.y, width, close.height);
         x = rect.right() + GAP;
         (i, rect)
     })
@@ -145,7 +149,7 @@ pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
     match control {
         Control::Switch(_) => place(VALUE_RIGHT, 46.0, 26.0),
         // Reserve the widest readout so the track stays put during a drag.
-        Control::Slider { .. } => place(VALUE_RIGHT - measure("4000 nits", VALUE).ceil() - VALUE_GAP, 164.0, 24.0),
+        Control::Slider { .. } => place(VALUE_RIGHT - measure(crate::tr("4000 nits", "Как в игре"), VALUE).ceil() - VALUE_GAP, 164.0, 24.0),
         Control::Key { text, .. } => {
             place(RIGHT, (measure(text, VALUE) + 24.0).clamp(120.0, CONTROL_WIDTH), BUTTON_HEIGHT)
         }
@@ -201,7 +205,7 @@ pub(super) fn highlight(rect: Rect) -> Rect {
 }
 
 pub(super) fn target(view: &SettingsView, at: Point) -> Option<Target> {
-    if CLOSE.contains(at) {
+    if close_rect().contains(at) {
         return Some(Target::Close);
     }
     if at.y < LEAD.y {
@@ -285,7 +289,7 @@ impl InfoCard {
         };
         let end = about_y + about.len() as f32 * NOTE_HEIGHT;
         let facts_y = end + BEFORE_FACTS;
-        let reset = reset.then(|| Rect::new(SIDE + INSET, end + facts_height, button_width(RESET), BUTTON_HEIGHT));
+        let reset = reset.then(|| Rect::new(SIDE + INSET, end + facts_height, button_width(reset_label()), BUTTON_HEIGHT));
         let rect = Rect::new(SIDE, y, CARD_WIDTH, end + facts_height + reset_height + BOTTOM - y);
         Self { rect, title, notice, about, title_y, notice_y, about_y, facts_y, fact_count, reset }
     }

@@ -262,7 +262,10 @@ pub fn status() -> String {
     let (wanted, paused) = effective_now();
     if paused {
         return if WANTED.load(Relaxed) != Mode::Off as u8 {
-            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+            larp_overlay::tr(
+                "Paused while XeSS frame generation uses Intel XeLL.",
+                "Приостановлено, пока генерация кадров XeSS использует Intel XeLL.",
+            ).to_owned()
         } else {
             String::new()
         };
@@ -273,11 +276,15 @@ pub fn status() -> String {
 
 fn status_of(wanted: u8, given: u8, active: bool, missing: Option<&str>) -> String {
     if given != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+        return larp_overlay::tr("Given to the driver at the title's next frame.", "Драйвер получит настройку на следующем кадре.").to_owned();
     }
     match missing {
-        Some(why) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !active => "The driver refused the mode.".to_owned(),
+        Some(why) if wanted != Mode::Off as u8 => if larp_overlay::russian() {
+            format!("Недоступно: {why}.")
+        } else {
+            format!("Not there: {why}.")
+        },
+        _ if wanted != Mode::Off as u8 && !active => larp_overlay::tr("The driver refused the mode.", "Драйвер отклонил режим.").to_owned(),
         _ => String::new(),
     }
 }

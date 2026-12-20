@@ -88,7 +88,7 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
 
 fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let y = r.y + CAPTION - ROW / 2.0;
-    let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
+    let label = if view.frame_generation.is_some() { crate::tr("Real frame time", "Время кадра без FG") } else { crate::tr("Frame time", "Время кадра") };
     let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
     let mut end = r.right() - PAD;
     if view.full.is_none() {
@@ -97,10 +97,10 @@ fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
             end = right(c, x, y, "1% low ", LABEL, t.muted) - 10.0;
         }
         if let Some(ms) = view.frame_ms {
-            left(c, start, y, &fit(&format!(" {ms:.1} ms"), VALUE, end - start), VALUE, t.fg);
+            left(c, start, y, &fit(&format!(" {ms:.1} {}", crate::tr("ms", "мс")), VALUE, end - start), VALUE, t.fg);
         }
     } else if let Some(ms) = view.frame_ms {
-        right(c, end, y, &fit(&format!("{ms:.1} ms"), VALUE, end - start - 10.0), VALUE, t.fg);
+        right(c, end, y, &fit(&format!("{ms:.1} {}", crate::tr("ms", "мс")), VALUE, end - start - 10.0), VALUE, t.fg);
     }
 }
 
@@ -116,7 +116,7 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     let y = |v: f32| (plot.bottom() - (f64::from(v) / top) as f32 * plot.height).clamp(plot.y, plot.bottom());
     if view.full.is_some() {
         let mut previous = plot.bottom() - 11.0;
-        right(c, plot.x - 6.0, previous, "ms", STYLE, t.muted);
+        right(c, plot.x - 6.0, previous, crate::tr("ms", "мс"), STYLE, t.muted);
         for (time, label) in [(16.7, "17"), (33.3, "33")] {
             let y = y(time);
             if previous - y >= 14.0 {

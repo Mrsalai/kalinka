@@ -78,6 +78,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
+    "LARP_OVERLAY_LANGUAGE",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
@@ -233,6 +234,10 @@ fn build_for_adapter(
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
     if kind == Kind::Profile {
         return Ok(child);
+    }
+
+    if config.language == "ru" {
+        child.env("LARP_OVERLAY_LANGUAGE", "ru");
     }
 
     #[cfg(windows)]

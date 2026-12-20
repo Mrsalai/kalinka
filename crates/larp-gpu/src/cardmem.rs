@@ -670,7 +670,10 @@ pub fn texture_drop_status() -> String {
     if TEXTURE_DROP_PLACED.load(Relaxed) {
         String::new()
     } else {
-        "not in effect: the title's band choice is not the layer's on this build".to_owned()
+        larp_overlay::tr(
+            "not in effect: the title's band choice is not the layer's on this build",
+            "Настройка качества текстур недоступна в этой версии игры.",
+        ).to_owned()
     }
 }
 

@@ -1,5 +1,6 @@
 //! Edges, repeat and capture for a single GameInput poll.
 
+use larp_overlay::tr;
 use super::*;
 use crate::modules::gameinput::{is_alt, mnk};
 use crate::settings::state;
@@ -67,7 +68,7 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     dirty |= std::mem::take(&mut s.menu.armed);
     if s.menu.rebind.take().is_some() {
         mnk::set_capturing_rebind(false);
-        s.menu.report(Ok(()), "Rebind cancelled.");
+        s.menu.report(Ok(()), tr("Rebind cancelled.", "Переназначение отменено."));
         dirty = true;
     }
     view::refresh(s, now, dirty);
@@ -230,10 +231,10 @@ fn capture(s: &mut State, escape: bool, confirming: bool, raw_vks: &[u8]) -> boo
     s.menu.rebind = None;
     s.menu.repeat = None;
     if vk == 0x1b {
-        s.menu.report(Ok(()), "Rebind cancelled.");
+        s.menu.report(Ok(()), tr("Rebind cancelled.", "Переназначение отменено."));
     } else {
         let binding = (vk != 0x2e).then_some(vk);
-        let message = if binding.is_some() { "Key bound." } else { "Binding cleared." };
+        let message = if binding.is_some() { tr("Key bound.", "Клавиша назначена.") } else { tr("Binding cleared.", "Назначение удалено.") };
         s.menu.report(controls::bind(index, binding), message);
     }
     true

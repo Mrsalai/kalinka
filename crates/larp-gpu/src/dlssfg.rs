@@ -307,9 +307,9 @@ fn unavailable_status(why: &str) -> String {
         .strip_prefix("DLSS: ")
         .and_then(|s| s.strip_prefix(crate::streamline::SUPPORT_RESULT))
     {
-        return format!("DLSS error {reason}.");
+        return if larp_overlay::russian() { format!("Ошибка DLSS: {reason}.") } else { format!("DLSS error {reason}.") };
     }
-    format!("Not there: {why}.")
+    if larp_overlay::russian() { format!("Недоступно: {why}.") } else { format!("Not there: {why}.") }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -317,14 +317,26 @@ fn unavailable_status(why: &str) -> String {
 pub fn status() -> String {
     if crate::xefg::presents() {
         let cap_note = match crate::xefg::capped() {
-            Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
+            Some((req, cap)) => if larp_overlay::russian() {
+                format!(" (запрошено {req}×, предел без Intel Arc: {cap}×)")
+            } else {
+                format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)")
+            },
             None => String::new(),
         };
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+                if larp_overlay::russian() {
+                    format!("Intel XeSS {version} {shown}× включён при запуске{cap_note}. Настройки применимы только без XeSS FG.")
+                } else {
+                    format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+                }
             }
-            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+            None => if larp_overlay::russian() {
+                format!("XeSS FG включён при запуске{cap_note}. Ожидание кадров. Настройки применимы только без XeSS FG.")
+            } else {
+                format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it.")
+            },
         };
     }
     let asked = asked();
@@ -332,7 +344,10 @@ pub fn status() -> String {
         return String::new();
     }
     if ASKED_GENERATOR.load(Relaxed) == 3 {
-        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
+        return larp_overlay::tr(
+            "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.",
+            "Генерация кадров XeSS недоступна. Установите libxess_fg.dll и libxell.dll и включите XeSS FG при запуске.",
+        ).to_owned();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
@@ -341,7 +356,7 @@ pub fn status() -> String {
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+        return larp_overlay::tr("Needs the layer's upscaler (DLSS or FSR) on.", "Включите апскейлер DLSS или FSR.").to_owned();
     }
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
@@ -349,12 +364,24 @@ pub fn status() -> String {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
-        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
+        if larp_overlay::russian() {
+            format!("FSR: {}× ({}).", count + 1, fsr_version())
+        } else {
+            format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
+        }
     } else {
-        format!("{}: taken at the title's next present.", generator.name())
+        if larp_overlay::russian() {
+            format!("{}: со следующего вывода кадра.", generator.name())
+        } else {
+            format!("{}: taken at the title's next present.", generator.name())
+        }
     };
     if asked > most {
-        said.push_str(&format!(" Its most is {}x.", most + 1));
+        said.push_str(&if larp_overlay::russian() {
+            format!(" Предел: {}×.", most + 1)
+        } else {
+            format!(" Its most is {}x.", most + 1)
+        });
     }
     said
 }
@@ -2282,18 +2309,30 @@ fn forget_streamline() {
 fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     let configured = asked.min(most) + 1;
     let mut said = match recent {
-        None => "DLSS: taken at the title's next present.".to_owned(),
-        Some(0) => format!("DLSS {configured}x configured, waiting for samples."),
+        None => larp_overlay::tr("DLSS: taken at the title's next present.", "DLSS: со следующего вывода кадра.").to_owned(),
+        Some(0) => if larp_overlay::russian() {
+            format!("DLSS {configured}×: ожидание данных.")
+        } else {
+            format!("DLSS {configured}x configured, waiting for samples.")
+        },
         Some(history) => {
             let counts = history.to_ne_bytes();
             let samples = counts.iter().filter(|&&n| n != 0).count();
             let shown: u32 = counts.into_iter().map(u32::from).sum();
             let average = f64::from(shown) / samples as f64;
-            format!("DLSS {configured}x configured, recent average {average:.1}x.")
+            if larp_overlay::russian() {
+                format!("DLSS: задано {configured}×, в среднем {average:.1}×.")
+            } else {
+                format!("DLSS {configured}x configured, recent average {average:.1}x.")
+            }
         }
     };
     if asked > most {
-        said.push_str(&format!(" {}x requested, cap {}x.", asked + 1, most + 1));
+        said.push_str(&if larp_overlay::russian() {
+            format!(" Запрошено {}×, предел {}×.", asked + 1, most + 1)
+        } else {
+            format!(" {}x requested, cap {}x.", asked + 1, most + 1)
+        });
     }
     said
 }

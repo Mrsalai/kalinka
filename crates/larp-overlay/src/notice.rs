@@ -201,7 +201,11 @@ fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warn
         let x = PAD + WIDTH - text::measure(&percent, TITLE);
         title_width = x - PAD - 10.0;
         layout.line(x, 25.0, percent, TITLE, Tone::Normal);
-        let counts = format!("{} of {} pipelines ready", count(ready), count(total));
+        let counts = if crate::russian() {
+            format!("Готово пайплайнов: {} из {}", count(ready), count(total))
+        } else {
+            format!("{} of {} pipelines ready", count(ready), count(total))
+        };
         paragraph(&mut layout, &counts, Tone::Muted, &mut y);
         layout.meter = Some((Rect::new(PAD, y + 10.0, WIDTH, 6.0), ready as f32 / total as f32));
         y += 16.0;
@@ -288,7 +292,8 @@ mod tests {
         }
         let normal = notice(Some((5_607, 18_204)));
         let layout = normal.layout(1280.0);
-        assert!(layout.lines.iter().any(|line| line.text == "5,607 of 18,204 pipelines ready"));
+        let counts = crate::tr("5,607 of 18,204 pipelines ready", "Готово пайплайнов: 5,607 из 18,204");
+        assert!(layout.lines.iter().any(|line| line.text == counts));
         assert!(layout.lines.iter().any(|line| line.text == "30%"));
         assert_eq!(count(u64::MAX), "18,446,744,073,709,551,615");
         for (ready, total) in [(u64::MAX - 1, u64::MAX), (u64::MAX, 1)] {

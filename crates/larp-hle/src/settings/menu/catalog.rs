@@ -1,4 +1,5 @@
 //! The rows in F10. The game definitions own the values and how they apply.
+use larp_overlay::tr;
 use std::borrow::Cow;
 
 use larp_game::settings::Setting;
@@ -22,11 +23,11 @@ impl Tab {
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Graphics => "Graphics",
-            Self::Display => "Display",
-            Self::Controls => "Controls",
-            Self::KeyBindings => "Key bindings",
-            Self::Advanced => "Advanced",
+            Self::Graphics => tr("Graphics", "Графика"),
+            Self::Display => tr("Display", "Экран"),
+            Self::Controls => tr("Controls", "Управление"),
+            Self::KeyBindings => tr("Key bindings", "Клавиши"),
+            Self::Advanced => tr("Advanced", "Дополнительно"),
         }
     }
 }
@@ -434,6 +435,9 @@ options! {
 }
 
 pub(super) fn words(key: &str) -> Words {
+    if larp_overlay::russian() && let Some((label, about)) = super::russian::setting(key) {
+        return Words { label, about };
+    }
     if let Some(e) = entry(key) {
         return e.words;
     }
@@ -445,24 +449,24 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
-        ("panel_position", "top-left") => "Top left",
-        ("panel_position", "top-right") => "Top right",
-        ("panel_position", "bottom-left") => "Bottom left",
-        ("panel_position", "bottom-right") => "Bottom right",
+        ("panel_position", "top-left") => tr("Top left", "Слева вверху"),
+        ("panel_position", "top-right") => tr("Top right", "Справа вверху"),
+        ("panel_position", "bottom-left") => tr("Bottom left", "Слева внизу"),
+        ("panel_position", "bottom-right") => tr("Bottom right", "Справа внизу"),
         ("upscaler", "off") => "TAAU",
         ("upscaler_sharpening", "1") => "1.0",
-        ("texture_detail", "1 level down") => "Half",
-        ("texture_detail", "2 levels down") => "Quarter",
+        ("texture_detail", "1 level down") => tr("Half", "Половина"),
+        ("texture_detail", "2 levels down") => tr("Quarter", "Четверть"),
         ("decoration_resolution_shift" | "lens_flares_screen_res_div_exponent", shift) => match shift {
-            "0" => "Full",
-            "1" => "Half",
-            "2" => "Quarter",
+            "0" => tr("Full", "Полное"),
+            "1" => tr("Half", "Половина"),
+            "2" => tr("Quarter", "Четверть"),
             "3" => "1/8",
             "4" => "1/16",
             _ => shift,
         },
         ("resolution", _) => return text.replace('x', "×").into(),
-        ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
+        ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} {}", tr("nits", "нит")).into(),
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
         (_, "dlss") => "DLSS",
         (_, "fsr") => "FSR",
@@ -470,26 +474,26 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "rcas") => "RCAS",
         (_, "cas") => "CAS",
         (_, "nis") => "NIS",
-        (_, "off") => "Off",
-        (_, "on") => "On",
+        (_, "off") => tr("Off", "Выкл."),
+        (_, "on") => tr("On", "Вкл."),
         (_, "boost") => "Boost",
-        (_, "full") => "Full",
-        (_, "native") => "Native",
-        (_, "ultra quality") => "Ultra quality",
-        (_, "quality") => "Quality",
-        (_, "balanced") => "Balanced",
-        (_, "performance") => "Performance",
-        (_, "ultra performance") => "Ultra performance",
-        (_, "borderless") => "Borderless",
-        (_, "windowed") => "Windowed",
-        (_, "linear") => "Linear",
-        (_, "quadratic") => "Quadratic",
-        (_, "auto") => "Auto",
-        (_, "always") => "Always",
-        (_, "low") => "Low",
-        (_, "medium") => "Medium",
-        (_, "high") => "High",
-        (_, "ultra") => "Ultra",
+        (_, "full") => tr("Full", "Полное"),
+        (_, "native") => tr("Native", "Нативное"),
+        (_, "ultra quality") => tr("Ultra quality", "Ультракачество"),
+        (_, "quality") => tr("Quality", "Качество"),
+        (_, "balanced") => tr("Balanced", "Баланс"),
+        (_, "performance") => tr("Performance", "Производительность"),
+        (_, "ultra performance") => tr("Ultra performance", "Макс. произв."),
+        (_, "borderless") => tr("Borderless", "Без рамки"),
+        (_, "windowed") => tr("Windowed", "В окне"),
+        (_, "linear") => tr("Linear", "Линейный"),
+        (_, "quadratic") => tr("Quadratic", "Квадратичный"),
+        (_, "auto") => tr("Auto", "Авто"),
+        (_, "always") => tr("Always", "Всегда"),
+        (_, "low") => tr("Low", "Низкое"),
+        (_, "medium") => tr("Medium", "Среднее"),
+        (_, "high") => tr("High", "Высокое"),
+        (_, "ultra") => tr("Ultra", "Ультра"),
         _ => text,
     })
 }
@@ -523,6 +527,27 @@ pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
 mod tests {
     use super::*;
     use super::super::controls;
+
+    #[test]
+    fn russian_catalog_covers_the_menu() {
+        use super::super::russian;
+        for tab in Tab::ALL {
+            let mut labels = std::collections::HashSet::new();
+            for group in groups(tab) {
+                for &item in group.items {
+                    let copy = match item {
+                        Item::Option(key) => russian::setting(key),
+                        Item::Control(Id::Bind(i)) => russian::binding(mnk::CONTROLS[i].key),
+                        Item::Control(_) => continue,
+                    };
+                    let (label, about) = copy.unwrap_or_else(|| panic!("missing Russian text for {item:?}"));
+                    assert!(labels.insert(label), "{label}");
+                    assert!((1..=34).contains(&label.chars().count()), "{label}");
+                    assert!((1..=200).contains(&about.chars().count()), "{about}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_setting_and_control_appears_once_with_short_distinct_copy() {

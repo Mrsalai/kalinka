@@ -1,5 +1,6 @@
 //! Mouse, keyboard and key binding rows stored in bindings.ini.
 
+use larp_overlay::tr;
 use std::path::PathBuf;
 
 use larp_overlay::settings::Control;
@@ -57,34 +58,34 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
     use Field::*;
     match id {
         Id::AimSensitivity => (
-            "Aim sensitivity",
-            "The [ and ] keys also change this while you play.",
+            tr("Aim sensitivity", "Чувствительность прицела"),
+            tr("The [ and ] keys also change this while you play.", "Во время игры чувствительность также меняется клавишами [ и ]."),
             Slider {
                 steps: AIM_SENS_STEPS, decimals: 4, default: 0.0015,
                 get: mnk::aim_sensitivity, set: mnk::set_aim_sensitivity,
             },
         ),
         Id::StickSensitivity => (
-            "Weapon wheel sensitivity",
-            "Mouse speed in the weapon wheel and while the mouse moves the right stick.",
+            tr("Weapon wheel sensitivity", "Чувствительность колеса оружия"),
+            tr("Mouse speed in the weapon wheel and while the mouse moves the right stick.", "Скорость мыши в колесе оружия и при имитации правого стика."),
             Slider {
                 steps: STICK_SENS_STEPS, decimals: 3, default: 0.135,
                 get: mnk::stick_sensitivity, set: mnk::set_stick_sensitivity,
             },
         ),
         Id::InvertY => (
-            "Invert Y axis",
-            "Moving the mouse up looks down.",
+            tr("Invert Y axis", "Инверсия оси Y"),
+            tr("Moving the mouse up looks down.", "Движение мыши вверх опускает камеру."),
             Switch { default: false, get: mnk::invert_y, set: mnk::set_invert_y },
         ),
         Id::WheelWeaponSwitch => (
-            "Scroll wheel switches weapons",
-            "Also changes items inside the weapon wheel. Requires Extra PC keys.",
+            tr("Scroll wheel switches weapons", "Смена оружия колёсиком"),
+            tr("Also changes items inside the weapon wheel. Requires Extra PC keys.", "Также переключает предметы в колесе оружия. Нужны дополнительные клавиши ПК."),
             Switch { default: true, get: mnk::wheel_weapon_switch_enabled, set: mnk::set_wheel_weapon_switch_enabled },
         ),
         Id::SprintMode => (
-            "Sprint input",
-            "How the optional Auto-sprint key works while you move. Match your controller layout in the game.",
+            tr("Sprint input", "Режим спринта"),
+            tr("How the optional Auto-sprint key works while you move. Match your controller layout in the game.", "Как работает клавиша автоспринта при движении. Выберите режим с учётом раскладки геймпада в игре."),
             Stepper {
                 names: &["Tap", "Hold A", "Click", "Hold"],
                 default: mnk::SprintMode::default() as usize,
@@ -93,18 +94,18 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             },
         ),
         Id::NativeActions => (
-            "Extra PC keys",
-            "Separate keys for actions that share one controller button, such as headlights, diving and quick throw.",
+            tr("Extra PC keys", "Дополнительные клавиши ПК"),
+            tr("Separate keys for actions that share one controller button, such as headlights, diving and quick throw.", "Отдельные клавиши для действий на одной кнопке геймпада, в том числе для фар, ныряния и быстрого броска."),
             Switch { default: true, get: mnk::native_actions_enabled, set: mnk::set_native_actions_enabled },
         ),
         Id::AutoPadLayout => (
-            "Match controller layout",
-            "Keeps on-foot controls in step with the controller layout chosen in the game.",
+            tr("Match controller layout", "Учитывать раскладку геймпада"),
+            tr("Keeps on-foot controls in step with the controller layout chosen in the game.", "Согласует управление пешком с выбранной в игре раскладкой геймпада."),
             Switch { default: true, get: mnk::auto_pad_layout_enabled, set: mnk::set_auto_pad_layout },
         ),
         Id::PromptStyle => (
-            "Button icons",
-            "Which button icons the game shows.",
+            tr("Button icons", "Значки кнопок"),
+            tr("Which button icons the game shows.", "Какие значки кнопок отображаются в игре."),
             Stepper {
                 names: &["Auto", "Keys", "Xbox", "PlayStation"],
                 default: mnk::PromptMode::default() as usize,
@@ -113,14 +114,13 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             },
         ),
         Id::KeyboardDriving => (
-            "Keyboard vehicle controls",
-            "PC-style controls for driving and flying. Press F5 to temporarily use on-foot controls.",
+            tr("Keyboard vehicle controls", "Транспорт с клавиатуры"),
+            tr("PC-style controls for driving and flying. Press F5 to temporarily use on-foot controls.", "Управление наземным и воздушным транспортом как на ПК. F5 временно включает управление пешком."),
             Switch { default: true, get: mnk::keyboard_driving_setting, set: mnk::set_keyboard_driving },
         ),
         Id::VehicleAutoCenter => (
-            "Camera auto-center",
-            "When the vehicle camera moves back behind you. Auto waits 1.5 seconds after you move the mouse. \
-             Once active, press F8 to switch modes.",
+            tr("Camera auto-center", "Автоцентрирование камеры"),
+            tr("When the vehicle camera moves back behind you. Auto waits 1.5 seconds after you move the mouse. Once active, press F8 to switch modes.", "Когда камера возвращается за транспорт. В режиме «Авто» это происходит через 1,5 с после движения мыши. После активации переключайте режимы по F8."),
             Stepper {
                 names: &["Off", "Auto", "Original"],
                 default: AutoCenterMode::default() as usize,
@@ -130,18 +130,21 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
         ),
         Id::Bind(i) => {
             let meta = mnk::CONTROLS.get(i);
-            let (label, about) = meta.map_or(("Key binding", "This action is unavailable."), binding_words);
+            let (label, about) = meta.map_or((tr("Key binding", "Клавиша"), tr("This action is unavailable.", "Действие недоступно.")), binding_words);
             (label, about, Key(meta))
         }
         Id::ResetDefaults => (
-            "Reset mouse and keyboard",
-            "Restores every mouse and keyboard setting and every key binding.",
+            tr("Reset mouse and keyboard", "Сбросить мышь и клавиатуру"),
+            tr("Restores every mouse and keyboard setting and every key binding.", "Восстанавливает все настройки мыши и клавиатуры и назначения клавиш."),
             Reset,
         ),
     }
 }
 
 fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
+    if larp_overlay::russian() && let Some(words) = super::russian::binding(meta.key) {
+        return words;
+    }
     macro_rules! help {
         ($($about:literal)?) => { concat!($($about, " ",)? "Click the key, then press the new one. Esc cancels.") };
     }
@@ -194,13 +197,33 @@ pub(super) fn words(id: Id) -> (&'static str, &'static str) {
     (label, about)
 }
 
+fn display(text: &str) -> &str {
+    if !larp_overlay::russian() {
+        return text;
+    }
+    match text {
+        "On" => "Вкл.",
+        "Off" => "Выкл.",
+        "Auto" => "Авто",
+        "Keys" => "Клавиши",
+        "Original" => "Как в игре",
+        "Tap" => "Нажатия A",
+        "Hold A" => "Удержание A",
+        "Click" => "Нажатие LS",
+        "Hold" => "Удержание LS",
+        "(off)" => "Выкл.",
+        "(unbound)" => "Не назначено",
+        _ => text,
+    }
+}
+
 pub(super) fn fixed(id: Id) -> Option<(&'static str, &'static str)> {
     if id != Id::PromptStyle {
         return None;
     }
     let mode = mnk::PromptMode::from_env()?;
     let Field::Stepper { names, .. } = entry(id).2 else { return None };
-    Some(("LARP_PROMPTS", names[mode as usize]))
+    Some(("LARP_PROMPTS", display(names[mode as usize])))
 }
 
 fn nearest(steps: &[f32], value: f32) -> usize {
@@ -244,17 +267,17 @@ pub(super) fn control(id: Id, shown: Option<usize>, listening: bool) -> Control 
         Field::Switch { get, .. } => Control::Switch(shown.map_or_else(get, |i| i != 0)),
         Field::Stepper { names, get, .. } => {
             let index = shown.unwrap_or_else(get).min(names.len() - 1);
-            Control::Stepper { value: names[index].to_owned(), index, count: names.len() }
+            Control::Stepper { value: display(names[index]).to_owned(), index, count: names.len() }
         }
         Field::Key(meta) => {
             let text = if listening {
-                "Press a key".to_owned()
+                tr("Press a key", "Нажмите клавишу").to_owned()
             } else {
-                meta.map_or_else(String::new, |m| mnk::format_binding(m.key))
+                meta.map_or_else(String::new, |m| display(&mnk::format_binding(m.key)).to_owned())
             };
             Control::Key { text, listening }
         }
-        Field::Reset => Control::Button("Reset".to_owned()),
+        Field::Reset => Control::Button(tr("Reset", "Сбросить").to_owned()),
     }
 }
 
@@ -265,9 +288,9 @@ fn default_key(meta: &mnk::ControlMeta) -> &'static str {
 pub(super) fn default_text(id: Id) -> String {
     match entry(id).2 {
         Field::Slider { default, decimals, .. } => format!("{default:.decimals$}"),
-        Field::Switch { default, .. } => if default { "On" } else { "Off" }.to_owned(),
-        Field::Stepper { default, names, .. } => names[default].to_owned(),
-        Field::Key(Some(meta)) => default_key(meta).to_owned(),
+        Field::Switch { default, .. } => display(if default { "On" } else { "Off" }).to_owned(),
+        Field::Stepper { default, names, .. } => display(names[default]).to_owned(),
+        Field::Key(Some(meta)) => display(default_key(meta)).to_owned(),
         Field::Key(None) | Field::Reset => String::new(),
     }
 }
@@ -298,12 +321,12 @@ pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
 }
 
 pub(super) fn active() -> Result<(), &'static str> {
-    mnk::enabled().then_some(()).ok_or("Keyboard and mouse controls are off.")
+    mnk::enabled().then_some(()).ok_or(tr("Keyboard and mouse controls are off.", "Управление с клавиатуры и мыши выключено."))
 }
 
 fn save(id: Id, edit: impl FnOnce() -> Save) -> Result<(), String> {
     if fixed(id).is_some() {
-        return Err("The environment fixes this value.".into());
+        return Err(tr("The environment fixes this value.", "Значение задано переменной окружения.").into());
     }
     if let Err(reason) = active() {
         tracing::warn!(?id, reason, "mouse and keyboard controls unavailable");
@@ -311,7 +334,7 @@ fn save(id: Id, edit: impl FnOnce() -> Save) -> Result<(), String> {
     }
     edit().map(|_| ()).map_err(|error| {
         tracing::warn!(?id, %error, file = ?mnk::bindings_path(), "could not save mouse and keyboard controls");
-        "Could not save the change to bindings.ini.".to_owned()
+        tr("Could not save the change to bindings.ini.", "Не удалось сохранить изменения в bindings.ini.").to_owned()
     })
 }
 

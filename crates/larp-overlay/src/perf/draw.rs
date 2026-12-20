@@ -73,7 +73,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
     let real = real.map(digits);
     let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure("real FPS", label)
+        measure(value, number) + 5.0 + measure(crate::tr("real FPS", "FPS без FG"), label)
     });
     let available = r.width - 8.0 - side.max(measure("FPS", units));
     let displayed = digits(displayed);
@@ -85,7 +85,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
         // Both runs share the baseline of the lower line in the mock.
         let base = r.bottom() - 6.0;
         let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
+        c.text(Point::new(x + advance + 5.0, base), crate::tr("real FPS", "FPS без FG"), label, t.muted);
     } else {
         left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
     }
@@ -100,7 +100,7 @@ pub(super) fn low(ms: f32) -> String {
 }
 
 fn badge(fg: &FrameGeneration) -> String {
-    let backend = if fg.backend.is_empty() { "Frame gen" } else { &fg.backend };
+    let backend = if fg.backend.is_empty() { crate::tr("Frame gen", "Ген. кадров") } else { &fg.backend };
     let ratio = fg.ratio;
     let nearest = ratio.round();
     if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
@@ -120,13 +120,13 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
     if let Some(([w, h], [ow, oh])) = render {
         let from = fit(&format!("{w}×{h}"), VALUE, (end - r.x) * 0.5);
         let x = left(c, r.x, y, &from, VALUE, t.fg);
-        left(c, x, y, &fit(&format!(" to {ow}×{oh}"), LABEL, end - x), LABEL, t.muted);
+        left(c, x, y, &fit(&format!(" {} {ow}×{oh}", crate::tr("to", "→")), LABEL, end - x), LABEL, t.muted);
     }
 }
 
 fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
-    let labels = ["1% low", "0.1% low", "Longest, last minute"];
-    let figures = [low(lows.one_percent_ms), low(lows.tenth_percent_ms), format!("{:.1} ms", lows.longest_ms)];
+    let labels = ["1% low", "0.1% low", crate::tr("Longest, last minute", "Макс. за минуту")];
+    let figures = [low(lows.one_percent_ms), low(lows.tenth_percent_ms), format!("{:.1} {}", lows.longest_ms, crate::tr("ms", "мс"))];
     let widths = labels.map(|s| measure(s, LABEL));
     let gap = (r.width - widths.iter().sum::<f32>()) / 2.0;
     let style = TextStyle::new(Face::Bold, 16.0);
@@ -143,7 +143,16 @@ fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
     let y = r.y + ROW / 2.0;
     left(c, r.x, y, "VRAM", LABEL, t.muted);
     let target = vram.target.filter(|&n| n > 0).unwrap_or(vram.budget);
-    let of = if target > 0 { format!(" of {:.1} GB", gb(target)) } else { " GB".into() };
+    let of = if target > 0 { format!(" {} {:.1} {}", crate::tr(
+        "of",
+        "из",
+    ), gb(target), crate::tr(
+        "GB",
+        "ГБ",
+    )) } else { crate::tr(
+        " GB",
+        " ГБ",
+    ).into() };
     let end = right(c, r.right(), y, &of, LABEL, t.muted);
     let colour = if target > 0 && vram.used > target { t.warn } else { t.fg };
     right(c, end, y, &format!("{:.1}", gb(vram.used)), VALUE, colour);
@@ -197,6 +206,6 @@ mod tests {
         assert_eq!(badge_for("FSR", 3.0), "FSR 3x");
         assert_eq!(badge_for("DLSS", 3.99), "DLSS 4x");
         assert_eq!(badge_for("XeSS", 1.6), "XeSS 1.6x");
-        assert_eq!(badge_for("", 2.0), "Frame gen 2x");
+        assert_eq!(badge_for("", 2.0), crate::tr("Frame gen 2x", "Ген. кадров 2x"));
     }
 }

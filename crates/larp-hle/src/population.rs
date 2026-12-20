@@ -138,7 +138,7 @@ impl PopulationState {
         if self.is_crowd_hooked() {
             String::new()
         } else {
-            "Crowd density hooks are unavailable for this build.".to_owned()
+            larp_overlay::tr("Crowd density hooks are unavailable for this build.", "В этой сборке нельзя менять плотность толпы.").to_owned()
         }
     }
 
@@ -146,7 +146,7 @@ impl PopulationState {
         if self.is_traffic_hooked() {
             String::new()
         } else {
-            "Traffic density hooks are unavailable for this build.".to_owned()
+            larp_overlay::tr("Traffic density hooks are unavailable for this build.", "В этой сборке нельзя менять плотность трафика.").to_owned()
         }
     }
 }
