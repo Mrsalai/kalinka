@@ -83,7 +83,19 @@ fn auto_sharpen_strength(scale: f64) -> f64 {
 }
 
 fn current_scale() -> f64 {
-    f64::from(f32::from_bits(SHARP_SCALE.load(Ordering::Relaxed)))
+    stored_scale(&SHARP_SCALE)
+}
+
+fn stored_scale(cell: &AtomicU32) -> f64 {
+    f64::from(f32::from_bits(cell.load(Ordering::Relaxed)))
+}
+
+/// Keeps the scale of the upscaler mode just applied. An option without a
+/// value (`None`) leaves the previous scale in place.
+fn remember_scale(cell: &AtomicU32, value: Option<f64>) {
+    if let Some(scale) = value {
+        cell.store((scale as f32).to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// `off`, a number from 0 to 1, or `auto` (`-1.0`: follows the upscaler scale).
@@ -108,6 +120,11 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
 }
 
 impl Opt {
+    /// An option with nothing read yet: no file, title or environment value.
+    fn new(def: &'static Setting) -> Self {
+        Self { def, wanted: None, running: None, queued: None, title: None, env: None }
+    }
+
     /// The number this run writes, if any. `LARP_SHARPENING=auto` is reported
     /// as the strength it works out to at the current upscaler scale.
     fn written(&self) -> Option<f64> {
@@ -419,9 +436,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => {
-            if let Some(scale) = value {
-                SHARP_SCALE.store((scale as f32).to_bits(), Ordering::Relaxed);
-            }
+            remember_scale(&SHARP_SCALE, value);
             larp_gpu::dlss::ask_scale(value);
             if AUTO_SHARPEN.load(Ordering::Relaxed) {
                 larp_gpu::sharpen::ask(auto_sharpen_strength(current_scale()));
@@ -649,14 +664,7 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
 /// precedence through `Opt::written` on both startup paths.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = definitions()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
-        })
+        .map(|def| Opt { env: env(def), ..Opt::new(def) })
         .collect();
     for line in file.strays() {
         tracing::warn!(
@@ -1839,18 +1847,26 @@ mod tests {
         assert_eq!(super::parse_sharpening_env("auto2"), None);
         assert_eq!(super::parse_sharpening_env("-1"), None);
         // `auto` becomes the strength for the current scale (DLSS Quality
-        // until the scale option is applied).
+        // until the scale option is applied). The scale is kept as f32, so
+        // 2/3 reads back as 0.6666667 and the strength as 0.49999997.
         let def = SETTINGS.iter().find(|d| d.target == Target::Sharpening).unwrap();
-        let opt = super::Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: Some(("auto".to_owned(), -1.0)),
-        };
+        let opt = super::Opt { env: Some(("auto".to_owned(), -1.0)), ..super::Opt::new(def) };
         assert_eq!(opt.raw_written(), Some(-1.0));
-        assert!((opt.written().unwrap() - 0.5).abs() < 1e-9, "{:?}", opt.written());
+        assert!((opt.written().unwrap() - 0.5).abs() < 1e-6, "{:?}", opt.written());
+    }
+
+    #[test]
+    fn upscaler_scale_without_a_value_keeps_the_previous_scale() {
+        use std::sync::atomic::AtomicU32;
+        let cell = AtomicU32::new((2.0f32 / 3.0).to_bits());
+        super::remember_scale(&cell, None);
+        assert_eq!(super::stored_scale(&cell), f64::from(2.0f32 / 3.0), "None keeps Quality");
+        super::remember_scale(&cell, Some(0.58));
+        assert_eq!(super::stored_scale(&cell), f64::from(0.58f32), "a value replaces it");
+        super::remember_scale(&cell, None);
+        assert_eq!(super::stored_scale(&cell), f64::from(0.58f32), "None keeps Balanced");
+        let strength = super::auto_sharpen_strength(super::stored_scale(&cell));
+        assert!((strength - 0.591).abs() < 1e-6, "{strength}");
     }
 
     #[test]
