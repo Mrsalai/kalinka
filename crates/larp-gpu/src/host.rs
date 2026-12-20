@@ -9153,6 +9153,58 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Outcome of scanning `LINE` for a pending [`crate::list::ValueWait`].
+enum LateWaitScan {
+    Met([u64; 2], Option<bool>),
+    Unsure,
+    Unmet,
+}
+
+/// Scans `LINE` (in-hand and in-flight writes) for a value wait without
+/// settling the host or updating stats.
+fn scan_line_for_wait(wait: &crate::list::ValueWait) -> LateWaitScan {
+    let (address, bytes) = wait.place();
+    let line = line();
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return LateWaitScan::Unmet;
+    }
+    let mut unsure = touches(&line.written, address, address + bytes);
+    // (With the relay: first the writes of flights being landed, which
+    // the card has run.)
+    // A write of a flight in the air counts from its own mark: the value
+    // of the flight's host queue fence signalled behind the list that
+    // holds it, which is the flight's own fence unless that list ends
+    // at the write.
+    let mut flight = None;
+    let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Run(f) => {
+            flight = Some((f.queue, f.fence));
+            None
+        }
+        Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
+        Late::Signal(..) => None,
+    }));
+    for (by, at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
+        }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    let mut after = [0; 2];
+                    let marked = by.map(|(queue, fence, mark)| {
+                        after[queue] = if mark == 0 { fence } else { mark.min(fence) };
+                        mark != 0 && mark < fence
+                    });
+                    return LateWaitScan::Met(after, marked);
+                }
+            }
+            _ => unsure = true,
+        }
+    }
+    if unsure { LateWaitScan::Unsure } else { LateWaitScan::Unmet }
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -9165,53 +9217,37 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
-    let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return None;
+    match scan_line_for_wait(wait) {
+        LateWaitScan::Met(after, marked) => {
+            record_late_met(marked);
+            Some(after)
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed, which
-        // the card has run.)
-        // A write of a flight in the air counts from its own mark: the value
-        // of the flight's host queue fence signalled behind the list that
-        // holds it, which is the flight's own fence unless that list ends
-        // at the write.
-        let mut flight = None;
-        let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Run(f) => {
-                flight = Some((f.queue, f.fence));
-                None
-            }
-            Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
-            Late::Signal(..) => None,
-        }));
-        for (by, at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        let mut after = [0; 2];
-                        if let Some((queue, fence, mark)) = by {
-                            after[queue] = if mark == 0 { fence } else { mark.min(fence) };
-                            crate::queues::met_at(mark != 0 && mark < fence);
-                        }
-                        return Some(after);
-                    }
-                }
-                _ => unsure = true,
-            }
+        LateWaitScan::Unsure => {
+            settle_now(WHY_VALUE);
+            wait.met().then_some([0; 2])
         }
-        if !unsure {
-            return None;
-        }
+        LateWaitScan::Unmet => None,
     }
-    settle_now(WHY_VALUE);
-    wait.met().then_some([0; 2])
+}
+
+/// Records the stats of a value wait met via [`late_met_peek`] once it is
+/// actually consumed.
+pub(crate) fn record_late_met(marked: Option<bool>) {
+    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+    if let Some(m) = marked {
+        crate::queues::met_at(m);
+    }
+}
+
+/// Side-effect-free probe equivalent to [`late_met`] for lookahead coalescing:
+/// never settles the host or updates counters, and returns `None` whenever the
+/// write is unsure. Returns `(after, marked)` where `marked` indicates whether
+/// a per-list fence mark satisfied the wait earlier than the flight's tail.
+pub(crate) fn late_met_peek(wait: &crate::list::ValueWait) -> Option<([u64; 2], Option<bool>)> {
+    match scan_line_for_wait(wait) {
+        LateWaitScan::Met(after, marked) => Some((after, marked)),
+        LateWaitScan::Unsure | LateWaitScan::Unmet => None,
+    }
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
@@ -13131,6 +13167,14 @@ impl Host {
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
+    }
+
+    /// Latest fence value completed by the card on host queue `of`, or `None`
+    /// if the device has been removed (`GetCompletedValue() == u64::MAX`).
+    pub(crate) fn completed_fence(&self, of: usize) -> Option<u64> {
+        // SAFETY: a plain query.
+        let v = unsafe { self.fences[of].GetCompletedValue() };
+        (v != u64::MAX).then_some(v)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
