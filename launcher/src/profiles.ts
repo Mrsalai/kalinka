@@ -63,7 +63,9 @@ function showProfileEditor(kind: 'create' | 'rename'): void {
   form.dataset.kind = kind
   input.setAttribute('aria-label', kind === 'rename' ? t('Rename profile') : t('New profile'))
   form.hidden = false
-  input.value = kind === 'rename' ? profileLabel(state.config.activeProfile) : ''
+  // Prefill the stored name, not its localized label: submitting unchanged
+  // must not rename "Profile 1" to the label shown in another language.
+  input.value = kind === 'rename' ? state.config.activeProfile : ''
   input.focus()
   input.select()
 }
