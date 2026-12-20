@@ -174,7 +174,8 @@ test('leaving Pro from the console row gives back the values chosen before Pro a
     app.undoGraphicsPreset()
     assert.equal(app.activeConsoleProfile(), 'ps5-pro')
     app.applyConsoleProfile(id)
-    for (const [key, value] of Object.entries(before)) assert.equal(app.settingValue(key), value, key)
+    // Given back once: a later way back to Pro does not reuse them.
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
   }
 })
 

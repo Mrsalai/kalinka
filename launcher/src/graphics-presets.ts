@@ -206,9 +206,8 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
   views.refreshSettingsViewPreservingFocus()
 }
 
-// The saved values the console row's Pro replaced, given back when the row leaves Pro.
-// Kept after that: Undo can return to Pro without the row, and leaving it again gives
-// the same values back. Only keys still at their Pro value use it.
+// The saved values the console row's Pro replaced, given back once when the row leaves Pro.
+// Only keys still at their Pro value use them.
 let beforePro: { profile: string; dataDir: string; settings: Values } | undefined
 
 export function applyConsoleProfile(id: string): void {
@@ -224,6 +223,8 @@ export function applyConsoleProfile(id: string): void {
       const value = beforePro.settings[key]
       if (value && value !== 'default') edit.settings[key] = value
     }
+    // Once: no control returns to Pro after the row leaves it, so later values would be stale.
+    beforePro = undefined
   }
   applyWithUndo(edit, t('Console profile'))
   // After the edit, which may have forked the Default profile.
