@@ -15,13 +15,15 @@ pub(super) enum Tab {
     Controls,
     KeyBindings,
     Advanced,
+    Interface,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 5] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced];
+    pub(super) const ALL: [Tab; 6] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced, Self::Interface];
 
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Interface => "Interface",
             Self::Graphics => "Graphics",
             Self::Display => "Display",
             Self::Controls => "Controls",
@@ -51,7 +53,8 @@ const fn group(title: &'static str, items: &'static [Item]) -> Group {
 pub(super) fn groups(tab: Tab) -> &'static [Group] {
     match tab {
         Tab::Graphics => &[IMAGE, SMOOTHNESS, DETAIL, EFFECTS, EXPERIMENTAL],
-        Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
+        Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA],
+        Tab::Interface => &[OVERLAYS],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
@@ -264,6 +267,11 @@ options! {
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("Overlays") {
+        "language" => row("Language", "Display language for F10 and overlay panels."),
+        "panel_opacity" => row("F9 background opacity", "Set F9 opacity or inherit shared overlay opacity."),
+        "menu_opacity" => row("F10 background opacity", "Set F10 opacity or inherit shared overlay opacity."),
+        "hud_colour" => row("Accent colour", "Set the accent colour for F9 and F10."),
+        "perf_overlay" => row("Performance overlay", "Press F9 to cycle overlay modes."),
         "panel_scale" => row("Performance overlay size",
             "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_position" => row("Performance overlay position",
@@ -434,13 +442,69 @@ options! {
 }
 
 pub(super) fn words(key: &str) -> Words {
-    if let Some(e) = entry(key) {
-        return e.words;
+    let english = if let Some(e) = entry(key) {
+        e.words
+    } else {
+        match definitions().find(|s| s.key == key) {
+            Some(s) => Words { label: s.label, about: s.about },
+            None => Words { label: "", about: "" },
+        }
+    };
+    if larp_core::i18n::language() == "en" { return english; }
+    let alias = match key {
+        "lod_scale" => Some("object_detail_distance"),
+        "tex_lod_scale_global" => Some("texture_distance_all"),
+        "tex_lod_scale_mat_high" => Some("texture_distance_high_mat"),
+        "tex_lod_scale_mat_med" => Some("texture_distance_medium_mat"),
+        "tex_lod_scale_mat_low" => Some("texture_distance_low_mat"),
+        "tex_lod_scale_buildings" => Some("texture_distance_buildings"),
+        "tex_lod_scale_objects" => Some("texture_distance_objects"),
+        "tex_lod_scale_hd" => Some("texture_distance_hd_models"),
+        "tex_lod_scale_orphan_hd" => Some("texture_distance_lone_hd"),
+        "tex_lod_scale_lod" => Some("texture_distance_distant"),
+        "tex_lod_scale_slod1" => Some("texture_distance_far_1"),
+        "tex_lod_scale_slod2" => Some("texture_distance_far_2"),
+        "tex_lod_scale_slod3" => Some("texture_distance_far_3"),
+        "tex_lod_scale_slod4" => Some("texture_distance_far_4"),
+        "vehicle_max_texture_quality" => Some("vehicle_texture_limit"),
+        "ped_max_texture_quality" => Some("people_texture_limit"),
+        "ped_prop_max_texture_quality" => Some("people_props_texture_limit"),
+        "weapon_max_texture_quality" => Some("weapon_texture_limit"),
+        "max_tex_upgrades_per_frame" => Some("texture_upgrades_a_frame"),
+        "decoration_resolution_shift" => Some("decoration_texture_shift"),
+        "manual_mip_bias" => Some("texture_level_bias"),
+        _ => None,
+    };
+    let find = |part: &str| {
+        let lookup_key = |k: &str| {
+            let setting = format!("setting.{k}.{part}");
+            let legacy = format!("vsetting.{k}.{part}");
+            larp_core::i18n::lookup(&setting).or_else(|| larp_core::i18n::lookup(&legacy))
+        };
+        lookup_key(key).or_else(|| alias.and_then(lookup_key))
+    };
+    Words {
+        label: find("label").unwrap_or(english.label),
+        about: find("about").unwrap_or(english.about),
     }
-    match definitions().find(|s| s.key == key) {
-        Some(s) => Words { label: s.label, about: s.about },
-        None => Words { label: "", about: "" },
-    }
+}
+
+pub(super) fn display_choice(key: &str, text: &'static str) -> Cow<'static, str> {
+    use larp_core::i18n::{language_name, lookup, auto_language_name, text as tr};
+    let prefix = match key {
+        "language" => return language_name(text).map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(format!("{} ({})", tr("menu.choice.auto"), auto_language_name()))),
+        "perf_overlay" if text != "off" => "vmenu.perf",
+        "panel_position" | "hud_colour" => "vmenu.hud",
+        "perf_alerts" if text == "always" => "vmenu.choice",
+        "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts" => "menu.choice",
+        _ if matches!(text, "on" | "off")
+            && crate::settings::panels::EXTRA.iter().any(|def| def.key == key) => "menu.choice",
+        _ => return choice(key, text),
+    };
+    lookup(&format!("{prefix}.{}", text.replace('-', "_")))
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| choice(key, text))
 }
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {

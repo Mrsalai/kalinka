@@ -61,7 +61,7 @@ pub(super) fn facts(s: &State, key: &str) -> Vec<(String, String)> {
 
 /// Auto with the generator it resolves to in this session.
 pub(super) fn auto_label(live: &Live) -> String {
-    format!("Auto ({})", live.auto.map_or("none", Backend::name))
+    larp_core::i18n::format("dyn.auto", &[&live.auto.map_or_else(|| if larp_core::i18n::language() == "en" { "none" } else { larp_core::i18n::ui("None") }, Backend::name)])
 }
 
 /// The generator's row stands on Auto.
@@ -137,9 +137,9 @@ fn multiplier(live: &Live, c: Choice) -> Report {
         let then = match live.of(next) {
             // A restart alone does not bring it, so do not promise it.
             Err(why) if !why.restart() => reason(next, why),
-            _ => format!("{} then takes over.", next.name()),
+            _ => larp_core::i18n::format("dyn.then", &[&next.name()]),
         };
-        report.notice = Some(format!("{} is used until you restart the game. {then}", backend.name()));
+        report.notice = Some(larp_core::i18n::format("dyn.until", &[&backend.name(), &then]));
     }
     report
 }
@@ -152,18 +152,18 @@ fn limit(live: &Live, c: Choice) -> Report {
         return Report::default();
     }
     let why = match (backend, live.dlss_stack) {
-        (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
-        (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
+        (Backend::Fsr, _) => larp_core::i18n::format("dyn.fsr", &[&most]),
+        (Backend::Xess, _) => larp_core::i18n::format("dyn.gpu", &[&"XeSS", &most]),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
         }
-        (Backend::Dlss, DlssStack::Int8) => format!("DLSS INT8 supports up to {most}x on this GPU."),
-        (Backend::Dlss, _) => format!("DLSS supports up to {most}x on this GPU and driver."),
+        (Backend::Dlss, DlssStack::Int8) => larp_core::i18n::format("dyn.gpu", &[&"DLSS INT8", &most]),
+        (Backend::Dlss, _) => larp_core::i18n::format("dyn.dlss", &[&most]),
     };
-    let runs = if live.running == Some((backend, most)) { "Active" } else { "Runs" };
+    let runs = if live.running == Some((backend, most)) { "dyn.active" } else { "dyn.runs" };
     Report {
-        tag: Some(format!("{most}x maximum")),
-        notice: Some(format!("{runs} at {most}x. {why}")),
+        tag: Some(larp_core::i18n::format("dyn.max", &[&most])),
+        notice: Some(larp_core::i18n::format(runs, &[&most, &larp_core::i18n::ui(&why)])),
         ..Report::default()
     }
 }
@@ -181,20 +181,17 @@ fn none(live: &Live) -> Report {
 fn reason(backend: Backend, why: Blocked) -> String {
     let name = backend.name();
     match why {
-        Blocked::Startup => format!("{name} loads only when the game starts. Restart the game to use it."),
-        Blocked::XessChosen => format!("XeSS was chosen when the game started. Restart the game to use {name}."),
-        Blocked::NeedsUnlock => format!(
-            "{name} was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS \
-             INT8 in the launcher, then restart the game."
-        ),
+        Blocked::Startup => larp_core::i18n::format("dyn.start", &[&name]),
+        Blocked::XessChosen => larp_core::i18n::format("dyn.xess", &[&name]),
+        Blocked::NeedsUnlock => larp_core::i18n::format("dyn.unlock", &[&name]),
         Blocked::NotInstalled => {
-            format!("{name} frame generation is not installed. Install it under System in the launcher, then restart the game.")
+            larp_core::i18n::format("dyn.install", &[&name])
         }
-        Blocked::RequiresNvidia => format!("{name} needs an NVIDIA RTX GPU."),
-        Blocked::Stopped => format!("{name} stopped after repeated errors. Restart the game to try it again."),
-        Blocked::NoUpscaler => "Turn on DLSS, FSR or XeSS upscaling, then restart the game.".into(),
-        Blocked::GameBuild => "Frame generation does not support this game build.".into(),
-        Blocked::Unsupported(advice) => advice.into(),
+        Blocked::RequiresNvidia => larp_core::i18n::format("dyn.rtx", &[&name]),
+        Blocked::Stopped => larp_core::i18n::format("dyn.stop", &[&name]),
+        Blocked::NoUpscaler => larp_core::i18n::text("dyn.up").into(),
+        Blocked::GameBuild => larp_core::i18n::text("dyn.build").into(),
+        Blocked::Unsupported(advice) => larp_core::i18n::ui(advice).into(),
     }
 }
 
@@ -209,9 +206,9 @@ fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
     // What still works without leaving the game.
     let instead = match live.running {
         // Only a switch to or from XeSS leaves the generator before it on.
-        Some((running, _)) if running != backend && [running, backend].contains(&Backend::Xess) => format!(" Until then, {} keeps running.", running.name()),
+        Some((running, _)) if running != backend && [running, backend].contains(&Backend::Xess) => format!(" {}", larp_core::i18n::format("dyn.keep", &[&running.name()])),
         _ => live.ready().find(|&b| b != backend)
-            .map_or_else(String::new, |b| format!(" To use frame generation now, pick {}.", b.name())),
+            .map_or_else(String::new, |b| format!(" {}", larp_core::i18n::format("dyn.pick", &[&b.name()]))),
     };
     Report::blocked(tag, applies, reason(backend, why) + &instead)
 }

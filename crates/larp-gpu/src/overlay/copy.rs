@@ -27,7 +27,13 @@ impl Output {
             Place::Middle => (super::menu_scale(), PanelPosition::TopLeft),
             _ => (100, PanelPosition::TopLeft),
         };
-        Self { size, percent, position, opacity: super::overlay_opacity() }
+        let opacity = match place {
+            Place::Corner => super::hud(super::HudOption::PanelOpacity),
+            Place::Middle => super::hud(super::HudOption::MenuOpacity),
+            _ => 0,
+        };
+        let opacity = if opacity == 0 { super::overlay_opacity() } else { opacity.clamp(25, 100) };
+        Self { size, percent, position, opacity }
     }
 }
 
@@ -381,7 +387,7 @@ mod tests {
         ask_panel_position(PanelPosition::TopLeft);
         for percent in [0, 75, 115, 500, 100] {
             ask_menu_scale(percent);
-            assert_eq!(snapshot()[3].percent, percent.clamp(75, 115));
+            assert_eq!(snapshot()[3].percent, percent.clamp(75, 200));
             assert_eq!(&snapshot()[..3], &initial[..3]);
         }
         for percent in [0, 40, 100, 500, 80] {

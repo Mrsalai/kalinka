@@ -146,7 +146,7 @@ fn commit(s: &mut State, item: Item, index: Pick) {
     match item {
         Item::Control(id) => {
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));
-            s.menu.report(result, &format!("{} saved.", controls::words(id).0));
+            s.menu.report(result, &larp_core::i18n::format("dyn.save", &[&controls::words(id).0]));
         }
         Item::Option(key) => {
             let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return };
@@ -190,14 +190,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let value = to.map_or_else(|| "Default".into(), |i| catalog::display_choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
-        Some(tag) => format!(" ({tag})"),
-        None if later => ", from the next start".into(),
+        Some(tag) => format!(" ({})", larp_core::i18n::ui(tag)),
+        None if later => larp_core::i18n::text("dyn.later").into(),
         None => String::new(),
     };
-    s.menu.report(Ok(()), &format!("{label}: {value}{suffix}"));
+    s.menu.report(Ok(()), &format!("{label}: {}{suffix}", larp_core::i18n::ui(&value)));
     let saved = format!("written to {}", s.path.display());
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {

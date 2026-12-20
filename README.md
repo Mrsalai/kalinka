@@ -6,6 +6,12 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
+## F9 and F10 in 14 languages
+
+**English · Русский · Deutsch · Español · Français · Italiano · Polski · Português (Brasil) · Türkçe · 简体中文 · 繁體中文 · 日本語 · 한국어 · العربية**
+
+Choose **F10 → Interface → Language** to switch the overlay without changing the game language. [Automatic selection and translator credits](docs/overlay-languages.md).
+
 ## Community & support
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
@@ -310,6 +316,8 @@ To package a clean checkout, run the release script. For a local test build with
 The script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and bundles it with `vodka-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the quick start.
 
 ## License and credits
+
+- **[ikurta92-png](https://github.com/ikurta92-png)** extended the 11-language translations to F9, startup progress and runtime feedback and integrated the F10 Interface tab and GPU telemetry. This work builds on [CUWF](https://github.com/skuza-oss/vodka/pull/4336), [Htaie](https://github.com/skuza-oss/vodka/pull/4023), [silverspell03](https://github.com/skuza-oss/vodka/pull/3980), VGLALALA and the LarpCity contributors. See [overlay credits and catalog sources](docs/overlay-languages.md).
 
 VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 

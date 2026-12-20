@@ -182,6 +182,7 @@ impl Job {
         let Some(fit) = fit else { return Ok(None) };
         static THEME: OnceLock<Theme> = OnceLock::new();
         let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
+        let theme = theme.with_accent(super::hud(super::HudOption::Accent));
         let theme = &theme.for_opacity(self.output.opacity);
         let picture = match &*self.scene {
             Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),

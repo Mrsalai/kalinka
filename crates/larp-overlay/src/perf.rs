@@ -85,6 +85,24 @@ pub struct Pipelines {
     pub queued: u64,
 }
 
+fn pool_name(name: &str) -> &str {
+    larp_core::i18n::text(match name {
+        "Streamed" => "ui.streamed",
+        "Textures" => "look.tab.textures",
+        "Geometry" => "ui.geometry",
+        "Ray tracing" => "live.rays",
+        "Copies" => "ui.copies",
+        "Bindings" => "ui.bindings",
+        "Frame generation" => "vsetting.frame_generation.label",
+        "Sharpening" => "ui.sharpen",
+        "Ray Reconstruction" => "live.recon",
+        "Upload" => "live.upload",
+        "Readback" => "ui.readback",
+        "Other" => "look.section.other",
+        _ => return name,
+    })
+}
+
 impl PerfView {
     pub fn size(&self) -> Size {
         Layout::new(self).size
@@ -144,7 +162,7 @@ mod tests {
         let layout = Layout::new(&v);
         assert!(layout.size.height > before);
         assert_eq!(layout.blocks.iter().filter(|(_, b)| matches!(b, Block::Meter { warn: true, .. })).count(), 2);
-        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label: "Windows budget", .. })));
+        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label, .. } if *label == larp_core::i18n::text("ui.budget"))));
         for n in [0, 1, 5, 120] {
             v.frames_ms = vec![5.0; n];
             check_size(&v, 1.17);

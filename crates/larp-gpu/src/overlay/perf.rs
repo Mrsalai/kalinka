@@ -53,11 +53,25 @@ pub(super) fn panel_open() -> bool {
 
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
+    update_size(None);
+}
+
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+pub fn set_size(target: Size) {
+    update_size(Some(target));
+}
+
+fn update_size(target: Option<Size>) {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let step = target.map_or(1, |target| (target as u32 + 3 - size() as u32) % 3);
+    if step == 0 { return; }
+    let next = TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step);
     match Size::of(next) {
         Size::Off => {
             *held = None;

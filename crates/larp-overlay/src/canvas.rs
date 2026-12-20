@@ -94,7 +94,7 @@ impl Canvas {
     }
 
     pub fn panel(size: Size, scale: f32, background: Rgb, percent: u32) -> Self {
-        let opacity = ((percent.clamp(40, 100) * 255 + 50) / 100) as u8;
+        let opacity = ((percent.clamp(25, 100) * 255 + 50) / 100) as u8;
         let valid = scale.is_finite() && scale > 0.0 && size.width > 0.0 && size.height > 0.0;
         let width = (size.width * scale).round().max(1.0) as u32;
         let height = (size.height * scale).round().max(1.0) as u32;

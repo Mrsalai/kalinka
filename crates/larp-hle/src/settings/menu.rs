@@ -5,6 +5,8 @@ mod catalog;
 mod change;
 mod controls;
 mod framegen;
+mod feedback;
+mod ru;
 mod input;
 mod mouse;
 pub(crate) mod pointer;
@@ -214,4 +216,14 @@ fn option<'a>(s: &'a State, key: &str) -> Option<&'a Opt> {
 pub(crate) fn first_binding_row() -> usize {
     catalog::groups(Tab::KeyBindings).iter().flat_map(|g| g.items)
         .position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
+}
+
+pub(super) fn sync_perf_overlay(s: &mut State) {
+    let Some(o) = s.opts.iter().position(|o| o.def.key == "perf_overlay") else { return };
+    let i = overlay::perf::size() as usize;
+    if let Some((_, value)) = &mut s.opts[o].env {
+        *value = i as f64;
+    } else {
+        change::change(s, o, Some(i));
+    }
 }

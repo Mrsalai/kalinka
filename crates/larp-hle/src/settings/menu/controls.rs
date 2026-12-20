@@ -191,7 +191,33 @@ fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
 
 pub(super) fn words(id: Id) -> (&'static str, &'static str) {
     let (label, about, _) = entry(id);
-    (label, about)
+    if let Id::Bind(i) = id && let Some(meta) = mnk::CONTROLS.get(i) {
+        let key = meta.key.to_ascii_lowercase();
+        let l = larp_core::i18n::lookup(&format!("vbinding.{key}.label")).unwrap_or(label);
+        let a = larp_core::i18n::lookup(&format!("vbinding.{key}.about")).unwrap_or(about);
+        return (l, a);
+    }
+    let name = match id {
+        Id::AimSensitivity => Some("aim_sensitivity"),
+        Id::StickSensitivity => Some("stick_sensitivity"),
+        Id::InvertY => Some("invert_y"),
+        Id::SprintMode => Some("sprint_mode"),
+        Id::KeyboardDriving => Some("keyboard_driving"),
+        Id::VehicleAutoCenter => Some("vehicle_auto_center"),
+        Id::NativeActions => Some("native_actions"),
+        Id::WheelWeaponSwitch => Some("wheel_weapon_switch"),
+        Id::AutoPadLayout => Some("auto_pad_layout"),
+        Id::PromptStyle => Some("prompt_style"),
+        Id::ResetDefaults => Some("reset"),
+        Id::Bind(_) => None,
+    };
+    match name {
+        Some(n) => (
+            larp_core::i18n::lookup(&format!("vmenu.controls.{n}")).unwrap_or(label),
+            larp_core::i18n::lookup(&format!("vmenu.controls.{n}.about")).unwrap_or(about),
+        ),
+        None => (label, about),
+    }
 }
 
 pub(super) fn fixed(id: Id) -> Option<(&'static str, &'static str)> {
