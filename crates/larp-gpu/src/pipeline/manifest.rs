@@ -228,6 +228,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_RECORD_POOL",
     "LARP_NR_DIRECT_LEGACY",
+    "LARP_NR_MOTION",
+    "LARP_NR_PEOPLE",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",

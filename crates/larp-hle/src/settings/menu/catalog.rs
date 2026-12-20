@@ -235,6 +235,90 @@ options! {
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_strength" => row("DLSS 5 overall strength",
+            "How much of DLSS 5 the whole picture takes. 0% is the game's own picture. Every strength below comes on top of this one.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_lighting" => row("DLSS 5 lighting",
+            "How much DLSS 5 changes light and colour. 0% keeps the game's own lighting.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_detail" => row("DLSS 5 reflections and shadows",
+            "How much DLSS 5 changes fine detail: reflections, contact shadows and the shade in corners.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_shadows" => row("DLSS 5 shadows",
+            "How much DLSS 5 may darken: the shadows and shade it adds. 0% keeps only what it makes lighter.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_highlights" => row("DLSS 5 light and shine",
+            "How much DLSS 5 may lighten: the light, glow and reflections it adds. 0% keeps only what it makes darker.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_color" => row("DLSS 5 color",
+            "How much DLSS 5 may shift colors. 0% changes only how light or dark things are.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_skin" => row("Skin",
+            "How much of DLSS 5 skin takes. 0% leaves it as the game draws it. Telling skin from clothes needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_skin_detail" => row("Skin detail",
+            "How hard DLSS 5 works on pores and wrinkles. It shows only as far as the Skin strength lets it through.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_clothes" => row("Clothes",
+            "How much of DLSS 5 clothes, shoes and what people wear take. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_hair" => row("Hair",
+            "How much of DLSS 5 hair and beards take. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_eyes" => row("Eyes",
+            "How much of DLSS 5 eyes take. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_people_in_cars" => row("People inside cars",
+            "How much of DLSS 5 people seen inside a car take, as a share of what the car takes.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_car_paint" => row("Car paint",
+            "How much of DLSS 5 the paint of cars takes. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_cars" => row("Glass, wheels, rest of cars",
+            "How much of DLSS 5 the rest of a car takes: glass, wheels, trim and inside.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_plants" => row("Trees and plants",
+            "How much of DLSS 5 trees, bushes and grass take.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_ground" => row("Roads and ground",
+            "How much of DLSS 5 roads, sidewalks, floors and sand take. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_buildings" => row("Buildings and objects",
+            "How much of DLSS 5 everything else takes: buildings, walls, street furniture, props.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_lights" => row("Lights and glowing signs",
+            "How much of DLSS 5 lamps, neon, screens and glowing signs take. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_sky" => row("Sky",
+            "How much of DLSS 5 the sky takes.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_metal" => row("Metal",
+            "Comes on top of the strengths above, on everything but people. 100% changes nothing. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_shiny" => row("Shiny and wet surfaces",
+            "Glass, polish, puddles. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_rough" => row("Rough surfaces",
+            "Concrete, asphalt, bark. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_in_shadow" => row("Places in shadow",
+            "Comes on top of the strengths above wherever little light falls. 100% changes nothing.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_in_light" => row("Places in bright light",
+            "Comes on top of the strengths above wherever bright light falls. 100% changes nothing.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_near" => row("Close by (under 10 m)",
+            "Comes on top of the strengths above for what is near the camera. 100% changes nothing.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_far" => row("Far away (over 100 m)",
+            "Comes on top of the strengths above for what is far from the camera. 100% changes nothing.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_motion" => row("Calm fast movement",
+            "Keeps the road clean at speed: what moves fast takes the light of DLSS 5 but not its detail. 0% turns that off.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_show" => row("Show what counts as what",
+            "Skin red, clothes blue, hair purple, eyes white, paint orange, cars yellow, plants green, ground brown, lights cyan, in cars dark green.")
+            .when(|v| v("neural_rendering") > 0.0),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),

@@ -55,6 +55,19 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// How much its model changes light and colour
+    /// (`larp_gpu::dlss::nr::ask_lighting`): 0 to 2.
+    NeuralRenderingLighting,
+    /// How much it changes fine detail: reflections, contact shadows,
+    /// ambient occlusion (`larp_gpu::dlss::nr::ask_detail`): 0 to 2.
+    NeuralRenderingDetail,
+    /// How hard it works the skin's own detail (`larp_gpu::dlss::nr::ask_skin_detail`): 0 to 2.
+    NeuralRenderingSkinDetail,
+    /// How much of its change one kind of thing takes (`larp_gpu::dlss::nr::ask_part`): 0 to 2.
+    NeuralRenderingPart(NeuralPart),
+    /// Each pixel painted in the colour of what it counts as for those strengths
+    /// (`larp_gpu::dlss::nr::ask_show`): 0 off, 1 on.
+    NeuralRenderingShow,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -103,6 +116,36 @@ pub enum Target {
     StickCurve(Stick),
 }
 
+/// What has a strength of its own under DLSS 5 ([`Target::NeuralRenderingPart`]), in the
+/// order `larp_gpu::dlss::nr` holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeuralPart {
+    Skin,
+    Clothes,
+    Hair,
+    Eyes,
+    CarPaint,
+    Cars,
+    Inside,
+    Motion,
+    Plants,
+    Ground,
+    Rest,
+    Glowing,
+    Sky,
+    Metal,
+    Smooth,
+    Rough,
+    InShadow,
+    InLight,
+    Near,
+    Far,
+    Darkening,
+    Brightening,
+    Color,
+    Whole,
+}
+
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stick {
@@ -123,6 +166,13 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingLighting => Some("0%"),
+            Target::NeuralRenderingDetail => Some("100%"),
+            Target::NeuralRenderingSkinDetail => Some("auto"),
+            // Off, so that the picture is the model's own until something is asked for.
+            Target::NeuralRenderingPart(NeuralPart::Motion) => Some("0%"),
+            Target::NeuralRenderingPart(_) => Some("100%"),
+            Target::NeuralRenderingShow => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -162,6 +212,11 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingLighting
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingPart(_)
+            | Target::NeuralRenderingShow
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -359,6 +414,20 @@ const _: () = {
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
+
+/// The steps of DLSS 5's strengths.
+const NEURAL_STRENGTHS: &[Choice] = &[
+    c("0%", 0.0),
+    c("5%", 0.05),
+    c("10%", 0.1),
+    c("25%", 0.25),
+    c("50%", 0.5),
+    c("75%", 0.75),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("200%", 2.0),
+];
 
 // Keep the INI text and the slider's numeric steps identical.
 macro_rules! numbers {
@@ -671,6 +740,286 @@ pub const SETTINGS: &[Setting] = &[
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_strength",
+        page: Page::Picture,
+        label: "DLSS 5 overall strength",
+        about: "How much of DLSS 5 the whole picture takes. 0% is the game's own picture. Every strength below comes on top of this one.",
+        target: Target::NeuralRenderingPart(NeuralPart::Whole),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_lighting",
+        page: Page::Picture,
+        label: "DLSS 5 lighting",
+        about: "How much DLSS 5 changes light and colour. 0% keeps the game's own lighting.",
+        target: Target::NeuralRenderingLighting,
+        choices: &[c("0%", 0.0), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_detail",
+        page: Page::Picture,
+        label: "DLSS 5 reflections and shadows",
+        about: "How much DLSS 5 changes fine detail: reflections, contact shadows and the shade in corners.",
+        target: Target::NeuralRenderingDetail,
+        choices: &[c("0%", 0.0), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_shadows",
+        page: Page::Picture,
+        label: "DLSS 5 shadows",
+        about: "How much DLSS 5 may darken: the shadows and shade it adds. 0% keeps only what it makes lighter.",
+        target: Target::NeuralRenderingPart(NeuralPart::Darkening),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_highlights",
+        page: Page::Picture,
+        label: "DLSS 5 light and shine",
+        about: "How much DLSS 5 may lighten: the light, glow and reflections it adds. 0% keeps only what it makes darker.",
+        target: Target::NeuralRenderingPart(NeuralPart::Brightening),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_color",
+        page: Page::Picture,
+        label: "DLSS 5 color",
+        about: "How much DLSS 5 may shift colors. 0% changes only how light or dark things are.",
+        target: Target::NeuralRenderingPart(NeuralPart::Color),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_skin",
+        page: Page::Picture,
+        label: "Skin",
+        about: "How much of DLSS 5 skin takes. 0% leaves it as the game draws it. Telling skin from clothes needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Skin),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_skin_detail",
+        page: Page::Picture,
+        label: "Skin detail",
+        about: "How hard DLSS 5 works on pores and wrinkles. It shows only as far as the Skin strength lets it through.",
+        target: Target::NeuralRenderingSkinDetail,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("100%", 1.0), c("150%", 1.5), c("200%", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_clothes",
+        page: Page::Picture,
+        label: "Clothes",
+        about: "How much of DLSS 5 clothes, shoes and what people wear take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Clothes),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_hair",
+        page: Page::Picture,
+        label: "Hair",
+        about: "How much of DLSS 5 hair and beards take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Hair),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_eyes",
+        page: Page::Picture,
+        label: "Eyes",
+        about: "How much of DLSS 5 eyes take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Eyes),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_people_in_cars",
+        page: Page::Picture,
+        label: "People inside cars",
+        about: "How much of DLSS 5 people seen inside a car take, as a share of what the car takes.",
+        target: Target::NeuralRenderingPart(NeuralPart::Inside),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_car_paint",
+        page: Page::Picture,
+        label: "Car paint",
+        about: "How much of DLSS 5 the paint of cars takes. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::CarPaint),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_cars",
+        page: Page::Picture,
+        label: "Glass, wheels, rest of cars",
+        about: "How much of DLSS 5 the rest of a car takes: glass, wheels, trim and inside.",
+        target: Target::NeuralRenderingPart(NeuralPart::Cars),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_plants",
+        page: Page::Picture,
+        label: "Trees and plants",
+        about: "How much of DLSS 5 trees, bushes and grass take.",
+        target: Target::NeuralRenderingPart(NeuralPart::Plants),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_ground",
+        page: Page::Picture,
+        label: "Roads and ground",
+        about: "How much of DLSS 5 roads, sidewalks, floors and sand take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Ground),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_buildings",
+        page: Page::Picture,
+        label: "Buildings and objects",
+        about: "How much of DLSS 5 everything else takes: buildings, walls, street furniture, props.",
+        target: Target::NeuralRenderingPart(NeuralPart::Rest),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_lights",
+        page: Page::Picture,
+        label: "Lights and glowing signs",
+        about: "How much of DLSS 5 lamps, neon, screens and glowing signs take. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Glowing),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_sky",
+        page: Page::Picture,
+        label: "Sky",
+        about: "How much of DLSS 5 the sky takes.",
+        target: Target::NeuralRenderingPart(NeuralPart::Sky),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_metal",
+        page: Page::Picture,
+        label: "Metal",
+        about: "Comes on top of the strengths above, on everything but people. 100% changes nothing. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Metal),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_shiny",
+        page: Page::Picture,
+        label: "Shiny and wet surfaces",
+        about: "Glass, polish, puddles. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Smooth),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_rough",
+        page: Page::Picture,
+        label: "Rough surfaces",
+        about: "Concrete, asphalt, bark. Comes on top of the strengths above, on everything but people. Needs Ray Reconstruction on.",
+        target: Target::NeuralRenderingPart(NeuralPart::Rough),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_in_shadow",
+        page: Page::Picture,
+        label: "Places in shadow",
+        about: "Comes on top of the strengths above wherever little light falls. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::InShadow),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_in_light",
+        page: Page::Picture,
+        label: "Places in bright light",
+        about: "Comes on top of the strengths above wherever bright light falls. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::InLight),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_near",
+        page: Page::Picture,
+        label: "Close by (under 10 m)",
+        about: "Comes on top of the strengths above for what is near the camera. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::Near),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_far",
+        page: Page::Picture,
+        label: "Far away (over 100 m)",
+        about: "Comes on top of the strengths above for what is far from the camera. 100% changes nothing.",
+        target: Target::NeuralRenderingPart(NeuralPart::Far),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_motion",
+        page: Page::Picture,
+        label: "Calm fast movement",
+        about: "Keeps the road clean at speed: what moves fast takes the light of DLSS 5 but not its detail. 0% turns that off.",
+        target: Target::NeuralRenderingPart(NeuralPart::Motion),
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_show",
+        page: Page::Picture,
+        label: "Show what counts as what",
+        about: "Skin red, clothes blue, hair purple, eyes white, paint orange, cars yellow, plants green, ground brown, lights cyan, in cars dark green.",
+        target: Target::NeuralRenderingShow,
+        choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
     },

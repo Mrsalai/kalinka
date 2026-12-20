@@ -41,7 +41,10 @@
 //!   is finer or brighter than that (the model worked smaller, or an HDR
 //!   highlight was pressed into the proxy), the model's change is laid on
 //!   as a ratio of each channel's light, so the picture keeps its own
-//!   detail and highlights.
+//!   detail and highlights. Each kind of thing takes as much of it as is
+//!   asked for ([`ask_part`]), by the kinds in the title's stencil, which the
+//!   depth's copy brings along, and the materials of its G-buffer, which the
+//!   Ray Reconstruction guides do (`crate::rr::take_surface`).
 //!
 //! Not done: the model's interface and mask inputs (planes the title lays
 //! over its picture stay out of it; an interface drawn into the picture
@@ -65,7 +68,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R24G8_TYPELESS,
+    DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R16G16_FLOAT,
+    DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -97,6 +104,12 @@ const GIVE_UP_AFTER: u32 = 8;
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_LIGHTING: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits());
+static ASKED_DETAIL: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_structure.to_bits());
+static ASKED_SKIN_DETAIL: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits());
+/// The strengths asked for, as [`PARTS`]; no number where nothing is asked.
+static ASKED_PARTS: [AtomicU32; PARTS.len()] = [const { AtomicU32::new(u32::MAX) }; PARTS.len()];
+static ASKED_SHOW: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -306,6 +319,79 @@ pub fn scale() -> f32 {
     f32::from_bits(ASKED_SCALE.load(Relaxed))
 }
 
+/// The most the model's two strengths are raised to.
+const MAX_STRENGTH: f32 = 2.0;
+
+fn ask_strength(asked: &AtomicU32, value: Option<f64>, default: f32) {
+    let strength = value
+        .filter(|v| v.is_finite())
+        .map_or(default, |v| (v as f32).clamp(0.0, MAX_STRENGTH));
+    asked.store(strength.to_bits(), Relaxed);
+}
+
+/// How much the model changes light and colour, from its next evaluation on.
+pub fn ask_lighting(value: Option<f64>) {
+    ask_strength(&ASKED_LIGHTING, value, Tuning::DEFAULT.local_tone);
+}
+
+/// How much the model changes fine detail: reflections, contact shadows,
+/// ambient occlusion.
+pub fn ask_detail(value: Option<f64>) {
+    ask_strength(&ASKED_DETAIL, value, Tuning::DEFAULT.local_structure);
+}
+
+/// How much the model works the skin's own detail: where nothing is asked, its own choice.
+pub fn ask_skin_detail(value: Option<f64>) {
+    ask_strength(&ASKED_SKIN_DETAIL, value, Tuning::DEFAULT.skin_structure);
+}
+
+/// How much of the model's change each thing takes where nothing is asked: 0 leaves it as
+/// the title drew it, 1 is the model's own. In the order of `larp_game::settings::NeuralPart`
+/// and of the shader's `g_people` to `g_change`.
+const PARTS: [f32; 24] = [
+    1.0, 1.0, 1.0, 1.0, // skin, clothes, hair, eyes
+    1.0, 1.0, 1.0, 0.0, // car paint, the rest of cars, people inside, how much fast movement is held
+    1.0, 1.0, 1.0, 1.0, // plants, ground, all else, what glows
+    1.0, 1.0, 1.0, 1.0, // sky, metal, smooth, rough
+    1.0, 1.0, 1.0, 1.0, // in shadow, in bright light, close, far
+    1.0, 1.0, 1.0, 1.0, // darkening, brightening, colour, all of it
+];
+
+/// The strength of the thing at `part` of [`PARTS`], from the next frame on.
+pub fn ask_part(part: usize, value: Option<f64>) {
+    let bits = value
+        .filter(|v| v.is_finite())
+        .map_or(u32::MAX, |v| (v as f32).clamp(0.0, MAX_STRENGTH).to_bits());
+    if let Some(asked) = ASKED_PARTS.get(part) {
+        asked.store(bits, Relaxed);
+    }
+}
+
+fn parts() -> [f32; PARTS.len()] {
+    std::array::from_fn(|i| {
+        let asked = f32::from_bits(ASKED_PARTS[i].load(Relaxed));
+        if asked.is_nan() { PARTS[i] } else { asked }
+    })
+}
+
+/// Whether things other than people differ from the model's own strength.
+fn sorts(parts: &[f32; PARTS.len()]) -> bool {
+    parts[4..6].iter().chain(&parts[8..16]).any(|&p| p != 1.0)
+}
+
+/// Whether each pixel is painted in the colour of what it counts as.
+pub fn ask_show(on: Option<bool>) {
+    ASKED_SHOW.store(on.unwrap_or(false), Relaxed);
+}
+
+/// One over a pixel's distance is its depth by the first, and the second.
+fn away(planes: [f32; 2], inverted: bool) -> [f32; 2] {
+    let close = 1.0 / planes[0].min(planes[1]).max(1e-4);
+    let far = planes[0].max(planes[1]);
+    let far = if far.is_finite() && far > 0.0 { 1.0 / far } else { 0.0 };
+    if inverted { [close - far, far] } else { [far - close, close] }
+}
+
 /// Keep using the current feature while a sequence of scale edits settles.
 struct Resolution {
     applied: f32,
@@ -368,6 +454,16 @@ impl Tuning {
         skin_structure: -1.0,
         auto_mask: true,
     };
+
+    /// The defaults with the strengths as they are asked for now.
+    fn asked() -> Tuning {
+        Tuning {
+            local_tone: f32::from_bits(ASKED_LIGHTING.load(Relaxed)),
+            local_structure: f32::from_bits(ASKED_DETAIL.load(Relaxed)),
+            skin_structure: f32::from_bits(ASKED_SKIN_DETAIL.load(Relaxed)),
+            ..Tuning::DEFAULT
+        }
+    }
 
     /// Read by the model when the feature is made, and given again at
     /// every evaluation.
@@ -628,15 +724,71 @@ struct Constants {
     work: [u32; 2],
     white: f32,
     max_ratio: f32,
-    pad: [f32; 2],
+    kinds: [u32; 2],
+    show: u32,
+    inverted: u32,
+    motion: [u32; 2],
+    motion_scale: [f32; 2],
+    away: [f32; 2],
+    surface: [u32; 2],
+    sorts: u32,
+    unused: u32,
+    parts: [f32; PARTS.len()],
 }
 
 const CONSTANT_WORDS: u32 = (size_of::<Constants>() / 4) as u32;
-const _: () = assert!(CONSTANT_WORDS == 12);
+const _: () = assert!(CONSTANT_WORDS == 48);
 
-/// Descriptors a frame takes: three views read and one written, for each
-/// of the two passes.
-const VIEWS_PER_FRAME: u32 = 8;
+/// What the model's change does to people (`LARP_NR_PEOPLE`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum People {
+    /// They take the part of it asked for ([`ask_part`]).
+    Kept,
+    /// They take it like everything else (`model`).
+    Changed,
+    /// Nothing takes it, and what each pixel counts as is painted (`show`).
+    Shown,
+}
+
+impl People {
+    fn of(value: Option<&str>) -> People {
+        match value.map(str::trim) {
+            Some("model") => People::Changed,
+            Some("show") => People::Shown,
+            _ => People::Kept,
+        }
+    }
+}
+
+fn people() -> People {
+    static ASKED: OnceLock<People> = OnceLock::new();
+    *ASKED.get_or_init(|| People::of(std::env::var("LARP_NR_PEOPLE").ok().as_deref()))
+}
+
+/// The views of the stencil and the depth plane of a depth texture of `format`, if it has both.
+fn kinds_view(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
+    match format {
+        DXGI_FORMAT_R32G8X24_TYPELESS => Some((DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)),
+        DXGI_FORMAT_R24G8_TYPELESS => Some((DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS)),
+        _ => None,
+    }
+}
+
+/// Whether what moves far between two frames takes the model's light without its detail
+/// (`LARP_NR_MOTION`, 0 for no; yes by default).
+fn holds_motion() -> bool {
+    static HOLDS: OnceLock<bool> = OnceLock::new();
+    *HOLDS.get_or_init(|| {
+        std::env::var("LARP_NR_MOTION")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true)
+    })
+}
+
+/// Descriptors a pass takes: seven views read and one written.
+const VIEWS_PER_PASS: u32 = 8;
+/// Descriptors a frame takes, for its two passes.
+const VIEWS_PER_FRAME: u32 = 2 * VIEWS_PER_PASS;
 /// Frames whose descriptors are kept before they are written again: more
 /// than lists of ours are ever in flight.
 const VIEW_RING: u32 = 16;
@@ -646,7 +798,7 @@ impl Pass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 3,
+                NumDescriptors: VIEWS_PER_PASS - 1,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -656,7 +808,7 @@ impl Pass {
                 NumDescriptors: 1,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 3,
+                OffsetInDescriptorsFromTableStart: VIEWS_PER_PASS - 1,
             },
         ];
         let params = [
@@ -752,7 +904,7 @@ impl Pass {
     }
 
     /// Records one dispatch over `groups_of` pixels into `list`: `read` as
-    /// t0 to t2 (none: a null view), `target` as u0, with `constants`.
+    /// t0 to t6 (none: a null view), `target` as u0, with `constants`.
     /// Descriptors from `slot` on are written: no list still to run may
     /// use them.
     ///
@@ -763,7 +915,7 @@ impl Pass {
         &self,
         list: &ID3D12GraphicsCommandList,
         slot: u32,
-        read: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 3],
+        read: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 7],
         target: (&ID3D12Resource, DXGI_FORMAT),
         constants: &Constants,
         groups_of: [u32; 2],
@@ -779,14 +931,19 @@ impl Pass {
                 Texture2D: D3D12_TEX2D_SRV {
                     MostDetailedMip: 0,
                     MipLevels: 1,
+                    // The stencil is a depth texture's second plane.
+                    PlaneSlice: u32::from(matches!(
+                        format,
+                        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+                    )),
                     ..Default::default()
                 },
             },
         };
         // SAFETY: the caller's.
         unsafe {
-            for (at, view) in read.iter().enumerate() {
-                let at = cpu(at as u32);
+            for (index, view) in read.iter().enumerate() {
+                let at = cpu(index as u32);
                 match view {
                     Some((resource, format)) => {
                         self.device
@@ -794,7 +951,11 @@ impl Pass {
                     }
                     None => self.device.CreateShaderResourceView(
                         None::<&ID3D12Resource>,
-                        Some(&srv(PROXY_FORMAT)),
+                        Some(&srv(match index {
+                            3 => DXGI_FORMAT_R8G8_UINT,
+                            6 => DXGI_FORMAT_R32_UINT,
+                            _ => PROXY_FORMAT,
+                        })),
                         at,
                     ),
                 }
@@ -818,10 +979,10 @@ impl Pass {
                 target.0,
                 None::<&ID3D12Resource>,
                 Some(&uav),
-                cpu(3),
+                cpu(VIEWS_PER_PASS - 1),
             );
             crate::shows::wrote(
-                cpu(3),
+                cpu(VIEWS_PER_PASS - 1),
                 Some(target.0),
                 "as the target of neural rendering's passes",
             );
@@ -1466,7 +1627,7 @@ fn evaluate(
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     let work = work_size(size, applied);
     let made = Made {
         size,
@@ -1587,6 +1748,20 @@ fn evaluate(
         size: work,
         reset: inputs.reset || feature.fresh || s.gap,
     };
+    // The kinds lie in the stencil plane of the depth's copy, which rests
+    // where a shader reads it.
+    // SAFETY: a live resource.
+    let depth_desc = unsafe { inputs.depth.GetDesc() };
+    let kinds = kinds_view(depth_desc.Format).filter(|_| people() != People::Changed);
+    // SAFETY: a live resource.
+    let vectors_desc = unsafe { inputs.vectors.GetDesc() };
+    let motion = Some(vectors_desc.Format).filter(|format| {
+        holds_motion()
+            && matches!(*format, DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R16G16B16A16_FLOAT)
+    });
+    let motion_region = guide_region(inputs.vectors_size, [vectors_desc.Width as u32, vectors_desc.Height]);
+    let surface = inputs.surface.as_ref().filter(|_| kinds.is_some());
+    let parts = parts();
     let constants = Constants {
         mode: 0,
         hdr: u32::from(kind.hdr),
@@ -1596,7 +1771,24 @@ fn evaluate(
         work,
         white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
-        pad: [0.0; 2],
+        kinds: kinds.map_or([0; 2], |_| {
+            guide_region(inputs.render, [depth_desc.Width as u32, depth_desc.Height])
+        }),
+        show: u32::from(people() == People::Shown || ASKED_SHOW.load(Relaxed)),
+        inverted: u32::from(inputs.depth_inverted),
+        motion: motion.map_or([0; 2], |_| motion_region),
+        motion_scale: std::array::from_fn(|i| {
+            scale_or_one(inputs.vectors_scale[i]) * size[i] as f32 / motion_region[i].max(1) as f32
+        }),
+        away: away(inputs.planes, inputs.depth_inverted),
+        surface: surface.map_or([0; 2], |texture| {
+            // SAFETY: a live resource.
+            let desc = unsafe { texture.GetDesc() };
+            [desc.Width as u32, desc.Height]
+        }),
+        sorts: u32::from(sorts(&parts)),
+        unused: 0,
+        parts,
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
@@ -1623,7 +1815,7 @@ fn evaluate(
             pass.dispatch(
                 list,
                 slot,
-                [picture_view, None, None],
+                [picture_view, None, None, None, None, None, None],
                 (proxy, PROXY_FORMAT),
                 &constants,
                 work,
@@ -1654,11 +1846,15 @@ fn evaluate(
                 ]);
                 pass.dispatch(
                     list,
-                    slot + 4,
+                    slot + VIEWS_PER_PASS,
                     [
                         picture_view,
                         Some((proxy, PROXY_FORMAT)),
                         Some((model, PROXY_FORMAT)),
+                        kinds.map(|(stencil, _)| (&inputs.depth, stencil)),
+                        kinds.map(|(_, depth)| (&inputs.depth, depth)),
+                        motion.map(|view| (&inputs.vectors, view)),
+                        surface.map(|texture| (texture, DXGI_FORMAT_R32_UINT)),
                     ],
                     (resolved, kind.store),
                     &Constants {
@@ -1700,7 +1896,16 @@ fn evaluate(
                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
                     depth = ?frame_region(&frame, false),
                     motion_vectors = ?frame_region(&frame, true),
-                    "DLSS neural rendering: the first frame was evaluated"
+                    people = ?people(),
+                    parts = ?constants.parts,
+                    kinds = kinds.is_some(),
+                    surfaces = surface.is_some(),
+                    planes = ?inputs.planes,
+                    depth_format = depth_desc.Format.0,
+                    holds_motion = motion.is_some(),
+                    motion_scale = ?constants.motion_scale,
+                    "DLSS neural rendering: the first frame was evaluated (each thing takes its share in `parts` \
+                     where `kinds`, and materials are told apart where `surfaces`; LARP_NR_PEOPLE)"
                 );
             }
         }
@@ -1732,6 +1937,7 @@ fn evaluate(
         inputs.hold,
         inputs.depth,
         inputs.vectors,
+        inputs.surface,
         textures,
         Held(Some(shown.texture.clone())),
     )));
