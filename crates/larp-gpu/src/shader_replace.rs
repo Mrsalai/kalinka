@@ -201,6 +201,10 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Optional `user <index> group-base` declared in `.views` for a translated
+    /// program whose own layout omits `USER_GROUP_BASE` (e.g. a 2D compute pass
+    /// whose indirect dispatch is split in x).
+    group_base: Option<u32>,
     /// Native root CBVs declared by `<hash>.<stage>.cbvs`: `(b_reg, table_slot, entry)`.
     cbvs: Vec<(u8, u8, u32)>,
     /// Native root SRVs declared by `<hash>.<stage>.srvs`: `(t_reg, table_slot, entry, max_bytes)`.
@@ -515,6 +519,10 @@ impl Replacements {
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
             hash.update(&[u8::from(file.heap)]);
+            if let Some(index) = file.group_base {
+                hash.update(b"group-base");
+                hash.update(&index.to_le_bytes());
+            }
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
                 hash.update(&v.slot.to_le_bytes());
@@ -649,10 +657,11 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap)) => {
+                Ok((views, heap, group_base)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
+                    file.group_base = group_base;
                     Ok(())
                 }
                 Err(why) => {
@@ -832,12 +841,18 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
 /// parameter> <dword>` (decimal; `#` begins a comment), `k` below
 /// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
 /// descriptor is 32 bytes), optionally followed by the word `positions`
-/// ([`View`]); and a line `heap` for a replacement that also picks
-/// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+/// ([`View`]); a line `heap` for a replacement that also picks structures
+/// from the view heap; and an optional `user <index> group-base` line to
+/// expose `USER_GROUP_BASE` on a translated program.
+fn views(path: &Path) -> Result<(Vec<View>, bool, Option<u32>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    views_of(&text)
+}
+
+fn views_of(text: &str) -> Result<(Vec<View>, bool, Option<u32>), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
+    let mut group_base: Option<u32> = None;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -847,9 +862,20 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
             heap = true;
             continue;
         }
-        let bad =
-            |what: &str| format!("line {}: {what} (a line is `<k> <root parameter> <dword>` [positions])", n + 1);
+        let bad = |what: &str| {
+            format!(
+                "line {}: {what} (a line is `<k> <root parameter> <dword> [positions]`, `heap` or `user <index> group-base`)",
+                n + 1
+            )
+        };
         let mut words: Vec<&str> = line.split_whitespace().collect();
+        if let ["user", index, "group-base"] = words.as_slice() {
+            let index = index.parse().map_err(|_| bad("not a decimal user-data dword"))?;
+            if group_base.replace(index).is_some() {
+                return Err(bad("the group base declared twice"));
+            }
+            continue;
+        }
         let positions = words.len() == 4 && words[3] == "positions";
         if positions {
             words.pop();
@@ -874,10 +900,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() {
-        return Err("it declares no structure view".to_owned());
+    if views.is_empty() && group_base.is_none() {
+        return Err("it declares no structure view or group base".to_owned());
     }
-    Ok((views, heap))
+    Ok((views, heap, group_base))
 }
 
 /// Native root CBVs a `.cbvs` sidecar declares: one per line,
@@ -1190,6 +1216,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         bindings,
         views: Vec::new(),
         heap: false,
+        group_base: None,
         cbvs: Vec::new(),
         srvs: Vec::new(),
         srv_shift_dword: None,
@@ -1359,6 +1386,33 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Adds `.views` `user <index> group-base` to `user_data` unless the
+/// translation already declares it at the same index; refuses collisions or
+/// mismatched indices.
+fn apply_group_base(user_data: &mut Vec<UserData>, group_base: Option<u32>) -> Result<(), String> {
+    let Some(index) = group_base else {
+        return Ok(());
+    };
+    let root = RootType::Other(USER_GROUP_BASE);
+    if let Some(u) = user_data.iter().find(|u| u.root == root) {
+        if u.index != index {
+            return Err(format!(
+                ".views declares group-base at dword {index}, translation at {}",
+                u.index
+            ));
+        }
+        return Ok(());
+    }
+    if user_data.iter().any(|u| u.index == index) {
+        return Err(format!(
+            ".views group-base dword {index} collides with existing user_data"
+        ));
+    }
+    user_data.push(UserData { index, slot: 0, root, dword: 0 });
+    user_data.sort_by_key(|u| u.index);
+    Ok(())
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1470,6 +1524,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    if let Err(why) = apply_group_base(&mut with.user_data, file.group_base) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1829,6 +1893,7 @@ mod tests {
             bindings: vec![],
             views: vec![],
             heap: false,
+            group_base: None,
             cbvs: Vec::new(),
             srvs: Vec::new(),
             srv_shift_dword: None,
@@ -2072,6 +2137,7 @@ mod tests {
             views: Vec::new(),
             interface: None,
             heap: false,
+            group_base: None,
             cbvs,
             srvs: Vec::new(),
             srv_shift_dword: None,
@@ -2119,6 +2185,93 @@ mod tests {
             let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
+        }
+    }
+
+    #[test]
+    fn views_group_base_parsing_and_merge() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+
+        // Valid standalone group-base (used by 2561af9577c47289).
+        let (v, heap, gb) = super::views_of("# comment\nuser 8 group-base\n").unwrap();
+        assert!(v.is_empty() && !heap && gb == Some(8));
+
+        // Valid alongside a structure view and heap line.
+        let (v, heap, gb) = super::views_of("0 1 24\nheap\nuser 8 group-base\n").unwrap();
+        assert_eq!(v.len(), 1);
+        assert!(heap && gb == Some(8));
+
+        // Invalid cases.
+        assert!(super::views_of("heap\n").is_err());
+        assert!(super::views_of("user 8 group-base\nuser 9 group-base\n").is_err());
+        assert!(super::views_of("user x group-base\n").is_err());
+
+        // Merge adds USER_GROUP_BASE cleanly and sorts by index.
+        let mut ud = vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ];
+        super::apply_group_base(&mut ud, Some(8)).unwrap();
+        assert_eq!(ud.len(), 3);
+        assert_eq!(ud[2], UserData { index: 8, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+        // Idempotent when translation already declares the same index.
+        super::apply_group_base(&mut ud, Some(8)).unwrap();
+        assert_eq!(ud.len(), 3);
+        // Mismatched index refused.
+        assert!(super::apply_group_base(&mut ud, Some(9)).is_err());
+        // Collision with another user-data word refused.
+        assert!(super::apply_group_base(&mut vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+        ], Some(8)).is_err());
+
+        // Validate the shipped sidecar for 2561af9577c47289.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/2561af9577c47289.compute.views");
+        let (v, heap, gb) = super::views(&path).unwrap();
+        assert!(v.is_empty() && !heap && gb == Some(8));
+
+        // Optional end-to-end check against a DXC-compiled 2561af9577c47289.compute.dxil.
+        if let Some(dir) = std::env::var_os("VODKA_TEST_2561_DIR") {
+            let loaded = super::read(std::path::Path::new(&dir), true).expect("read compiled 2561");
+            let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+            let file = loaded.files.get(&key).expect("2561af9577c47289 accepted");
+            assert_eq!(file.group_base, Some(8));
+            assert!(file.bindings.iter().any(|b| b.kind == 2 && b.space == super::USER_DATA_SPACE && b.lower == 0 && b.upper == 0));
+            // Confirm apply() wires USER_GROUP_BASE at dword 8 and accepts the DXIL bindings.
+            let mut host = larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: vec![
+                    UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                    UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+                ],
+                samplers: vec![[0; 4]; 5],
+                static_samplers: vec![larp_shader::emit::StaticSampler::from_words([0; 4]); 5],
+                root_cbvs: Vec::new(),
+                root_srvs: vec![super::SLOT_TABLES, super::SLOT_SHIFTS],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
+                promoted_table_srvs: Vec::new(),
+                promoted_bundle: 0,
+                promoted_samplers: Vec::new(),
+                promoted_table_uavs: Vec::new(),
+                raw_uav_shift_base: 0,
+                packed_shifts: false,
+            };
+            super::apply_group_base(&mut host.user_data, file.group_base).unwrap();
+            assert_eq!(host.user_data_dwords(), 12);
+            let undeclared = file.bindings.iter().find(|b| {
+                b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !super::declared(&host, b, r))
+            });
+            assert!(undeclared.is_none(), "undeclared binding in compiled 2561: {undeclared:?}");
         }
     }
 }

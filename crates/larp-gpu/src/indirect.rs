@@ -68,7 +68,8 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics. Bit 7: allow
+    // splitting x while keeping groups.y > 1 for 2D shaders with group-base.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -198,13 +199,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
         }
         uint3 g = min(given, uint3(PART, PART, PART));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * PART) {
+        bool split_2d = (has_count & 128u) != 0;
+        // In parts: one dimension (or two when SPLIT_2D is set for a program
+        // that adds USER_GROUP_BASE to group.x), and not the garbage of an
+        // argument nothing wrote.
+        if (split && g.z <= 1u && (split_2d || g.y <= 1u) && given.x <= SPLIT * PART) {
             g.x = given.x;
         }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        // Overflow-safe check for x * y * z <= GROUPS.
+        if (g.z != 0 && g.y != 0 && g.x > (GROUPS / g.z) / g.y) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -650,10 +653,14 @@ pub(crate) fn bound_split(
 const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
 const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
+/// Bit 7: split `groups.x` while keeping `groups.y > 1` (`2561af9577c47289`).
+const SPLIT_2D: u32 = 128;
 
 fn split_flags(hash: &str) -> u32 {
     if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
         IN_PARTS | FINAL_GATHER
+    } else if hash == "2561af9577c47289" {
+        IN_PARTS | SPLIT_2D
     } else {
         IN_PARTS
     }
@@ -735,6 +742,7 @@ const OVER: &[&str] = &[
     "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
     "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "2561af9577c47289", // ptfx_CS_lightAtlas_Sprite: 65,536 x 1..3 (#2652), 2D split via .views group-base
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
@@ -1267,7 +1275,7 @@ mod tests {
             assert_eq!(split_flags(hash), IN_PARTS | FINAL_GATHER);
         }
         for hash in OVER {
-            if !matches!(*hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+            if !matches!(*hash, "2dc364df5d3278b8" | "940c2635dc1312f4" | "2561af9577c47289") {
                 assert_eq!(split_flags(hash), IN_PARTS);
             }
         }
@@ -1536,6 +1544,35 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    fn light_atlas_sprite_splits_in_parts_with_2d_flag() {
+        let hash = "2561af9577c47289";
+        assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+        assert_eq!(bounded(hash), None, "{hash}");
+        assert_eq!(split_flags(hash), IN_PARTS | SPLIT_2D);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn light_atlas_sprite_splits_2d_dispatches_on_card() {
+        for (given, expected) in [
+            ([PART + 1, 1, 1], [PART, 1, 0, 0, 0, 0]),
+            ([PART + 1, 2, 1], [PART, 1, 0, 0, 0, 0]),
+            ([PART + 1, 3, 1], [PART, 1, 0, 0, 0, 0]),
+            // 393,210 * 65,535 overflows u32; division check must zero it safely.
+            ([SPLIT * PART, PART, 1], [0, 0, 0, 0, 0, 0]),
+        ] {
+            let records = split_on_card_for("2561af9577c47289", given);
+            let y = if given == [SPLIT * PART, PART, 1] { 0 } else { given[1] };
+            let z = if given == [SPLIT * PART, PART, 1] { 0 } else { given[2] };
+            assert_eq!(records, expected.map(|x| [x, y, z]), "{given:?}");
+        }
+        // z > 1 stays clamped to a single part.
+        let mut expected = [[0, 1, 2]; SPLIT as usize];
+        expected[0][0] = PART;
+        assert_eq!(split_on_card_for("2561af9577c47289", [PART + 1, 1, 2]), expected);
     }
 
     #[test]

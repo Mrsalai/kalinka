@@ -144,7 +144,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "159820eaf15639f4ea4dfe516ba2e0de7b13000b628c250ab2c9b10a16fb04be",
+        "14f4a267e7ce6ea6dcb050ec7bc9f0d3310e47e277e361c35a14b2edee75a09f",
     );
     pin(
         "pipeline keys",
@@ -220,7 +220,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "258a724a4be19cc64745aa1a3f097b0ef5c82178fec659d3033d5fdf047c71f8",
+        "26b55e6f8d330bb17ae0504023744b33292bf4faaf93a922088fa955e42b0ecd",
     );
 }
 
@@ -282,7 +282,7 @@ fn shipped_replacements() {
             (name, digest)
         })
         .collect();
-    assert_eq!(expected.len(), 183);
+    assert_eq!(expected.len(), 184);
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
@@ -366,6 +366,7 @@ e990425751e47790bf2cb141915968e58618f37954592c3634a953274b171e2c  221925bf9ed4e0
 1932d4a3e215764cdea167b6aace90d490259f2ac6ad24c52234749e97fd663a  22f3f0f74693bff9.compute.dxil
 257b11f2c30b0edeee9606422e3d0c02f6c10469db7b9e707dd3c5d12ebc7090  22f3f0f74693bff9.compute.views
 e23b8ceb1be7337e717ebf50f3f2eb07f9244efb3b44743f1d5f82c56124b25d  2561af9577c47289.compute.dxil
+80e8ba086c9c022a1ce7d3fcd6a61d1bc9a90674a7db99341c5513d0a6bff7c3  2561af9577c47289.compute.views
 3ab6ba2d15c3b19de301ab737c06395931cfcd616b697560b2a1f87d7156713c  2dc364df5d3278b8.compute.cbvs
 41ca24a4450a9e602bbeabce12f5b5dd28d81c319059088c034a645949d6b098  2dc364df5d3278b8.compute.dxil
 f9fa7c5a957679e82bbc71c58876bb8aa4f77ad3f1ff15df305e053498db89aa  2dc364df5d3278b8.compute.srvs
