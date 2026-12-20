@@ -112,7 +112,7 @@ fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u
 }
 
 /// What a buffer is for, for the counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Class {
     /// The positions' pool.
@@ -644,6 +644,142 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     }
 }
 
+/// A span a list holds, as [`Span::chunks`] gives it: the buffer's id, its first and last chunk.
+pub(crate) type SpanRef = (u64, u32, u32);
+
+fn parse_check_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+}
+
+/// `LARP_SPARSE_CHECK=1` (or `on`, `true`; off by default): before a submission's lists go to
+/// the card, [`check`] looks at every chunk of a reserved buffer they hold a span of. It only
+/// logs.
+pub(crate) fn check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SPARSE_CHECK").is_ok_and(|v| parse_check_on(&v));
+        if on {
+            tracing::info!(
+                "sparse check (LARP_SPARSE_CHECK): every reserved chunk a submitted list holds is checked mapped \
+                 before the list goes to the card; logs only"
+            );
+        }
+        on
+    })
+}
+
+/// Lists and spans [`check`] has looked at, and the chunks it found unfit.
+static CHECK_LISTS: AtomicU64 = AtomicU64::new(0);
+static CHECK_SPANS: AtomicU64 = AtomicU64::new(0);
+static CHECK_BAD: AtomicU64 = AtomicU64::new(0);
+/// When [`check`] next says its counts ([`crate::host::now_us`]).
+static CHECK_REPORT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Why a chunk a list holds is not fit to be read or written by the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfit {
+    /// The buffer is not in the registry any more.
+    BufferGone,
+    /// The buffer ended: its chunks are being mapped to NULL.
+    BufferEnded,
+    /// The chunk has no memory: nothing maps it.
+    NoMemory,
+    /// The chunk has its memory, but its mapping has not been sent to a queue yet: the
+    /// submission's lists would reach a NULL mapping (writes dropped, reads undefined or zero).
+    NotSent,
+    /// The chunk is mapped but counts no user: it may be unmapped while the list runs.
+    NoUser,
+}
+
+/// A chunk [`check`] found unfit: the list, the buffer, the chunk, why, the buffer's class and
+/// the chunk's users.
+type Found = (u64, u64, u32, Unfit, Option<Class>, u32);
+
+/// The unfit chunks of the spans `lists` hold, queried through `get_entry` and `get_chunk`.
+fn unfit_with<'a, E: 'a>(
+    lists: &[(u64, Vec<SpanRef>)],
+    get_entry: impl Fn(u64) -> Option<(Class, bool, &'a E)>,
+    get_chunk: impl Fn(&'a E, u32) -> Option<(bool, u32)>,
+) -> Vec<Found> {
+    let mut bad = Vec::new();
+    for (list, held) in lists {
+        for &(id, first, last) in held {
+            let Some((class, dead, entry)) = get_entry(id) else {
+                bad.push((*list, id, first, Unfit::BufferGone, None, 0));
+                continue;
+            };
+            if dead {
+                bad.push((*list, id, first, Unfit::BufferEnded, Some(class), 0));
+                continue;
+            }
+            for c in first..=last {
+                let k = get_chunk(entry, c);
+                let why = match k {
+                    None => Some(Unfit::NoMemory),
+                    Some((false, _)) => Some(Unfit::NotSent),
+                    Some((true, 0)) => Some(Unfit::NoUser),
+                    Some((true, _)) => None,
+                };
+                if let Some(why) = why {
+                    bad.push((*list, id, c, why, Some(class), k.map_or(0, |(_, users)| users)));
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// The unfit chunks of the spans `lists` hold, by `buffers` (the registry's).
+fn unfit(buffers: &BTreeMap<u64, Entry>, lists: &[(u64, Vec<SpanRef>)]) -> Vec<Found> {
+    unfit_with(
+        lists,
+        |id| buffers.get(&id).map(|e| (e.class, e.dead, &e.chunks)),
+        |chunks, c| chunks.get(&c).map(|k| (k.mapped, k.users)),
+    )
+}
+
+/// Called after [`send`] for a submission, before its lists are executed: each of `lists` (the
+/// list's number and the spans it holds) should name only chunks whose mapping has been sent
+/// and that count a user. Anything else is logged with what it is (the first 32, then every
+/// 1,000th) and counted; nothing is changed.
+pub(crate) fn check(submission: u64, lists: &[(u64, Vec<SpanRef>)]) {
+    let spans: u64 = lists.iter().map(|(_, held)| held.len() as u64).sum();
+    let bad = unfit(&registry().buffers, lists);
+    CHECK_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+    CHECK_SPANS.fetch_add(spans, Ordering::Relaxed);
+    for (list, id, chunk, why, class, users) in bad {
+        let n = CHECK_BAD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_multiple_of(1000) {
+            tracing::error!(
+                submission,
+                list,
+                buffer = id,
+                chunk,
+                class = ?class,
+                users,
+                why = ?why,
+                found = n,
+                "sparse check: a submitted list holds a reserved chunk that is not fit for the card \
+                 (the first 32 are said, then every 1,000th)"
+            );
+        }
+    }
+    let now = crate::host::now_us();
+    let next = CHECK_REPORT_US.load(Ordering::Relaxed);
+    if now >= next
+        && CHECK_REPORT_US.compare_exchange(next, now + 60_000_000, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && next != 0
+    {
+        tracing::info!(
+            lists = CHECK_LISTS.load(Ordering::Relaxed),
+            spans = CHECK_SPANS.load(Ordering::Relaxed),
+            unfit = CHECK_BAD.load(Ordering::Relaxed),
+            "sparse check: submitted lists and the reserved spans they hold looked at since the start, and \
+             chunks found unfit"
+        );
+    }
+}
+
 /// A class's counts for the ray-tracing report.
 #[cfg(feature = "diagnostics")]
 pub(crate) struct Counts {
@@ -747,7 +883,9 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use std::collections::BTreeMap;
+
+    use super::{Class, TileRun, Unfit, coalesce_runs, idle_cutoff, idle_timeout_for, parse_check_on, unfit_with};
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
@@ -799,6 +937,56 @@ mod tests {
             vec![
                 TileRun { tile: 0, tiles: 32, heap_tile: Some(100) },
                 TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_check_on_is_opt_in() {
+        for on in ["1", "on", "ON", "true", " True "] {
+            assert!(parse_check_on(on), "{on:?} should enable LARP_SPARSE_CHECK");
+        }
+        for off in ["", "0", "off", "false", "yes", "2"] {
+            assert!(!parse_check_on(off), "{off:?} should not enable LARP_SPARSE_CHECK");
+        }
+    }
+
+    #[test]
+    fn unfit_reports_every_unhealthy_state_and_passes_mapped_used_chunks() {
+        let mut buffers: BTreeMap<u64, (Class, bool, BTreeMap<u32, (bool, u32)>)> = BTreeMap::new();
+        buffers.insert(
+            1,
+            (
+                Class::Structures,
+                false,
+                BTreeMap::from([
+                    (0, (true, 2)),  // healthy
+                    (1, (false, 1)), // not sent
+                    (2, (true, 0)),  // no user
+                    // chunk 3 missing -> NoMemory
+                ]),
+            ),
+        );
+        buffers.insert(2, (Class::Positions, true, BTreeMap::from([(0, (true, 1))])));
+
+        let lists = vec![
+            (10, vec![(1, 0, 3)]),
+            (11, vec![(2, 0, 1), (99, 4, 5)]),
+            (12, vec![(1, 0, 0)]),
+        ];
+        let found = unfit_with(
+            &lists,
+            |id| buffers.get(&id).map(|(class, dead, chunks)| (*class, *dead, chunks)),
+            |chunks, c| chunks.get(&c).copied(),
+        );
+        assert_eq!(
+            found,
+            vec![
+                (10, 1, 1, Unfit::NotSent, Some(Class::Structures), 1),
+                (10, 1, 2, Unfit::NoUser, Some(Class::Structures), 0),
+                (10, 1, 3, Unfit::NoMemory, Some(Class::Structures), 0),
+                (11, 2, 0, Unfit::BufferEnded, Some(Class::Positions), 0),
+                (11, 99, 4, Unfit::BufferGone, None, 0),
             ]
         );
     }

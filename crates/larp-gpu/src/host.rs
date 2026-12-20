@@ -14146,6 +14146,12 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // `LARP_SPARSE_CHECK`: every reserved chunk these lists hold has its
+        // mapping sent by now and counts a user (logs only).
+        if crate::sparse::check_on() {
+            let held: Vec<(u64, Vec<crate::sparse::SpanRef>)> = runs.iter().map(|l| (l.id(), l.held_spans())).collect();
+            crate::sparse::check(this_submission, &held);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
@@ -16726,6 +16732,16 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// The spans of reserved buffers the list holds ([`HostList::hold`]),
+    /// for `crate::sparse::check`.
+    pub(crate) fn held_spans(&self) -> Vec<crate::sparse::SpanRef> {
+        let mut out = Vec::new();
+        for thing in &self.deferred().held {
+            crate::rt::held_spans(thing.as_ref(), &mut out);
+        }
+        out
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
