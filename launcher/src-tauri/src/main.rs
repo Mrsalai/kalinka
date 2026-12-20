@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod benchmark;
 mod bindings;
 mod budget;
 mod config;
@@ -27,7 +28,7 @@ mod tests_contract;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,7 @@ struct Launcher {
     settings_io: Arc<Mutex<bool>>,
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
+    benchmark: Arc<benchmark::Control>,
 }
 
 impl Launcher {
@@ -60,6 +62,7 @@ impl Launcher {
             settings_io: Arc::default(),
             session: Arc::default(),
             runner: process::Runner::default(),
+            benchmark: Arc::default(),
         }
     }
 }
@@ -733,6 +736,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("virage", "https://github.com/VIrage-bench/VIrage"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -992,6 +996,9 @@ fn main() {
             {
                 api.prevent_close();
             }
+            if matches!(event, WindowEvent::Destroyed) {
+                window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
+            }
             window_state::event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
@@ -1016,6 +1023,10 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            benchmark_history,
+            start_benchmark,
+            stop_benchmark,
+            save_benchmark_report,
             diagnostics::build_diagnostics,
             runtime_status,
             runtimes::open_runtime_folder,
@@ -1091,4 +1102,66 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     assert!(!portable_directory(dir));
     fs::write(dir.join("launcher-config.json"), b"{}").unwrap();
     assert!(portable_directory(dir));
+}
+
+#[tauri::command]
+fn benchmark_history(state: State<'_, Launcher>) -> benchmark::Overview {
+    benchmark::overview(&state.base, &state.benchmark)
+}
+
+#[tauri::command]
+async fn start_benchmark(
+    state: State<'_, Launcher>,
+    config: Config,
+    request: benchmark::Request,
+) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| "Another installation or update is already in progress".to_owned())?;
+        if state.runner.busy() {
+            return Err("Close the game before starting VIrage.".into());
+        }
+        if state.benchmark.active.swap(true, Ordering::AcqRel) {
+            return Err("A benchmark is already running".into());
+        }
+        state.benchmark.cancel.store(false, Ordering::Release);
+        let result = benchmark::run(&state.base, &config, &request, &state.benchmark);
+        state.benchmark.active.store(false, Ordering::Release);
+        reply(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn stop_benchmark(state: State<'_, Launcher>) {
+    state.benchmark.cancel.store(true, Ordering::Release);
+}
+
+#[tauri::command]
+async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
+    use tauri_plugin_dialog::DialogExt;
+
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.len() > 16 * 1024 * 1024 {
+        return Err("Invalid benchmark report image".into());
+    }
+    async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("PNG", &["png"])
+            .set_file_name("vodka-virage-benchmark.png")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        reply(settings::atomic_write(&path, &png))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
