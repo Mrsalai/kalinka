@@ -26,17 +26,18 @@ fn window_error_message(error: &str, runtime_available: bool) -> String {
 }
 
 fn show_window_error(error: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
     use windows::core::{HSTRING, w};
 
     let message = window_error_message(error, tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
+    // Without an owner, the box can open behind other windows and look like a silent exit (#4345).
     unsafe {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(message),
             w!("VODKA Launcher"),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }
