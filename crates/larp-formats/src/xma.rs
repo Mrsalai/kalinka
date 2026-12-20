@@ -1204,6 +1204,18 @@ impl Channel {
     }
 }
 
+/// What a [`Decoder`] carries from one frame into the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Carry {
+    /// Each channel's last block length (unused channels as new).
+    pub block_len: [u16; 2],
+    /// Half a frame per channel, interleaved: the last block's tail before
+    /// its window, as decoded. Not 16-bit samples: for loud audio the tail
+    /// goes past full scale (by up to 3 dB with a sine window), and the
+    /// next frame's window and overlap bring it back.
+    pub samples: Vec<f32>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -1301,6 +1313,45 @@ impl Decoder {
     /// Forgets the overlap with earlier frames (a new stream or a seek).
     pub fn reset(&mut self) {
         self.ch = [Channel::new(), Channel::new()];
+    }
+
+    /// What this decoder carries into its next frame, for a stream that
+    /// goes on in another decoder (the console's XMA contexts of one voice
+    /// chain through an overlap buffer): each channel's last block length
+    /// and the half frame of overlap still to be added to.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(self.ch[c].out[i]);
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what another decoder of the same channels carried
+    /// ([`Decoder::carry`]); one of other channels is not taken.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || carry.samples.iter().any(|sample| !sample.is_finite())
+            || (0..self.channels).any(|c| {
+                let len = usize::from(carry.block_len[c]);
+                !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
+            })
+        {
+            return false;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = carry.samples[i * self.channels + c];
+            }
+        }
+        true
     }
 
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
@@ -2658,6 +2709,59 @@ mod tests {
             };
             assert_eq!(&actual[576 * channels..][..reference.len()], reference);
         }
+    }
+
+    #[test]
+    fn carry_resumes_the_next_decoder_like_one_stream() {
+        let payload: &[u8] = &[
+            0x10, 0x00, 0x01, 0x00, 0x00, 0xad, 0x00, 0x0c, 0x00, 0x03, 0xff, 0xff, 0xf8, 0x62,
+            0xb4, 0x03, 0xa6, 0x80, 0x06, 0x00, 0x03, 0xff, 0xff, 0x0c, 0x56, 0x60, 0x02, 0x0e,
+            0x2b, 0x40, 0x58, 0x7f, 0x00, 0x18, 0x00, 0x1f, 0xff, 0x86, 0x2b, 0x30, 0x02, 0x0e,
+            0x2b, 0x30, 0x04, 0x06, 0x2b, 0x30, 0x06, 0x0e, 0x2b, 0x40, 0x2b, 0x40, 0x03, 0x00,
+            0x00, 0xff, 0xff, 0xfe, 0x18, 0xac,
+        ];
+        let mut packet = [0; PACKET_BYTES];
+        packet[..payload.len()].copy_from_slice(payload);
+        let mut frames = Vec::new();
+        let mut next = Some(HEADER_BITS);
+        while let Some(at) = next {
+            let frame = read_frame(&packet, at).unwrap();
+            next = frame.next;
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 4);
+
+        let mut whole = Decoder::new(1, 48_000);
+        let mut expected = Vec::new();
+        for frame in &frames {
+            whole.decode(&frame.data, frame.bits, &mut expected).unwrap();
+        }
+        whole.flush(&mut expected);
+
+        let mut actual = Vec::new();
+        let mut first = Decoder::new(1, 48_000);
+        for frame in &frames[..2] {
+            first.decode(&frame.data, frame.bits, &mut actual).unwrap();
+        }
+        let carry = first.carry();
+        let mut second = Decoder::new(1, 48_000);
+        assert!(second.resume(&carry));
+        for frame in &frames[2..] {
+            second.decode(&frame.data, frame.bits, &mut actual).unwrap();
+        }
+        second.flush(&mut actual);
+        assert_eq!(actual, expected);
+
+        assert!(!Decoder::new(2, 48_000).resume(&carry));
+        let mut bad = carry.clone();
+        bad.samples[0] = f32::NAN;
+        assert!(!Decoder::new(1, 48_000).resume(&bad));
+        let mut bad = carry.clone();
+        bad.block_len[0] = 192;
+        assert!(!Decoder::new(1, 48_000).resume(&bad));
+        let mut bad = carry;
+        bad.samples.pop();
+        assert!(!Decoder::new(1, 48_000).resume(&bad));
     }
 
     #[test]

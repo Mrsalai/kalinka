@@ -30,6 +30,37 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read a switch whose default is the caller's: `Some(true)` for an on
+/// word, `Some(false)` for an off word, and `None` when unset or empty (or
+/// an unknown value, with a warning). One pair of surrounding double quotes
+/// is ignored, as cmd keeps them: `set LARP_X="0"` stores `"0"`.
+pub fn asked(name: &str) -> Option<bool> {
+    asked_in(name, std::env::var_os(name).as_deref())
+}
+
+/// [`asked`] of a value already read; `name` is only for the warning.
+pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    let raw = value?;
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("{name}: {raw:?} is not Unicode text, its default is kept; use 1 or 0");
+        return None;
+    };
+    let text = text.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(text, str::trim);
+    match text.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        "" => None,
+        _ => {
+            tracing::warn!("{name}: {raw:?} is not a switch word, its default is kept; use 1 or 0");
+            None
+        }
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so

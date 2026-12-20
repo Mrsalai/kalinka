@@ -9,18 +9,19 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Supported convolutions run on dedicated workers by default.
 //!
-//! Mono convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
+//! Convolutions of 1024-frame blocks are computed on the CPU ([`conv`]):
 //! the only streams the title activates (one wet-only convolution on each
 //! channel of its two reverb submixes; four 256-frame mixer blocks make one
-//! command, gains 1 and 1). The impulse response is
+//! command, gains 1 and 1). The descriptor has no channel layout for the
+//! impulse response, so it is one response applied to each stream channel.
+//! The impulse response is
 //! the title's wave asset as stored, in the coprocessor's own layout:
 //! 2048-float partitions of interleaved complex bins (a last partition
 //! starting with the word 0xFFFFACE1 is a marker, not response), convolved
 //! with a ring of the input blocks' spectra. The title's code computes no
 //! transform, so the layout is read off the assets, not off the code.
-// shortcut: stereo and 512-frame convolutions, and the other block
-// transforms, are not computed (the title activates none); their outputs
-// are zeros.
+// shortcut: 512-frame convolutions and the other block transforms are not
+// computed (the title activates none); their outputs are zeros.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -43,6 +44,33 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+
+/// Whether the CPU convolution reverb is enabled (`LARP_DSP_REVERB`, and
+/// `LARP_DSP_CONVOLVE` as an alias; on unless an off word turns it off).
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let ask = |name: &str| {
+            larp_core::switch::asked_in(name, std::env::var_os(name).as_deref())
+        };
+        let enabled = ask("LARP_DSP_REVERB").or_else(|| ask("LARP_DSP_CONVOLVE")).unwrap_or(true);
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the command's gain ramp.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2], frames: usize, channels: usize) {
+    let step = (gains[1] - gains[0]) / frames as f32;
+    for (i, (dst, &src)) in output.iter_mut().zip(input).enumerate() {
+        let frame = i / channels;
+        let gain = gains[0] + step * frame as f32;
+        let value = src * gain;
+        *dst = if value.is_finite() { value } else { 0.0 };
+    }
+}
 
 pub struct Dsp {
     max_streams: u32,
@@ -77,9 +105,12 @@ pub struct Stream {
     id: u32,
     asynchronous: bool,
     blocks: Blocks,
-    /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
-    /// `None` for every other stream, whose output is silence.
-    conv: Mutex<Option<conv::Convolver>>,
+    /// A convolution of 1024-frame blocks, one convolver per channel,
+    /// computed here ([`conv`]); empty for every other stream, whose output
+    /// is silence.
+    conv: Mutex<Vec<conv::Convolver>>,
+    /// True for a stream `conv` computes (convolution of 1024-frame blocks).
+    convolve: bool,
 }
 
 const MAX_IN_FLIGHT: u32 = 2;
@@ -641,8 +672,9 @@ pub mod conv {
 
             fft(&mut self.fft_re, &mut self.fft_im, true, self.kernels);
 
-            let gain_start = gains[0];
-            let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
+            let gain_start = if gains[0].is_finite() { gains[0] } else { 0.0 };
+            let gain_end = if gains[1].is_finite() { gains[1] } else { 0.0 };
+            let gain_step = (gain_end - gain_start) / (BLOCK as f32);
             #[cfg(target_arch = "x86_64")]
             if self.kernels.avx2_fma {
                 // SAFETY: DspKernels::select checked both CPU features.
@@ -654,7 +686,8 @@ pub mod conv {
                 .enumerate()
             {
                 let gain = gain_start + gain_step * (i as f32);
-                *dst = re * IFFT_SCALE * gain;
+                let value = re * IFFT_SCALE * gain;
+                *dst = if value.is_finite() { value } else { 0.0 };
             }
         }
     }
@@ -928,18 +961,28 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
+    let mut conv = Vec::new();
+    if kind == CONVOLUTION && frames == conv::BLOCK as u32 {
         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
         // SAFETY: the title's impulse response, `ir_floats` floats, read
         // (copied) here at activation as the hardware takes it.
         let ir = (!ir.is_null() && ir_floats != 0)
             .then(|| unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) });
-        ir.and_then(conv::Convolver::new)
-    } else {
-        None
-    };
+        if let Some(ir) = ir {
+            for _ in 0..channels {
+                match conv::Convolver::new(ir) {
+                    Some(c) => conv.push(c),
+                    None => {
+                        conv.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let convolve = !conv.is_empty();
     static IDS: AtomicU32 = AtomicU32::new(0);
-    let async_mode = conv.is_some() && asynchronous();
+    let async_mode = convolve && asynchronous();
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -954,6 +997,7 @@ pub extern "system" fn XDspActivate(
         asynchronous: async_mode,
         blocks: Blocks::default(),
         conv: Mutex::new(conv),
+        convolve,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -996,9 +1040,10 @@ pub extern "system" fn XDspSubmitCommand(
     let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
     let input = if s.asynchronous {
         let copy = !command.output.is_null() && !command.input.is_null();
+        let samples = (s.frames * s.channels) as usize;
         s.blocks.reserve(copy, next).map(|mut block| {
-            // SAFETY: mono 1024-frame convolution input block.
-            let raw = unsafe { std::slice::from_raw_parts(command.input, conv::BLOCK) };
+            // SAFETY: convolution input block of `frames * channels` floats.
+            let raw = unsafe { std::slice::from_raw_parts(command.input, samples) };
             block.clear();
             block.extend_from_slice(raw);
             block
@@ -1037,36 +1082,59 @@ fn run(job: Job) {
     let mut result = S_OK;
     if !output.is_null() {
         let mut conv = s.conv.lock().unwrap_or_else(|e| e.into_inner());
+        let channels = s.channels as usize;
+        let frames = s.frames as usize;
+        let samples = frames * channels;
         let inline;
-        let given: Option<&[f32; conv::BLOCK]> = match input.as_deref() {
-            Some(copied) => copied.try_into().ok(),
-            None if !title_input.is_null() && conv.is_some() => {
-                // The title can convolve in place. Finish reading its input
-                // before borrowing any of the same samples for output.
+        let source: Option<&[f32]> = match input.as_deref() {
+            Some(copied) => Some(copied),
+            None if !title_input.is_null() && s.convolve && samples != 0 => {
+                // The title can convolve in place. Copy its input before
+                // borrowing any of the same samples for output.
                 // SAFETY: synchronous submission keeps the full input block live.
-                inline = unsafe { title_input.cast::<[f32; conv::BLOCK]>().read_unaligned() };
+                inline = unsafe { std::slice::from_raw_parts(title_input, samples).to_vec() };
                 Some(&inline)
             }
             None => None,
         };
-        match (conv.as_mut(), given) {
-            (Some(c), Some(in_arr)) => {
-                // SAFETY: output holds one block and input is a private copy.
-                let out_slice = unsafe { std::slice::from_raw_parts_mut(output, conv::BLOCK) };
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    c.process(in_arr, gains, out_slice);
-                }));
-                if ran.is_err() {
-                    tracing::error!("audio DSP: convolution panicked; outputting silence and disabling stream reverb");
-                    out_slice.fill(0.0);
-                    *conv = None;
-                    result = E_FAIL;
+        match (s.convolve && conv.len() == channels, source) {
+            (true, Some(in_slice)) => {
+                // SAFETY: output holds one block of the stream.
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(output, samples) };
+                if !reverb_enabled() {
+                    dry_passthrough(in_slice, out_slice, gains, frames, channels);
+                } else {
+                    let mut in_ch = [0.0f32; conv::BLOCK];
+                    let mut out_ch = [0.0f32; conv::BLOCK];
+                    let mut failed = false;
+                    for ch in 0..channels {
+                        for i in 0..frames {
+                            in_ch[i] = in_slice[i * channels + ch];
+                        }
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            conv[ch].process(&in_ch, gains, &mut out_ch);
+                        }));
+                        if ran.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        for i in 0..frames {
+                            out_slice[i * channels + ch] = out_ch[i];
+                        }
+                    }
+                    if failed {
+                        tracing::error!("audio DSP: convolution panicked; outputting silence and disabling stream reverb");
+                        out_slice.fill(0.0);
+                        conv.clear();
+                        result = E_FAIL;
+                    }
                 }
             }
             _ => {
-                let samples = (s.frames * s.channels) as usize;
-                // SAFETY: title's output buffer holds one block of the stream.
-                unsafe { std::ptr::write_bytes(output, 0, samples) };
+                if samples != 0 {
+                    // SAFETY: title's output buffer holds one block of the stream.
+                    unsafe { std::ptr::write_bytes(output, 0, samples) };
+                }
             }
         }
     }
