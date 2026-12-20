@@ -1247,6 +1247,14 @@ pub(crate) fn resizing() {
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
 /// 0 unknown (not queried yet), 1 unsupported, 2 supported.
 static VSYNC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+/// Latest `estimated_vram_usage_in_bytes` reported by `slDLSSGGetState` (0 if unknown).
+static DLSSG_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Latest estimated DLSS-G VRAM usage in bytes from `slDLSSGGetState`, or `0` if unreported.
+#[allow(dead_code)]
+pub(crate) fn dlssg_estimated_vram_bytes() -> u64 {
+    DLSSG_VRAM_BYTES.load(Relaxed)
+}
 
 /// Whether Streamline's `slDLSSGGetState` reported `is_vsync_support_available`.
 pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
@@ -1279,6 +1287,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     if dlssg_result_ok(result) {
+        DLSSG_VRAM_BYTES.store(state.estimated_vram_usage_in_bytes, Relaxed);
         if result == RESULT_WARN_OUT_OF_VRAM {
             static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED_VRAM.swap(true, Relaxed) {

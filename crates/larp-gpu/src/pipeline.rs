@@ -1499,6 +1499,7 @@ pub(crate) fn startup_active() -> bool {
 
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
+    total_ram_gib,
 };
 pub use make::with_render_phase_preloads;
 

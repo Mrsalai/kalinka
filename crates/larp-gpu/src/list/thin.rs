@@ -1788,6 +1788,11 @@ pub fn set_stream_topology(physical: usize, background: usize) {
     let _ = TOPOLOGY.set((physical, background));
 }
 
+/// Physical fast cores reported by [`set_stream_topology`], or `0` if unknown.
+pub(crate) fn physical_fast_cores() -> usize {
+    TOPOLOGY.get().map_or(0, |t| t.0)
+}
+
 fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)

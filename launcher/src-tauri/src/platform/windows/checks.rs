@@ -575,6 +575,8 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
         if facts.ram_gb < 15.0 {
             status = Status::Warn;
             notes.push(format!("{:.0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.", facts.ram_gb));
+        } else if facts.ram_gb <= 16.5 {
+            notes.push(format!("{:.0} GB RAM (pipeline and streaming workers are capped at 4; keep the pagefile System Managed and close heavy background apps).", facts.ram_gb));
         } else {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }

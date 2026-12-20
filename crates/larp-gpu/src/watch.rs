@@ -106,7 +106,26 @@ const WW_STRIPE_SHIFT: usize = 26;
 const WW_SHARDS: usize = 64;
 const JOURNAL_PAGE_STRIPE_SHIFT: usize = WW_STRIPE_SHIFT - 16; // 1024 * 64 KiB = 64 MiB
 const JOURNAL_SHARDS: usize = WW_SHARDS;
-static WRITE_WATCH_LOCKS: [Mutex<()>; WW_SHARDS] = [const { Mutex::new(()) }; WW_SHARDS];
+/// Cache-line padding so adjacent stripe locks/counters never share a 64 B line.
+#[repr(align(64))]
+struct Aligned<T>(T);
+
+impl<T> Aligned<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for Aligned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+static WRITE_WATCH_LOCKS: [Aligned<Mutex<()>>; WW_SHARDS] =
+    [const { Aligned::new(Mutex::new(())) }; WW_SHARDS];
 static JOURNALS: [RwLock<crate::shadow::cold_skip::Written>; JOURNAL_SHARDS] =
     [const { RwLock::new(crate::shadow::cold_skip::Written::new()) }; JOURNAL_SHARDS];
 /// With `LARP_DIRTY_4K`: `(last_ask, prev_ask, mask_4k)` per 64 KiB page for
@@ -115,8 +134,8 @@ static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; JOURNAL_SHARDS] 
     [const { RwLock::new(BTreeMap::new()) }; JOURNAL_SHARDS];
 /// In-flight guarded write notes between `guard()` releasing `GUARDS` and
 /// `journal_record_and_read_marked()` updating `JOURNALS`, per journal shard.
-static PENDING_JOURNAL_NOTES: [AtomicUsize; JOURNAL_SHARDS] =
-    [const { AtomicUsize::new(0) }; JOURNAL_SHARDS];
+static PENDING_JOURNAL_NOTES: [Aligned<AtomicUsize>; JOURNAL_SHARDS] =
+    [const { Aligned::new(AtomicUsize::new(0)) }; JOURNAL_SHARDS];
 
 /// Whether refreshes of stale write-watched pages copy only the 4 KiB sub-pages
 /// reported by `GetWriteWatch` (`LARP_DIRTY_4K=0` disables; on by default).
@@ -1155,9 +1174,11 @@ const BLOCK: usize = PAGE;
 /// protecting off-lock `VirtualProtect` calls.
 const STRIPE_BLOCKS: usize = 16;
 const BLOCK_STRIPES: usize = u64::BITS as usize;
-static BLOCK_LOCKS: [Mutex<()>; BLOCK_STRIPES] = [const { Mutex::new(()) }; BLOCK_STRIPES];
+static BLOCK_LOCKS: [Aligned<Mutex<()>>; BLOCK_STRIPES] =
+    [const { Aligned::new(Mutex::new(())) }; BLOCK_STRIPES];
 /// Number of off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight per stripe.
-static OFF_LOCK_OPEN: [AtomicUsize; BLOCK_STRIPES] = [const { AtomicUsize::new(0) }; BLOCK_STRIPES];
+static OFF_LOCK_OPEN: [Aligned<AtomicUsize>; BLOCK_STRIPES] =
+    [const { Aligned::new(AtomicUsize::new(0)) }; BLOCK_STRIPES];
 /// Incremented whenever [`views_mapped`] runs so off-lock arming re-checks for new aliases.
 static VIEW_EPOCH: AtomicU64 = AtomicU64::new(0);
 

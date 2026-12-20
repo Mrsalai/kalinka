@@ -42,7 +42,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -113,8 +113,11 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Whether any queued calls have not yet finished running. False when off.
+/// `Acquire` pairs with the `Release` stores made under `LINE`: reading
+/// `PUSHED` before `DONE` can only transiently overestimate pending work,
+/// which `wait_all` resolves under the mutex.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && PUSHED.load(Acquire) != DONE.load(Acquire)
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -182,7 +185,7 @@ fn push(work: Work) {
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    PUSHED.store(line.pushed, Release);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
@@ -269,7 +272,7 @@ fn worker() {
         {
             let mut line = lock();
             line.done += 1;
-            DONE.store(line.done, SeqCst);
+            DONE.store(line.done, Release);
         }
         RAN.notify_all();
     }

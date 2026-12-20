@@ -101,11 +101,13 @@ const MAX_ORDER: usize = 20;
 
 // Adapted from ExzoTikStyle's larpcity/larp#6758. This replaces the
 // kept-page bitmap, so warm and buddy ownership never overlap.
-/// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
+/// Maximum committed bytes retained in the per-order warm LIFO pool under healthy headroom.
 const WARM_CAP_NORMAL: u64 = 512 << 20;
-/// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
+/// Reduced default warm pool cap on systems with 16 GiB or less of physical RAM.
+const WARM_CAP_RAM_16G: u64 = 256 << 20;
+/// Reduced warm pool cap when memory headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
-/// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
+/// Warm pool cap when memory headroom drops below [`HEADROOM_CRITICAL`].
 const WARM_CAP_CRITICAL: u64 = 0;
 const HEADROOM_LOW: u64 = 6 << 30;
 const HEADROOM_CRITICAL: u64 = 3 << 30;
@@ -126,6 +128,13 @@ const MAX_RECLAIM_RETRIES: usize = 2;
 #[cfg(test)]
 static TEST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+fn warm_cap_for_ram(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb <= 16 => WARM_CAP_RAM_16G,
+        _ => WARM_CAP_NORMAL,
+    }
+}
+
 fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     match headroom {
         None => WARM_CAP_NORMAL,
@@ -140,7 +149,10 @@ fn configured_warm_cap() -> u64 {
     *LIMIT.get_or_init(|| {
         std::env::var("LARP_ARENA_KEEP").ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+            .map_or_else(
+                || warm_cap_for_ram(crate::pipeline::total_ram_gib()),
+                |mb| mb.saturating_mul(1 << 20),
+            )
     })
 }
 
@@ -161,7 +173,8 @@ fn cached_warm_cap() -> u64 {
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
+            let headroom = crate::pipeline::avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+            let cap = warm_cap_for_headroom(headroom);
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }
@@ -3982,5 +3995,14 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn warm_cap_for_ram_scales_down_on_16_gib() {
+        assert_eq!(warm_cap_for_ram(Some(15)), WARM_CAP_RAM_16G);
+        assert_eq!(warm_cap_for_ram(Some(16)), WARM_CAP_RAM_16G);
+        assert_eq!(warm_cap_for_ram(Some(17)), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_ram(Some(32)), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_ram(None), WARM_CAP_NORMAL);
     }
 }

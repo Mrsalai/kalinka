@@ -44,6 +44,7 @@ pub(crate) enum GpuFamily {
     Rdna2,
     Rdna3,
     Rdna4,
+    NvidiaAmpere,
     NvidiaBlackwell,
     Other,
 }
@@ -60,6 +61,7 @@ impl GpuFamily {
                 _ => Self::Other,
             },
             Vendor::Nvidia if blackwell(name) => Self::NvidiaBlackwell,
+            Vendor::Nvidia if ampere(name) => Self::NvidiaAmpere,
             _ => Self::Other,
         }
     }
@@ -558,6 +560,22 @@ fn blackwell(name: &str) -> bool {
             }))
 }
 
+fn ampere(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    words.clone().any(|word| word == "AMPERE")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "BLACKWELL" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model
+                    .strip_suffix("TI")
+                    .or_else(|| model.strip_suffix('M'))
+                    .unwrap_or(model);
+                matches!(digits.as_bytes(), [b'3', b'0', b'5'..=b'9', b'0'..=b'9'])
+                    || matches!(digits.as_bytes(), [b'A', b'1'..=b'6', b'0'..=b'9', b'0', b'0'])
+            }))
+}
+
 fn affected_shadow_driver(umd: Option<u64>) -> bool {
     // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
     umd.is_some_and(|version| {
@@ -736,6 +754,10 @@ mod tests {
             (AMD, 0x7550, "RX 9070 XT", Vendor::Amd, Rdna4),
             (AMD, 0x7590, "RX 9060 XT", Vendor::Amd, Rdna4),
             (AMD, 0xffff, "Blackwell", Vendor::Amd, Other),
+            (NVIDIA, 0x2484, "NVIDIA GeForce RTX 3070", Vendor::Nvidia, NvidiaAmpere),
+            (NVIDIA, 0x2203, "GeForce RTX 3090 Ti", Vendor::Nvidia, NvidiaAmpere),
+            (NVIDIA, 0x24b0, "NVIDIA RTX A4000", Vendor::Nvidia, NvidiaAmpere),
+            (NVIDIA, 0x26b1, "NVIDIA RTX 6000 Ada Generation", Vendor::Nvidia, Other),
             (NVIDIA, 0x7550, "RTX 4090", Vendor::Nvidia, Other),
             (NVIDIA, 0x73df, "GeForce RTX 5080", Vendor::Nvidia, NvidiaBlackwell),
             (0x8086, 0x73f0, "Intel Arc", Vendor::Intel, Other),
