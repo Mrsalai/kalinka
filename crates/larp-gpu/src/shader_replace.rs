@@ -1417,7 +1417,10 @@ fn apply_group_base(user_data: &mut Vec<UserData>, group_base: Option<u32>) -> R
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+    apply_file(hash, stage, file(hash, stage)?, host)
+}
+
+fn apply_file<'a>(hash: &str, stage: &str, file: &'a File, host: &mut HostShader) -> Option<&'a Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -2273,5 +2276,101 @@ mod tests {
             });
             assert!(undeclared.is_none(), "undeclared binding in compiled 2561: {undeclared:?}");
         }
+    }
+
+    fn test_compute_host(user_data: Vec<larp_shader::emit::UserData>) -> larp_shader::emit::HostShader {
+        larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: vec![[0; 4]; 5],
+            static_samplers: vec![larp_shader::emit::StaticSampler::from_words([0; 4]); 5],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![super::SLOT_TABLES, super::SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    fn test_replacement_file(group_base: Option<u32>) -> File {
+        File {
+            path: std::path::PathBuf::from("2561af9577c47289.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            interface: None,
+            heap: false,
+            group_base,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn group_base_changes_replacement_identity() {
+        let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+        let id_of = |group_base| {
+            let folder = Replacements {
+                files: std::collections::HashMap::from([(key, test_replacement_file(group_base))]),
+                shadow_od: OnceLock::new(),
+            };
+            folder.identity(false)
+        };
+        let none = id_of(None);
+        let at_8 = id_of(Some(8));
+        let at_9 = id_of(Some(9));
+        assert_ne!(none, at_8);
+        assert_ne!(at_8, at_9);
+        assert_ne!(none, at_9);
+    }
+
+    #[test]
+    fn apply_file_wires_and_guards_group_base() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+
+        let gb_root = RootType::Other(USER_GROUP_BASE);
+        let file = test_replacement_file(Some(8));
+        let mut host = test_compute_host(vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ]);
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut host).is_some());
+        assert_eq!(host.user_data_dwords(), 12);
+        assert!(host.user_data.contains(&UserData { index: 8, slot: 0, root: gb_root, dword: 0 }));
+
+        // Collision at dword 8 is refused without mutating host.
+        let mut colliding = test_compute_host(vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+        ]);
+        let before = colliding.clone();
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut colliding).is_none());
+        assert_eq!(colliding, before);
+
+        // Mismatched existing USER_GROUP_BASE dword is refused without mutating host.
+        let mut mismatched = test_compute_host(vec![
+            UserData { index: 9, slot: 0, root: gb_root, dword: 0 },
+        ]);
+        let before = mismatched.clone();
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut mismatched).is_none());
+        assert_eq!(mismatched, before);
     }
 }
