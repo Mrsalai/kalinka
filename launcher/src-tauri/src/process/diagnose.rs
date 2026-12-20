@@ -6,6 +6,9 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
     // A title line may itself quote a timestamp. Only a complete header at
     // the start of a line can end the previous report.
     let mut end = text.len();
+    // The title's crash reporter records its own breakpoint right after the
+    // fault it reports. Prefer that fault, from the same child, when present.
+    let mut reporter: Option<(u64, &str)> = None;
     text.rmatch_indices("unix time ")
         .find_map(|(start, marker)| {
             if start != 0 && !text[..start].ends_with('\n') {
@@ -16,8 +19,42 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
             let process = process.parse::<u32>().ok()?;
             let time = time.parse::<u64>().ok()?;
             end = start;
-            (process == pid && time >= started).then_some(body.trim())
+            if process != pid || time < started {
+                return None;
+            }
+            let body = body.trim();
+            match reporter {
+                None if body.lines().next().is_some_and(reporter_breakpoint) => {
+                    reporter = Some((time, body));
+                    None
+                }
+                // Only the record just before the reporter's, an unhandled
+                // exception no later than it and inside the window, is the
+                // fault it reports. Anything else leaves the reporter's record.
+                Some((at, own)) => Some(
+                    if unhandled_fault(body)
+                        && at.checked_sub(time).is_some_and(|gap| gap <= REPORTER_WINDOW.as_secs())
+                    {
+                        body
+                    } else {
+                        own
+                    },
+                ),
+                None => Some(body),
+            }
         })
+        .or(reporter.map(|(_, body)| body))
+}
+
+fn unhandled_fault(body: &str) -> bool {
+    body.lines().next().is_some_and(|header| {
+        let header = header.trim();
+        !reporter_breakpoint(header)
+            && header
+                .strip_prefix("larp: ")
+                .unwrap_or(header)
+                .starts_with("unhandled exception ")
+    })
 }
 
 pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
@@ -139,7 +176,9 @@ pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
 /// fault, the exit status only how the process ended. `lower` holds only
 /// this child's evidence (its stderr fault, or its own crash record).
 pub(super) fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
-    if exit != 0xC000_0409 {
+    // Likewise 0x80000003 when the title's crash reporter stopped on its own
+    // breakpoint after another fault: the evidence keeps that fault.
+    if !matches!(exit, 0xC000_0409 | 0x8000_0003) {
         return None;
     }
     last_unhandled(lower).filter(|&(code, _)| code != exit)
@@ -309,6 +348,9 @@ pub(super) fn diagnose_run(
             format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (System → Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
             if game_offset == Some(0x3e42541) {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if matches!(game_offset, Some(0x2237178 | 0x2237320)) {

@@ -861,3 +861,118 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }
+
+const REPORTER: &str =
+    "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+
+#[test]
+fn the_crash_reporters_breakpoint_does_not_hide_the_fault_before_it() {
+    // #3251: an access violation, then the reporter's breakpoint a second later.
+    let fault = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x4e4fa5a (read 0x1118d60d20: reserved, never committed)";
+    let first = REPORTER.replace("unhandled", "first-chance");
+    let d = diagnostics(&[
+        fault,
+        "  rax 0x0 rbx 0x1",
+        "  #0  larp-image-b99f876b74d4a77f.dll+0x4e4fa5a",
+        &first,
+        "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0",
+        REPORTER,
+    ]);
+    assert_eq!(d.fault, [fault.trim_start_matches("larp: ")]);
+    let tail = d.fault.join("\n");
+    let message = diagnose_run(Kind::Play, BREAK_EXIT, None, &tail);
+    assert!(message.contains("inside game code"), "{message}");
+    assert!(!message.contains("Breakpoint"), "{message}");
+    let lower = tail.to_ascii_lowercase();
+    assert_eq!(primary_exception(0x8000_0003, &lower).map(|(code, _)| code), Some(0xc000_0005));
+
+    // #2877: another game assertion keeps its own site.
+    let assert = "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x4ffd8b8";
+    let d = diagnostics(&[assert, REPORTER]);
+    assert_eq!(d.fault, [assert.trim_start_matches("larp: ")]);
+    let lower = d.fault.join("\n").to_ascii_lowercase();
+    assert_eq!(primary_exception(0x8000_0003, &lower), None);
+    assert_eq!(
+        fault_site(&lower, 0x8000_0003),
+        Some(("larp-image-b99f876b74d4a77f.dll", 0x4ffd8b8))
+    );
+
+    // Alone, or after anything but an unhandled exception, it is the title's
+    // assert and stays the fault.
+    for lines in [
+        vec![REPORTER],
+        vec![&first[..], REPORTER],
+        vec!["larp: host GPU failure: device removed", REPORTER],
+    ] {
+        let d = diagnostics(&lines);
+        assert_eq!(d.fault, [REPORTER.trim_start_matches("larp: ")], "{lines:?}");
+        let message = diagnose_run(Kind::Play, BREAK_EXIT, None, &d.fault.join("\n"));
+        assert!(message.contains("Breakpoint (0x80000003)"), "{message}");
+    }
+    // Another image's breakpoint at the same offset is not the reporter's.
+    let other = REPORTER.replace("b99f876b74d4a77f", "0123456789abcdef");
+    let d = diagnostics(&[fault, &other]);
+    assert_eq!(d.fault, [other.trim_start_matches("larp: ")]);
+}
+
+#[test]
+fn the_archive_hint_survives_the_crash_reporters_breakpoint() {
+    // #2824: a failed archive read, the archive assert, then the reporter.
+    let d = diagnostics(&[PACKS_FAILURE, PACKS_FAILURE, BREAK, "  #0  x", REPORTER]);
+    assert_eq!(d.fault, [BREAK.trim_start_matches("larp: ")]);
+    assert_eq!(
+        d.archive_hint(Kind::Play, BREAK_EXIT),
+        Some("The game could not read packs.rpf. Verify your game files and try again.")
+    );
+}
+
+#[test]
+fn crash_records_prefer_the_fault_before_the_reporters_breakpoint() {
+    let fault = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x7e1f1d (read 0x1e71a63e0b0: nothing mapped there)";
+    let log = format!(
+        "unix time 1797364956, process 12792\n{fault}\n  #0  nvwgf2umx.dll+0x7e1f1d\n\
+         unix time 1797364957, process 12792\n{REPORTER}\n  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0\n"
+    );
+    let record = latest_crash_record(&log, 12792, 1797364900).unwrap();
+    assert!(record.starts_with(fault), "{record}");
+    assert_eq!(
+        primary_exception(0x8000_0003, &record.to_ascii_lowercase())
+            .map(|(code, site)| (code, site.map(|s| s.0))),
+        Some((0xc000_0005, Some("nvwgf2umx.dll")))
+    );
+    // Only this child's own fault, from this launch and close to the reporter.
+    let reporter_only = |log: &str, started| {
+        latest_crash_record(log, 12792, started).is_some_and(|r| r.starts_with(REPORTER))
+    };
+    assert!(reporter_only(&log, 1797364957));
+    assert!(reporter_only(&log.replacen("process 12792", "process 1", 1), 1797364900));
+    assert!(reporter_only(&log.replacen("1797364956", "1797364900", 1), 1797364800));
+    // A later record of the same child that is not the reporter's still wins.
+    let later = format!("{log}unix time 1797364958, process 12792\nlarp: panic on thread \"main\": stopped\n");
+    assert!(latest_crash_record(&later, 12792, 1797364900).unwrap().starts_with("larp: panic"));
+}
+
+#[test]
+fn crash_records_keep_the_reporter_unless_a_fault_just_precedes_it() {
+    let fault = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x7e1f1d (read 0x1e71a63e0b0: nothing mapped there)";
+    let window = REPORTER_WINDOW.as_secs();
+    let log = |first: &str, at: u64| {
+        format!(
+            "unix time {at}, process 12792\n{first}\n  #0  x\n\
+             unix time 1797364960, process 12792\n{REPORTER}\n"
+        )
+    };
+    let picked = |first: &str, at: u64| {
+        latest_crash_record(&log(first, at), 12792, 1797364000).map(|r| r.lines().next().unwrap().to_owned())
+    };
+    let reporter = Some(REPORTER.to_owned());
+    // The window boundary is inclusive.
+    assert_eq!(picked(fault, 1797364960 - window), Some(fault.to_owned()));
+    assert_eq!(picked(fault, 1797364960 - window - 1), reporter);
+    // A record stamped after the reporter's is not the fault it reports.
+    assert_eq!(picked(fault, 1797364961), reporter);
+    // Neither is an earlier record of the same child that names no fault.
+    assert_eq!(picked("larp: host GPU failure: device removed", 1797364959), reporter);
+    assert_eq!(picked(&REPORTER.replace("unhandled", "first-chance"), 1797364959), reporter);
+    assert_eq!(picked(REPORTER, 1797364959), reporter);
+}

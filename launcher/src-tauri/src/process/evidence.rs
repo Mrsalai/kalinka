@@ -38,6 +38,23 @@ pub(super) fn archive_breakpoint(header: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The title's own crash reporter stops on this breakpoint within a second
+/// of the fault it reports (#2399, #2824, #3251). It names no fault itself.
+/// Alone it is still the title's assert, so callers keep it then.
+pub(super) fn reporter_breakpoint(header: &str) -> bool {
+    let header = header.trim();
+    header
+        .strip_prefix("larp: ")
+        .unwrap_or(header)
+        .eq_ignore_ascii_case(
+            "unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0",
+        )
+}
+
+/// How long after a fault the reporter's breakpoint still belongs to it. The
+/// logs show 0 to 1 s; a later assert of the title's own is not the reporter's.
+pub(super) const REPORTER_WINDOW: Duration = Duration::from_secs(5);
+
 /// Only the loader's trapping policy emits this header (YCX81, #1327).
 pub(super) fn trapped_import(line: &str) -> Option<&str> {
     let import = line
@@ -103,6 +120,8 @@ pub(super) struct Diagnostics {
     pub(super) panic: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    /// When `fault` was an unhandled exception header: when it was seen.
+    pub(super) fault_at: Option<Instant>,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
     pub(super) terminal_backtrace: bool,
@@ -136,6 +155,16 @@ impl Diagnostics {
             || trimmed.starts_with("larp: windows commit limit reached")
             || trimmed.starts_with("llvm error: out of memory")
         {
+            // The reporter's breakpoint after a fault: keep that fault, its
+            // title output and its archive evidence.
+            if reporter_breakpoint(trimmed)
+                && self.fault_at.is_some_and(|at| at.elapsed() <= REPORTER_WINDOW)
+            {
+                return;
+            }
+            self.fault_at = trimmed
+                .starts_with("larp: unhandled exception ")
+                .then(Instant::now);
             // #908: the runtime can continue after device creation failed. Only
             // the matching throw in this child can tie a later fault to the SDK.
             self.sdk = (self.sdk == Some(SdkFailure::Host) && sdk_throw(trimmed))
