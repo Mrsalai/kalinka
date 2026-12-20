@@ -63,6 +63,9 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// Exclusive lease held during offline pipeline replay so two preparation
+/// processes cannot race on the creation records.
+const LOCK_FILE: &str = "created-pipelines.lock";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -1190,6 +1193,131 @@ mod stream_tests {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+pub(super) fn lock_creations(dir: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    opts.open(dir.join(LOCK_FILE))
+}
+
+pub(super) fn offline_list(dir: &Path) -> anyhow::Result<Vec<Listed>> {
+    offline_list_if_present(dir)?.ok_or_else(|| {
+        anyhow::anyhow!("no recorded pipeline list at {}", dir.join(FILE).display())
+    })
+}
+
+pub(super) fn offline_list_if_present(dir: &Path) -> anyhow::Result<Option<Vec<Listed>>> {
+    let path = dir.join(FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let (list, whole) = parse(&bytes);
+    anyhow::ensure!(
+        !list.is_empty() && whole == bytes.len() as u64,
+        "recorded pipeline list at {} is empty, invalid or truncated",
+        path.display()
+    );
+    Ok(Some(list))
+}
+
+/// Read-only preflight before opening a hardware device or taking the cache lease.
+pub(super) fn offline_list_available(dir: &Path) -> anyhow::Result<bool> {
+    if offline_list_if_present(dir)?.is_some() {
+        offline_containers(dir)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(super) fn offline_containers(dir: &Path) -> anyhow::Result<HashMap<String, StoredShader>> {
+    let path = dir.join(SHADERS_FILE);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.metadata()?.len();
+    let (containers, whole) = parse_shaders(BufReader::with_capacity(IO_BUFFER, file), None)?;
+    anyhow::ensure!(
+        whole > 0 && whole == len,
+        "recorded shader store at {} is invalid or truncated",
+        path.display()
+    );
+    Ok(containers)
+}
+
+pub(super) fn offline_keys(dir: &Path, quad: bool) -> anyhow::Result<HashSet<String>> {
+    let path = dir.join(if quad { QUADS_FILE } else { DRAWN_FILE });
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut keys = HashSet::new();
+    for key in text.lines().filter(|key| !key.is_empty()) {
+        anyhow::ensure!(
+            key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "recorded pipeline key at {} is malformed",
+            path.display()
+        );
+        keys.insert(key.to_owned());
+    }
+    Ok(keys)
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+
+    #[test]
+    fn offline_list_requires_a_complete_actual_record_and_preserves_compute_stage() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-offline-list-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        #[cfg(windows)]
+        {
+            let _lease = lock_creations(&dir).unwrap();
+            assert!(lock_creations(&dir).is_err(), "preparation must exclude another record writer");
+        }
+        drop(lock_creations(&dir).unwrap());
+        assert!(offline_list_if_present(&dir).unwrap().is_none(), "absence permits shader-only fallback");
+        assert!(offline_list(&dir).is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(offline_list_if_present(&dir).is_err(), "unreadable/non-file lists are fatal, not missing");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, TAG).unwrap();
+        assert!(offline_list_if_present(&dir).is_err(), "a corrupt list must not become fallback");
+        assert!(offline_list(&dir).is_err());
+        let mut body = vec![1, 5]; // One compute stage.
+        body.extend_from_slice(&0x0123456789abcdefu64.to_le_bytes());
+        body.push(0); // Plain compute description has no graphics state.
+        let mut bytes = TAG.to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(&path, &bytes).unwrap();
+        let list = offline_list(&dir).unwrap();
+        assert_eq!(list[0].shaders, vec![("compute", "0123456789abcdef".to_owned())]);
+        assert!(list[0].graphics().is_none());
+        bytes.push(1);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(offline_list(&dir).is_err(), "a truncated suffix must not report a complete replay");
+        assert!(offline_containers(&dir).unwrap().is_empty());
+        std::fs::write(dir.join(SHADERS_FILE), b"corrupted store").unwrap();
+        assert!(offline_containers(&dir).is_err());
+        assert!(offline_keys(&dir, true).unwrap().is_empty());
+        std::fs::write(dir.join(QUADS_FILE), b"truncated-key").unwrap();
+        assert!(offline_keys(&dir, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

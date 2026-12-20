@@ -358,7 +358,7 @@ impl DropEvidence {
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(super) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     owner: AtomicU64,
@@ -716,7 +716,7 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(super) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
@@ -1855,6 +1855,17 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
+}
+
+/// Offline replay's job selection matches startup creation: in lazy mode keep
+/// compute and startup-drawn/cull/bake pipelines; otherwise replay all.
+pub(super) fn preload_for_offline(lazy: bool, compute: bool, keep_base: bool) -> bool {
+    !lazy || compute || keep_base
+}
+
+/// Whether any shader in this pipeline is left out on an AMD card ([`left_out_on_amd`]).
+pub(super) fn crashes_amd(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| left_out_on_amd(&s.hash))
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first

@@ -1415,6 +1415,11 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod offline;
+
+pub use offline::{
+    OfflineReplay, ReplayReport, check_recorded_list, ensure_offline, offline_cache_lease,
+};
 
 pub use host::compiler_guard::with_offline_shader;
 
