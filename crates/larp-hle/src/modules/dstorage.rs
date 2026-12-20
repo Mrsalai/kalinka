@@ -249,7 +249,7 @@ fn staging_floor(ram_gib: Option<u64>) -> u64 {
 }
 
 /// `LARP_DSTORAGE_STAGING_MB` (16..=512 MiB), read once; overrides the
-/// console floor and the title's request when set.
+/// title's request, but never goes below the console floor.
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -263,10 +263,16 @@ fn parse_staging_mb(value: Option<&str>) -> Option<u64> {
         .map(|mb| mb.clamp(16, 512) << 20)
 }
 
+/// The staging size for a title request: the `LARP_DSTORAGE_STAGING_MB` override when set,
+/// else the request, but never below the console floor for this RAM.
+fn effective_staging(requested: u64, override_bytes: Option<u64>, ram_gib: Option<u64>) -> u64 {
+    let floor = staging_floor(ram_gib);
+    override_bytes.map_or_else(|| requested.max(floor), |s| s.max(floor))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective =
-        staging_override().unwrap_or_else(|| u64::from(size).max(staging_floor(total_ram_gib())));
+    let effective = effective_staging(u64::from(size), staging_override(), total_ram_gib());
     tracing::debug!(size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.set_staging(effective);
@@ -2489,6 +2495,17 @@ mod queue_tests {
         assert_eq!(parse_staging_mb(Some(" 64 ")), Some(64 << 20));
         assert_eq!(parse_staging_mb(Some("1")), Some(16 << 20));
         assert_eq!(parse_staging_mb(Some("4096")), Some(512 << 20));
+    }
+
+    #[test]
+    fn staging_override_never_goes_below_the_console_floor() {
+        assert_eq!(effective_staging(32 << 20, None, Some(32)), 96 << 20);
+        assert_eq!(effective_staging(32 << 20, Some(16 << 20), Some(32)), 96 << 20);
+        assert_eq!(effective_staging(32 << 20, Some(16 << 20), Some(16)), 64 << 20);
+        assert_eq!(effective_staging(32 << 20, Some(16 << 20), Some(8)), 32 << 20);
+        assert_eq!(effective_staging(32 << 20, Some(256 << 20), Some(32)), 256 << 20);
+        assert_eq!(effective_staging(32 << 20, None, Some(8)), 32 << 20);
+        assert_eq!(effective_staging(200 << 20, None, Some(8)), 200 << 20);
     }
 
     #[test]
