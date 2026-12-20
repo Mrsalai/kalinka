@@ -153,6 +153,7 @@ pub(super) fn prepare_command_for_gpu(
             warp,
             display: None,
             nvidia_arch,
+            rdna4: || false,
         },
     )
 }
@@ -197,6 +198,7 @@ pub(super) fn build(
                 let hw = crate::hardware::detect();
                 (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
             },
+            rdna4: || crate::hardware::detect().is_rdna4(),
         },
     )
 }
@@ -205,6 +207,7 @@ struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
     nvidia_arch: fn() -> Option<String>,
+    rdna4: fn() -> bool,
 }
 
 fn build_for_adapter(
@@ -219,6 +222,7 @@ fn build_for_adapter(
         warp,
         display,
         nvidia_arch,
+        rdna4,
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -553,7 +557,55 @@ fn build_for_adapter(
     if launch.skip_intro {
         child.arg("-skipToIIS");
     }
+    // RX 9000 (RDNA 4): memory tuning on by default (`hardware::RDNA4_MEMORY_ENV`).
+    // A value already set in the player's environment is left as it is.
+    if rdna4() {
+        for (key, value) in rdna4_defaults(|key| {
+            ctx.inherited(key).is_some() || std::env::var_os(key).is_some()
+        }) {
+            child.env(key, value);
+        }
+    }
     Ok(child)
+}
+
+/// The RDNA 4 memory defaults that `already_set` (the launcher's own
+/// environment) does not set.
+fn rdna4_defaults(already_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    crate::hardware::RDNA4_MEMORY_ENV
+        .iter()
+        .copied()
+        .filter(|(key, _)| !already_set(key))
+        .collect()
+}
+
+#[cfg(test)]
+mod rdna4_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn rdna4_defaults_leave_what_the_player_set() {
+        assert_eq!(
+            rdna4_defaults(|_| false),
+            vec![("LARP_SMART_TRIM", "1"), ("LARP_VIEW_RESIDENCY", "1")]
+        );
+        assert_eq!(
+            rdna4_defaults(|key| key == "LARP_SMART_TRIM"),
+            vec![("LARP_VIEW_RESIDENCY", "1")]
+        );
+        assert!(rdna4_defaults(|_| true).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rdna4_memory_switches_are_not_managed_so_player_overrides_pass_through() {
+        for (key, _) in crate::hardware::RDNA4_MEMORY_ENV {
+            assert!(
+                !is_managed_larp_env(key),
+                "{key} must pass through when set by the player"
+            );
+        }
+    }
 }
 
 #[cfg(all(windows, test))]

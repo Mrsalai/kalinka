@@ -2061,4 +2061,8 @@ export default {
   "Mods are off": "模組已關閉",
   "Add a mod": "新增模組",
   "Open mods folder": "開啟模組資料夾",
+  "Memory tuning (RX 9000)": "視訊記憶體最佳化（RX 9000）",
+  "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).": "已開啟：保留的紋理會分批清理並將小紋理留到最後，約 1 秒未顯示的精細紋理會提前釋放（LARP_SMART_TRIM、LARP_VIEW_RESIDENCY）。",
+  "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.": "已在你的環境變數中關閉（LARP_SMART_TRIM 或 LARP_VIEW_RESIDENCY 設為 0）。移除此設定即可恢復 RX 9000 預設值。",
+  "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, set LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 in your environment variables.": "未開啟：僅在 RX 9000（RDNA 4）顯示卡上預設開啟。若想試用，請在環境變數中設定 LARP_SMART_TRIM=1 與 LARP_VIEW_RESIDENCY=1。",
 } satisfies Record<string, string>

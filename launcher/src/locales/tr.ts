@@ -1832,4 +1832,8 @@ export default {
   "Mods are off": "Modlar kapalı",
   "Add a mod": "Mod ekle",
   "Open mods folder": "Mod klasörünü aç",
+  "Memory tuning (RX 9000)": "Bellek ayarı (RX 9000)",
+  "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).": "Açık: tutulan dokular küçük olanlar en sona bırakılarak kademeli temizlenir ve bir saniyedir görünmeyen dokular erken bırakılır (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).",
+  "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.": "Ortam değişkenlerinizde kapatılmış (LARP_SMART_TRIM veya LARP_VIEW_RESIDENCY 0 olarak ayarlı). RX 9000 varsayılanını kullanmak için bunu kaldırın.",
+  "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, set LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 in your environment variables.": "Kapalı: varsayılan olarak yalnızca RX 9000 (RDNA 4) kartlarda açıktır. Denemek için ortam değişkenlerinizde LARP_SMART_TRIM=1 ve LARP_VIEW_RESIDENCY=1 ayarlayın.",
 } satisfies Record<string, string>

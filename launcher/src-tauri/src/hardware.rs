@@ -32,6 +32,44 @@ pub struct Hardware {
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
 }
 
+/// The game's memory tuning turned on by default on an RDNA 4 card: the
+/// kept mip textures trimmed in steps with small ones last
+/// (`LARP_SMART_TRIM`), and fine ones unseen for a second dropped early
+/// (`LARP_VIEW_RESIDENCY`). From the jaxe fork, which turns them on for
+/// RDNA 4 only. A value the player set in their environment wins.
+pub(crate) const RDNA4_MEMORY_ENV: &[(&str, &str)] =
+    &[("LARP_SMART_TRIM", "1"), ("LARP_VIEW_RESIDENCY", "1")];
+
+/// Whether the adapter is an AMD RDNA 4 card: AMD's vendor ID and a name of
+/// the RX 9000 series ("Radeon RX 9070 XT", "RX 9060 XT") or of the
+/// workstation R9000 series ("Radeon AI PRO R9700").
+pub(crate) fn is_rdna4(vendor_id: Option<u32>, gpu: Option<&str>) -> bool {
+    if vendor_id != Some(0x1002) {
+        return false;
+    }
+    let Some(gpu) = gpu else { return false };
+    let upper = gpu.to_ascii_uppercase();
+    // "RX" or "R" then optional spaces, then 9 and three more digits.
+    let series = |prefix: &str| {
+        upper.match_indices(prefix).any(|(at, _)| {
+            let before_ok = upper[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let rest = upper[at + prefix.len()..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            before_ok && digits.len() == 4 && digits.starts_with('9')
+        })
+    };
+    series("RX") || series("R")
+}
+
+impl Hardware {
+    pub(crate) fn is_rdna4(&self) -> bool {
+        is_rdna4(self.vendor_id, self.gpu.as_deref())
+    }
+}
+
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
 /// requested size the game reads the primary display itself, accepting the
 /// range of `auto_res` in larp-ultrawide's options.rs.
@@ -182,6 +220,33 @@ mod tests {
         ]);
         let current: Hardware = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(current).unwrap(), json);
+    }
+
+    #[test]
+    fn rdna4_is_the_rx_9000_and_r9000_series_of_amd_only() {
+        for name in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 9070",
+            "AMD Radeon RX 9070 GRE",
+            "AMD Radeon RX 9060 XT",
+            "AMD Radeon RX9070XT",
+            "AMD Radeon AI PRO R9700",
+        ] {
+            assert!(is_rdna4(Some(0x1002), Some(name)), "{name}");
+        }
+        for name in [
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon RX 580",
+            "AMD Radeon(TM) 890M Graphics",
+            "AMD Radeon RX 90",
+            "AMD Radeon PRO W7900",
+        ] {
+            assert!(!is_rdna4(Some(0x1002), Some(name)), "{name}");
+        }
+        assert!(!is_rdna4(Some(0x10de), Some("NVIDIA GeForce RTX 9070")));
+        assert!(!is_rdna4(None, Some("AMD Radeon RX 9070 XT")));
+        assert!(!is_rdna4(Some(0x1002), None));
     }
 
     #[test]
