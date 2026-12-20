@@ -125,6 +125,13 @@ impl Options {
     }
 }
 
+const STRIPPED_ENV_KEYS: [&str; 4] = [
+    "LARP_OWNED",
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_INT8_FG",
+    "LARP_DLSS_INT8",
+];
+
 fn is_valid_env_key(key: &str) -> bool {
     let mut bytes = key.bytes();
     matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
@@ -169,6 +176,10 @@ pub(crate) fn parse_extra_env(input: &str) -> Result<Vec<(String, String)>> {
         ensure!(
             is_valid_env_key(key),
             "Invalid environment variable name '{key}'"
+        );
+        ensure!(
+            !STRIPPED_ENV_KEYS.contains(&key),
+            "Environment variable '{key}' is managed by the launcher"
         );
         ensure!(
             !value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'),
@@ -446,6 +457,9 @@ mod tests {
         assert!(parse_extra_env("MISSING_EQUALS").is_err());
         assert!(parse_extra_env("1BAD=value").is_err());
         assert!(parse_extra_env("FOO=\"unclosed").is_err());
+        for key in STRIPPED_ENV_KEYS {
+            assert!(parse_extra_env(&format!("{key}=1")).is_err(), "{key}");
+        }
     }
 
     #[test]
