@@ -155,15 +155,38 @@ fn commit(s: &mut State, item: Item, index: Pick) {
     }
 }
 
-pub(super) fn first_person(s: &mut State) {
-    if let Some(i) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
-        change(s, i, Some(usize::from(!crate::firstperson::on())));
+pub(super) fn sync_first_person(s: &mut State) -> bool {
+    let Some(on) = crate::firstperson::native::take_change() else {
+        return false;
+    };
+    if s.menu.pending.as_ref().is_some_and(|p| p.item == Item::Option("first_person")) {
+        s.menu.pending = None;
     }
+    let Some(i) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) else {
+        return false;
+    };
+    change_option(s, i, Some(usize::from(on)), false);
+    true
+}
+
+pub(super) fn first_person(s: &mut State) {
+    let Some(i) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) else {
+        return;
+    };
+    if s.opts[i].env.is_some() {
+        return;
+    }
+    let on = crate::firstperson::native::toggle_direct();
+    change_option(s, i, Some(usize::from(on)), false);
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    change_option(s, o, to, true);
+}
+
+fn change_option(s: &mut State, o: usize, to: Pick, apply: bool) {
     let opt = &mut s.opts[o];
     if opt.env.is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
         return;
@@ -202,7 +225,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            ours(def, to.map(|i| def.choices[i].value));
+            if apply {
+                ours(def, to.map(|i| def.choices[i].value));
+            }
             if w == When::Now {
                 "at once, by the layer"
             } else {

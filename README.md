@@ -68,7 +68,7 @@ Find these settings under **F10 → Display → Overlays**. The launcher also of
 
 ### First-person camera
 
-On game version 1.0.2.1, turn on **First-person view** under **F10 → Display → Camera** or **Settings → Game → Camera** in the launcher. **F7** switches views. **First-person field of view** sets the horizontal angle at 16:9 from 70° to 120°. Zoom and camera effects can change the visible angle. Use **Reset to default** in F10 to restore the original angle.
+On game version 1.0.2.1, turn on **First-person view** under **F10 → Display → Camera** or **Settings → Game → Camera** in the launcher. **F7** switches views. The game's own camera menu also offers a first-person prompt (set `LARP_NO_FIRST_PERSON_PROMPT=1` before launch to disable the native prompt hooks and use only F7 and F10). **First-person field of view** sets the horizontal angle at 16:9 from 70° to 120°. Zoom and camera effects can change the visible angle. Use **Reset to default** in F10 to restore the original angle.
 
 ### HDR
 

@@ -94,6 +94,8 @@ pub(super) fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> 
 }
 
 pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], now: Instant) -> bool {
+    let native_first_person = change::sync_first_person(s);
+
     // Switching between Escape and B without releasing both is still one
     // Back action, but a different button must not prolong the closing press.
     let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
@@ -119,7 +121,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     if s.menu.rebind.is_some() {
         let down = pointer::take().is_some_and(|p| p.down);
         let changed = capture(s, escape_pressed, held & CONFIRM != 0 || down, raw_vks);
-        view::refresh(s, now, changed);
+        view::refresh(s, now, changed | native_first_person);
         return true;
     }
 
@@ -142,7 +144,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
         }
         return false;
     }
-    let mut dirty = first_person;
+    let mut dirty = first_person | native_first_person;
     let keys = repeat(&mut s.menu, held, pressed, now);
     if let Some(action) = navigation(&s.menu, keys)
         && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
