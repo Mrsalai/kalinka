@@ -15,8 +15,9 @@
 //! A frame of the title's is given to it by three calls, in the order FSR 4
 //! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
 //! title's present on [`crate::dlssfg`]'s list, on the graphics queue
-//! (no asynchronous work): the configuration; the preparation, with the
-//! frame's depth, motion vectors, jitter and camera, as the title gives
+//! (no asynchronous work): the configuration, with the title's picture
+//! without its interface where `crate::hudless` has one; the preparation,
+//! with the frame's depth, motion vectors, jitter and camera, as the title gives
 //! them to its own FidelityFX upscaler; and the generation, with the
 //! title's picture in and the frame before it out. The three name one
 //! frame number, one more than the last frame's: any other step, or a
@@ -317,6 +318,10 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// The title's picture without its interface (`crate::hudless`), in
+    /// the state of a shader's read outside the pixel stage; none: the
+    /// runtime has no such input.
+    pub hudless: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -387,7 +392,7 @@ impl Context {
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
             allow_async: false,
-            hudless: Resource::NONE,
+            hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             rect,
