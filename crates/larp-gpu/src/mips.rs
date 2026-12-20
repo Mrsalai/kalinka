@@ -2867,7 +2867,7 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
-fn kept_cap() -> Option<u64> {
+pub(crate) fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| std::env::var("LARP_KEPT_MIPS_MB").ok().and_then(|v| parse_kept_cap(&v)))
 }
