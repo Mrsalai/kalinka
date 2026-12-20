@@ -475,16 +475,19 @@ pub const SETTINGS: &[Setting] = &[
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // and ultrawide), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -1137,9 +1140,9 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Only offer unlisted sizes covered by the hosted patches.
+            // The hosted any-resolution patch handles unlisted modes generically.
+            // Keep them within its supported dimension range.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1158,6 +1161,11 @@ mod tests {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         assert!(def.at_launch());
         assert_eq!(def.env, Some("LARP_RESOLUTION"));
+        for (width, height) in [(5120, 1440), (3840, 1080), (2560, 1080)] {
+            let mode = format!("{width}x{height}");
+            assert_eq!(output_choice(&mode), Some((width, height)));
+            assert!(!title_lists(width, height));
+        }
         let (w, h) = output_choice(" 3440X1440 ").unwrap();
         assert_eq!((w, h), (3440, 1440));
         assert!(!title_lists(w, h));

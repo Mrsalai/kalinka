@@ -1,3 +1,4 @@
+import manualResolutions from './manual-resolutions.json' with { type: 'json' }
 import type { Definition, Hardware, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
 
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
@@ -808,7 +809,8 @@ const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', 
 type Display = Pick<Hardware, 'displayWidth' | 'displayHeight'>
 
 export const resolutionChoices = [
-  '3840x2400', '3840x2160', '3440x1440', '2560x1600', '2560x1440', '1920x1200',
+  '5120x1440', '3840x2400', '3840x2160', '3840x1080', '3440x1440', '2560x1600',
+  '2560x1440', '2560x1080', '1920x1200',
   '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
 ]
 
@@ -823,6 +825,8 @@ export function outputSize(profile: string, resolution: string, display?: Displa
   const cap = x ? 3840 * 2400 : 2560 * 1440
   let largest: string | undefined
   for (const size of resolutionChoices) {
+    // Extra ultrawide presets require explicit selection or Ultrawide Auto.
+    if (manualResolutions.includes(size)) continue
     const [w, h] = size.split('x').map(Number)
     if (w > width || h > height || w * h > cap) continue
     if (w * height === h * width) return size
