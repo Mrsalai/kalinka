@@ -29,6 +29,12 @@ impl CacheKey {
         self.0.as_bytes()
     }
 
+    /// Reconstructs a key from its 32-byte digest (for example, when importing
+    /// loose cache files into a [`crate::Pack`]).
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        CacheKey(blake3::Hash::from_bytes(bytes))
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }

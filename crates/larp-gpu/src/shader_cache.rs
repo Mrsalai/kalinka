@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::sync::{Once, OnceLock};
 
-use larp_pipeline::{Cache, CacheKey};
+use larp_pipeline::pack::Found as PackFound;
+use larp_pipeline::{Cache, CacheKey, Pack};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -43,28 +44,147 @@ impl ShaderCache {
     }
 
     fn open(&self, dir: PathBuf) {
-        match Cache::open(dir.clone()) {
-            Ok(cache) => {
-                let _ = self.disk.set(Opened {
-                    cache,
-                    root: dir,
-                    trusts: Mutex::new(Vec::new()),
+        self.open_with_pack(dir, crate::perf_flags::cache_pack());
+    }
+
+    fn open_with_pack(&self, dir: PathBuf, use_pack: bool) {
+        let cache = match Cache::open(dir.clone()) {
+            Ok(cache) => cache,
+            Err(e) => {
+                self.warn_open.call_once(|| {
+                    self.store_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        error = %e,
+                        "shader cache: cannot be opened, every shader is translated afresh"
+                    );
                 });
+                return;
             }
-            Err(e) => self.warn_open.call_once(|| {
-                self.store_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    error = %e,
-                    "shader cache: cannot be opened, every shader is translated afresh"
-                );
-            }),
+        };
+        let pack = if use_pack {
+            match Pack::open(&dir, "shaders") {
+                Ok(pack) => {
+                    tracing::info!(
+                        entries = pack.len(),
+                        writable = pack.writable(),
+                        dead_mb = pack.dead_bytes() >> 20,
+                        "shader cache: cache-v06 pack opened (read-only while another process writes it; \
+                         LARP_CACHE_PACK=0 keeps a file per translation)"
+                    );
+                    Some(Arc::new(pack))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "shader cache: cache-v06 pack cannot be opened; translations are kept as loose files"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let _ = self.disk.set(Opened {
+            cache,
+            pack,
+            root: dir,
+            trusts: Mutex::new(Vec::new()),
+        });
+    }
+
+    fn flush(&self) {
+        if let Some(disk) = self.disk.get()
+            && let Some(pack) = &disk.pack
+            && let Err(error) = pack.flush()
+        {
+            self.store_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error, "shader cache: the last translations were not made durable");
         }
     }
 }
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    CACHE.open(dir);
+    let was_open = CACHE.disk.get().is_some();
+    CACHE.open(dir.clone());
+    if was_open {
+        return;
+    }
+    let Some(disk) = CACHE.disk.get() else { return };
+    let Some(pack) = &disk.pack else { return };
+    if !pack.writable() {
+        return;
+    }
+    // Translations are put on title threads, which never wait for a disk
+    // sync: this thread makes them durable.
+    let flusher = std::thread::Builder::new().name("larp-shader-flush".into()).spawn(|| {
+        let Some(pack) = CACHE.disk.get().and_then(|d| d.pack.as_ref()) else { return };
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if pack.flush_due() {
+                flush();
+            }
+        }
+    });
+    if let Err(e) = flusher {
+        tracing::warn!(
+            error = %e,
+            "shader cache: the flush thread did not start; translations are made durable at the end"
+        );
+    }
+    if !pack.imported() {
+        // The loose entries of earlier builds, taken in behind the run:
+        // until it is done a lookup the pack misses reads them.
+        let spawned = std::thread::Builder::new()
+            .name("larp-shader-import".into())
+            .spawn(move || {
+                let Some(pack) = CACHE.disk.get().and_then(|d| d.pack.as_ref()) else { return };
+                let began = std::time::Instant::now();
+                let payload = |key: &larp_pipeline::pack::Key, bytes: Vec<u8>| {
+                    decode(&CacheKey::from_bytes(*key), &bytes).is_some().then_some(bytes)
+                };
+                match pack.import_loose(&dir, loose_key, payload) {
+                    Ok(r) => tracing::info!(
+                        taken = r.taken,
+                        mb = r.bytes >> 20,
+                        present = r.present,
+                        left_out = r.left_out,
+                        ms = began.elapsed().as_millis() as u64,
+                        "shader cache: earlier loose translations taken into the cache-v06 pack (the loose files stay)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "shader cache: earlier loose translations not taken in; they are read as they are needed"
+                    ),
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(
+                error = %e,
+                "shader cache: the import thread did not start; loose translations are read as they are needed"
+            );
+        }
+    }
+}
+
+/// The key of a loose entry `<2 hex digits>/<62 hex digits>`.
+fn loose_key(prefix: &str, rest: &str) -> Option<larp_pipeline::pack::Key> {
+    let hex = [prefix.as_bytes(), rest.as_bytes()].concat();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Makes the translations kept since the last flush durable (the end of a
+/// run or of `prepare-shaders`); a run that ends without it translates
+/// those again.
+pub fn flush() {
+    CACHE.flush();
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -765,6 +885,10 @@ fn cache_key(
 
 struct Opened {
     cache: Cache,
+    /// cache-v06: the translations in `shaders.data` and `shaders.index`
+    /// (`larp_pipeline::pack`). `None` when `LARP_CACHE_PACK=0` or the pack
+    /// could not be opened.
+    pack: Option<Arc<Pack>>,
     root: PathBuf,
     trusts: Mutex<Vec<([u8; 16], Arc<Trust>)>>,
 }
@@ -838,10 +962,8 @@ impl Trust {
     }
 }
 
-fn read_shader(path: &Path, lookup: &Lookup) -> Option<HostShader> {
-    let _zone = larp_tracy::zone!("shader cache: read");
-    let bytes = std::fs::read(path).ok()?;
-    let shader = decode(&lookup.key, &bytes)?;
+fn verify_shader(bytes: &[u8], lookup: &Lookup) -> Option<HostShader> {
+    let shader = decode(&lookup.key, bytes)?;
     if let KeyBasis::Output { digest, .. } = lookup.basis
         && digest_body_bytes(&bytes[..bytes.len() - blake3::OUT_LEN]) != digest
     {
@@ -850,11 +972,38 @@ fn read_shader(path: &Path, lookup: &Lookup) -> Option<HostShader> {
     lookup.allowed().then_some(shader)
 }
 
+fn read_entry(disk: &Opened, lookup: &Lookup, promote_loose: bool) -> Option<HostShader> {
+    let _zone = larp_tracy::zone!("shader cache: read");
+    if let Some(pack) = &disk.pack {
+        let k = *lookup.key.as_bytes();
+        match pack.get(&k) {
+            PackFound::Entry(bytes) => return verify_shader(&bytes, lookup),
+            PackFound::Damaged => {
+                if promote_loose {
+                    tracing::debug!("shader cache: pack entry damaged, translated again");
+                    let _ = pack.remove(&k);
+                }
+                return None;
+            }
+            PackFound::Absent if pack.imported() => return None,
+            PackFound::Absent => {}
+        }
+        let bytes = std::fs::read(disk.cache.path_for(&lookup.key)).ok()?;
+        let shader = verify_shader(&bytes, lookup)?;
+        if promote_loose {
+            let _ = pack.put(&k, &bytes);
+        }
+        return Some(shader);
+    }
+    let bytes = std::fs::read(disk.cache.path_for(&lookup.key)).ok()?;
+    verify_shader(&bytes, lookup)
+}
+
 impl ShaderCache {
     fn cached_dxil(&self, key: impl FnOnce() -> Lookup) -> Option<Vec<u8>> {
         let disk = self.disk.get()?;
         let lookup = key();
-        let shader = read_shader(&disk.cache.path_for(&lookup.key), &lookup)?;
+        let shader = read_entry(disk, &lookup, false)?;
         lookup.allowed().then_some(shader.dxil)
     }
 
@@ -869,11 +1018,12 @@ impl ShaderCache {
             return translate(container);
         };
         let lookup = key();
-        if let Some(shader) = read_shader(&disk.cache.path_for(&lookup.key), &lookup) {
+        if let Some(shader) = read_entry(disk, &lookup, true) {
             let _guard = lookup.trust.as_ref().map(|t| t.publication.lock().unwrap());
             if lookup.allowed() {
                 if lookup.trust.is_some() {
-                    self.canaries.enqueue(container, variant, &lookup, &disk.cache);
+                    self.canaries
+                        .enqueue(container, variant, &lookup, &disk.cache, disk.pack.clone());
                 }
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(shader);
@@ -911,7 +1061,13 @@ impl ShaderCache {
             }
             if lookup.allowed() { lookup.key } else { lookup.source }
         };
-        if let Err(error) = disk.cache.store(&key, &bind_body(&key, body)) {
+        let bound = bind_body(&key, body);
+        let stored = if let Some(pack) = &disk.pack {
+            pack.put(key.as_bytes(), &bound).map(|_| ()).map_err(anyhow::Error::from)
+        } else {
+            disk.cache.store(&key, &bound)
+        };
+        if let Err(error) = stored {
             self.store_failures.fetch_add(1, Ordering::Relaxed);
             self.warn_write
                 .call_once(|| tracing::warn!(%error,"shader cache: write failed, using the translation in memory"));
@@ -926,6 +1082,7 @@ struct Canary {
     variant: Variant,
     lookup: Lookup,
     cache: Cache,
+    pack: Option<Arc<Pack>>,
 }
 impl Canary {
     /// Returns `Ok(true)` if verified, `Ok(false)` if stale/invalidated and
@@ -952,9 +1109,12 @@ impl Canary {
                 .unwrap()
                 .reject(&self.container, self.variant, lookup.basis, actual);
             if let Some(bytes) = body {
-                self.cache
-                    .store(&lookup.source, &bind_body(&lookup.source, bytes))
-                    .map_err(|e| e.to_string())?;
+                let bound = bind_body(&lookup.source, bytes);
+                if let Some(pack) = &self.pack {
+                    pack.put(lookup.source.as_bytes(), &bound).map_err(|e| e.to_string())?;
+                } else {
+                    self.cache.store(&lookup.source, &bound).map_err(|e| e.to_string())?;
+                }
             }
             return Err("translation canary mismatch".into());
         }
@@ -1002,7 +1162,7 @@ impl Canaries {
             result: OnceLock::new(),
         }
     }
-    fn enqueue(&self, container: &[u8], variant: Variant, lookup: &Lookup, cache: &Cache) {
+    fn enqueue(&self, container: &[u8], variant: Variant, lookup: &Lookup, cache: &Cache, pack: Option<Arc<Pack>>) {
         if self.eligible.fetch_add(1, Ordering::Relaxed) >= CANARY_LIMIT {
             return;
         }
@@ -1013,6 +1173,7 @@ impl Canaries {
                 variant,
                 lookup: lookup.clone(),
                 cache: cache.clone(),
+                pack,
             };
             if worker.tx.try_send(job).is_err() {
                 tracing::warn!("translation canary worker stopped early");
@@ -1464,10 +1625,19 @@ mod tests {
 
     impl Fixture {
         fn new(name: &str) -> Self {
+            Self::open_mode(name, false)
+        }
+
+        fn new_packed(name: &str) -> Self {
+            Self::open_mode(name, true)
+        }
+
+        fn open_mode(name: &str, use_pack: bool) -> Self {
             let root = std::env::temp_dir().join(format!("larp-shader-cache-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir(&root).unwrap();
             let cache = ShaderCache::new();
-            cache.open(root.clone());
+            cache.open_with_pack(root.clone(), use_pack);
             // Compute the original converter's key independently of cache_key().
             let mut input = vec![3; 32];
             input.extend([1, 0]);
@@ -2165,6 +2335,7 @@ mod tests {
                 variant: Variant::Base,
                 lookup: lookup.clone(),
                 cache: f.cache.disk.get().unwrap().cache.clone(),
+                pack: f.cache.disk.get().unwrap().pack.clone(),
             };
             assert!(
                 job.replay(|| {
@@ -2287,5 +2458,102 @@ mod tests {
         lookup.generation = lookup.generation.wrapping_add(1);
         assert_eq!(f.cache.cached_dxil(|| lookup.clone()), None);
         assert_eq!(f.cache.hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_loose_entrys_path_gives_back_its_key() {
+        // The loose store's own path for a key, split as `Cache::path_for` does.
+        let key = blake3::hash(b"a translation's key");
+        let hex = key.to_hex();
+        assert_eq!(loose_key(&hex[..2], &hex[2..]), Some(*key.as_bytes()));
+        assert_eq!(loose_key(&hex[..2], &hex[3..]), None, "short");
+        assert_eq!(loose_key("zz", &hex[2..]), None, "not hex");
+    }
+
+    #[test]
+    fn pack_roundtrip_flushes_and_reopens_without_loose_files() {
+        let root = std::env::temp_dir().join(format!("larp-shader-pack-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        {
+            let cache = ShaderCache::new();
+            cache.open_with_pack(root.clone(), true);
+            assert_eq!(cache.test_probe(Fixture::key), None);
+            assert_eq!(
+                cache.test_cached(b"container", Fixture::key, |_| Ok(shader())).unwrap(),
+                shader()
+            );
+            assert_eq!(cache.test_probe(Fixture::key), Some(shader().dxil));
+            assert_eq!(
+                cache.test_cached(b"container", Fixture::key, |_| panic!("expected pack hit")).unwrap(),
+                shader()
+            );
+            assert!(!cache.disk.get().unwrap().cache.path_for(&Fixture::key()).exists());
+            cache.flush();
+            assert_eq!(cache.store_failures.load(Ordering::Relaxed), 0);
+        }
+        let reopened = ShaderCache::new();
+        reopened.open_with_pack(root.clone(), true);
+        assert_eq!(reopened.test_probe(Fixture::key), Some(shader().dxil));
+        assert_eq!(
+            reopened
+                .test_cached(b"container", Fixture::key, |_| panic!("expected persisted pack hit"))
+                .unwrap(),
+            shader()
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_falls_back_to_loose_entries_until_imported() {
+        let f = Fixture::new_packed("pack-loose-fallback");
+        let disk = f.cache.disk.get().unwrap();
+        let pack = disk.pack.as_ref().unwrap();
+        let key = Fixture::key();
+        disk.cache.store(&key, &encode(&key, &shader())).unwrap();
+        assert!(!pack.contains(key.as_bytes()));
+        // Probe reads loose fallback without mutating the pack.
+        assert_eq!(f.cache.test_probe(Fixture::key), Some(shader().dxil));
+        assert!(!pack.contains(key.as_bytes()));
+        // Gameplay hit reads loose fallback and promotes it into the pack.
+        assert_eq!(f.load(|| panic!("expected loose fallback hit")).unwrap(), shader());
+        assert!(pack.contains(key.as_bytes()));
+        assert_eq!(f.cache.hits.load(Ordering::Relaxed), 1);
+
+        // Import marks the pack imported; a loose-only entry added afterwards is not read.
+        let payload = |k: &larp_pipeline::pack::Key, bytes: Vec<u8>| {
+            decode(&CacheKey::from_bytes(*k), &bytes).is_some().then_some(bytes)
+        };
+        let report = pack.import_loose(&f.root, loose_key, payload).unwrap();
+        assert_eq!(report.present, 1);
+        assert!(pack.imported());
+        let other = cache_key(variant_id(Variant::Quad), &[3; 32], true, false, &[7; 32], b"container");
+        disk.cache.store(&other, &encode(&other, &shader())).unwrap();
+        assert_eq!(f.cache.test_probe(|| other), None);
+    }
+
+    #[test]
+    fn pack_rejects_forged_output_entries_and_stores_canary_fallback() {
+        let f = Fixture::new_packed("pack-output");
+        let disk = f.cache.disk.get().unwrap();
+        let pack = disk.pack.as_ref().unwrap();
+        let lookup = verified(&f, body_digest(&shader()));
+        let mut forged = shader();
+        forged.dxil = vec![9, 9, 9, 9];
+        pack.put(lookup.key.as_bytes(), &encode(&lookup.key, &forged)).unwrap();
+        assert_eq!(f.cache.cached_dxil(|| lookup.clone()), None);
+
+        let job = Canary {
+            container: b"container".to_vec(),
+            variant: Variant::Base,
+            lookup: verified(&f, 99),
+            cache: disk.cache.clone(),
+            pack: Some(pack.clone()),
+        };
+        assert!(job.replay(|| Ok(shader())).is_err());
+        assert!(!job.lookup.trust.as_ref().unwrap().trusted());
+        assert!(pack.contains(job.lookup.source.as_bytes()));
+        assert_eq!(f.cache.test_probe(Fixture::key), Some(shader().dxil));
     }
 }
