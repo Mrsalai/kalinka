@@ -1657,7 +1657,64 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         return Vec::new();
     };
     larp_game::prompts::use_driving_keys(driving_keys_of(&b));
+    larp_game::prompts::use_flight_keys(flight_keys_of(&b));
     bound_keys_of(&b)
+}
+
+/// Whether the prompts show [`flight_keys_of`]: in the pilot seat, outside
+/// Quick Navigation and the radial wheel, while dedicated pitch keys free
+/// forward and back for the throttle.
+fn flight_prompts(b: &Bindings, seat: Seat, in_world: bool, overlay: bool) -> bool {
+    in_world && seat == Seat::AircraftPilot && !overlay && !b.flight.pitch[0].is_empty()
+}
+
+/// The keys that press each control of [`bound_keys_of`] while piloting
+/// with dedicated pitch keys, as `eval_pad` reads them (#3646). The
+/// flight-only key leads. A key that throttles, pitches or lowers the gear
+/// presses nothing else. Yaw and the Space fire key leave their usual
+/// buttons, and sprint stays on foot. Empty while forward and back pitch.
+fn flight_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let flight = &b.flight;
+    if flight.pitch.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    let [yaw_left, yaw_right, fire] = [b.aircraft_yaw_left, b.aircraft_yaw_right, flight.fire_fallback];
+    let mut keys = bound_keys_of(b);
+    for (control, list) in &mut keys {
+        let ahead = match control {
+            C::X => vec![flight.remaining(yaw_left)],
+            C::B => vec![flight.remaining(yaw_right)],
+            C::RightShoulder => vec![flight.remaining(fire)],
+            C::LeftStick => vec![flight.gear],
+            C::LeftTrigger => b.axes[4].clone(),
+            C::RightTrigger => b.axes[5].clone(),
+            C::LeftStickUp => flight.pitch[0].clone(),
+            C::LeftStickDown => flight.pitch[1].clone(),
+            _ => Vec::new(),
+        };
+        // The triggers skip only the yaw keys.
+        let moved: &[u8] = match control {
+            C::LeftTrigger | C::RightTrigger => &[yaw_left, yaw_right],
+            _ => &[yaw_left, yaw_right, fire],
+        };
+        let usual = list.iter().copied()
+            .filter(|vk| !moved.contains(vk) && (*control != C::A || b.buttons.contains(&(*vk, A))))
+            .map(|vk| flight.remaining(vk));
+        *list = prompt_keys(ahead.into_iter().chain(usual));
+    }
+    keys
+}
+
+/// Keys a prompt can name, first choice first, without repeats.
+fn prompt_keys(keys: impl IntoIterator<Item = u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for vk in keys {
+        if vk != 0 && vk != WHEEL_UP && vk != WHEEL_DOWN && !out.contains(&vk) {
+            out.push(vk);
+        }
+    }
+    out
 }
 
 fn on_foot_layout(b: &Bindings, layout: PadLayout) -> PadLayout {
@@ -1749,31 +1806,16 @@ fn driving_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
 
 fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
-    let dedup = |iter: Vec<u8>| -> Vec<u8> {
-        let mut out = Vec::new();
-        for vk in iter {
-            if vk != 0 && vk != WHEEL_UP && vk != WHEEL_DOWN && !out.contains(&vk) {
-                out.push(vk);
-            }
-        }
-        out
-    };
     let btn = |bit: u32| -> Vec<u8> {
-        dedup(
-            b.buttons
-                .iter()
-                .filter(|&&(_, bt)| bt == bit)
-                .map(|&(vk, _)| vk)
-                .collect(),
-        )
+        prompt_keys(b.buttons.iter().filter(|&&(_, bt)| bt == bit).map(|&(vk, _)| vk))
     };
-    let axis = |idx: usize| -> Vec<u8> { dedup(b.axes[idx].clone()) };
+    let axis = |idx: usize| -> Vec<u8> { prompt_keys(b.axes[idx].iter().copied()) };
     // The same cap names menu Confirm and on-foot A. Only direct A keys
     // work in menus, so keep movement-only sprint keys as label fallbacks.
     let mut a_keys = btn(A);
     if !b.sprint.is_empty() && matches!(b.sprint_mode, SprintMode::TapA | SprintMode::HoldA) {
         a_keys.extend_from_slice(&b.sprint);
-        a_keys = dedup(a_keys);
+        a_keys = prompt_keys(a_keys);
     }
     vec![
         (C::Menu, btn(MENU)),
@@ -2765,6 +2807,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         larp_game::prompts::KeyCapLayout::default()
     };
     caps.show();
+    larp_game::prompts::show_flight_caps(flight_prompts(b, seat, in_world, quick_nav || radial_wheel));
     if gameplay && !mode.paired() {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
@@ -5488,6 +5531,128 @@ mod tests {
         for text in ["X = J, Space\nRB = Q", "X = Space\nRB = P", "X = Space\nRB = Q\nY = Space"] {
             let custom = parse(text).unwrap();
             assert_eq!(custom.flight.caps, larp_game::prompts::KeyCapLayout::default());
+        }
+    }
+
+    /// Whether `pad` presses `control`, as a prompt naming it promises.
+    fn presses(pad: &PadState, control: larp_core::pad::PadControl) -> bool {
+        use larp_core::pad::PadControl as C;
+        let bit = match control {
+            C::LeftTrigger => return pad.left_trigger > 0.0,
+            C::RightTrigger => return pad.right_trigger > 0.0,
+            C::LeftStickUp => return pad.left_y > 0.0,
+            C::LeftStickDown => return pad.left_y < 0.0,
+            C::LeftStickLeft => return pad.left_x < 0.0,
+            C::LeftStickRight => return pad.left_x > 0.0,
+            C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight => return false,
+            C::Menu => MENU,
+            C::View => VIEW,
+            C::A => A,
+            C::B => B,
+            C::X => X,
+            C::Y => Y,
+            C::Up => UP,
+            C::Down => DOWN,
+            C::Left => LEFT,
+            C::Right => RIGHT,
+            C::LeftShoulder => LEFT_SHOULDER,
+            C::RightShoulder => RIGHT_SHOULDER,
+            C::LeftStick => LEFT_STICK,
+            C::RightStick => RIGHT_STICK,
+        };
+        pad.buttons & bit != 0
+    }
+
+    /// Every key each prompt names presses that control alone in `seat`.
+    fn assert_prompts_press(b: &Bindings, prompts: &[(larp_core::pad::PadControl, Vec<u8>)], seat: Seat) {
+        for (control, keys) in prompts {
+            for &vk in keys {
+                // The poll reports modifiers by side only.
+                let pad = flight_pad(b, &[key_sides(vk)[0]], seat, UiMode::None);
+                assert!(presses(&pad, *control), "{seat:?}: {vk:#x} for {control:?} gives {pad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pilot_prompts_name_the_flight_keys_that_press_each_control() {
+        use larp_core::pad::{PadControl as C, VK_RETURN};
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let flight = flight_keys_of(&b);
+        let keys = |control| flight.iter().find(|(c, _)| *c == control).unwrap().1.clone();
+        // #3646: the usual stick prompt names W, which throttles here.
+        let w = flight_pad(&b, b"W", Seat::AircraftPilot, UiMode::None);
+        assert!(bound_keys_of(&b).contains(&(C::LeftStickUp, vec![b'W'])));
+        assert!(!presses(&w, C::LeftStickUp) && presses(&w, C::RightTrigger));
+        assert_eq!(keys(C::LeftStickUp), [0x10]);
+        assert_eq!(keys(C::LeftStickDown), [0x11]);
+        assert_eq!(keys(C::RightTrigger), [b'W', 1]);
+        assert_eq!(keys(C::LeftTrigger), [b'S', 2]);
+        // Gear is G and Shift no longer sprints. Yaw and fire lead their buttons.
+        assert_eq!(keys(C::LeftStick), [b'G']);
+        assert_eq!(keys(C::A), [VK_RETURN]);
+        assert_eq!(keys(C::X), [b'Q', b'X']);
+        assert_eq!(keys(C::B), [b'E', b'R', 8]);
+        assert_eq!(keys(C::RightShoulder), [0x20, 6]);
+        assert_eq!(keys(C::Right), [39]);
+        assert_eq!(keys(C::LeftStickLeft), [b'A']);
+        assert_eq!(keys(C::Y), [b'F']);
+
+        let rebound = parse(
+            "MoveUp = I, Z\nMoveDown = K\nA = Shift, Enter\nLS = Ctrl, Num5\n\
+             AircraftPitchForward = LShift, Num8\nAircraftPitchBack = Num2\nLandingGear = P",
+        ).unwrap();
+        let rebound_keys = flight_keys_of(&rebound);
+        let keys = |control| rebound_keys.iter().find(|(c, _)| *c == control).unwrap().1.clone();
+        assert_eq!(keys(C::LeftStickUp), [0xA0, 0x68]);
+        assert_eq!(keys(C::A), [0xA1, VK_RETURN], "RShift still presses A");
+        assert_eq!(keys(C::LeftStick), [b'P', 0x11, 0x65], "Ctrl does not pitch here");
+        assert_eq!(keys(C::RightTrigger), [b'I', b'Z']);
+
+        let sprint = parse(&upsert_ini_key(DEFAULT_BINDINGS_INI, "Sprint", &[], "Z")).unwrap();
+        assert!(bound_keys_of(&sprint).contains(&(C::A, vec![0x10, VK_RETURN, b'Z'])));
+        for b in [b, stock_bindings(), rebound, sprint, parse("X = J, Space\nRB = Q").unwrap()] {
+            let flight = flight_keys_of(&b);
+            assert_eq!(flight.len(), bound_keys_of(&b).len());
+            assert_prompts_press(&b, &flight, Seat::AircraftPilot);
+        }
+    }
+
+    #[test]
+    fn prompts_outside_the_pilot_seat_keep_the_usual_keys() {
+        use larp_core::pad::{PadControl as C, VK_RETURN};
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let usual = bound_keys_of(&b);
+        let keys = |control| usual.iter().find(|(c, _)| *c == control).unwrap().1.clone();
+        assert_eq!(keys(C::LeftStickUp), [b'W']);
+        assert_eq!(keys(C::LeftStickDown), [b'S']);
+        assert_eq!(keys(C::A), [0x10, VK_RETURN]);
+        assert_eq!(keys(C::LeftStick), [0x11]);
+        assert_eq!(keys(C::RightTrigger), [1]);
+        assert_prompts_press(&b, &usual, Seat::None);
+        let driving = driving_keys_of(&b);
+        assert!(driving.contains(&(C::RightTrigger, vec![b'W'])) && driving.contains(&(C::LeftTrigger, vec![b'S'])));
+
+        // Only the pilot seat in the world, outside Quick Navigation and the
+        // radial wheel, shows the flight keys.
+        assert!(flight_prompts(&b, Seat::AircraftPilot, true, false));
+        assert!(!flight_prompts(&b, Seat::AircraftPilot, false, false), "menu");
+        assert!(!flight_prompts(&b, Seat::AircraftPilot, true, true), "overlay");
+        let pilot = Seat::AircraftPilot;
+        for seat in [
+            Seat::None, Seat::Driver, Seat::BoatDriver, Seat::Passenger,
+            control_seat(pilot, false, false, StickContext::Idle),
+            control_seat(pilot, true, true, StickContext::Idle),
+            control_seat(pilot, true, false, StickContext::Minigame),
+        ] {
+            assert!(!flight_prompts(&b, seat, true, false), "{seat:?}");
+        }
+        // Without both pitch keys forward and back still pitch, as prompted.
+        for text in ["AircraftPitchBack = none", "AircraftPitchForward = W\nAircraftPitchBack = S"] {
+            let pitching = parse(&format!("MoveUp = W\nMoveDown = S\n{text}")).unwrap();
+            assert!(flight_keys_of(&pitching).is_empty(), "{text}");
+            assert!(!flight_prompts(&pitching, pilot, true, false), "{text}");
+            assert_prompts_press(&pitching, &bound_keys_of(&pitching), pilot);
         }
     }
 

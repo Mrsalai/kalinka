@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -282,9 +282,63 @@ const FOOT_LOOK: usize = 3;
 const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
 const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
 const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
+/// The flight cap of a gameplay icon. The nibbles have no code left, so
+/// [`FLIGHT_CAPS`] selects it for every source the flight movie redrew.
+const FLIGHT_LOOK: usize = LITERAL_LOOK + 1;
+/// The flight cap of any other icon (stick directions, D-pad pairs), after
+/// the three standard looks. These icons ask [`FLIGHT_PROBE`] instead.
+const FLIGHT_ICON_LOOK: usize = LOOKS.len();
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     let _ = DRIVING_KEYS.set(keys);
+}
+
+/// The keys that press each control while piloting an aircraft with
+/// dedicated pitch keys (#3646). There the throttle, pitch, yaw and gear
+/// keys differ from on foot, and the pitch keys take keys such as Shift and
+/// Ctrl from their usual buttons. Empty or unset: no flight caps.
+static FLIGHT_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static FLIGHT_CAPS: AtomicBool = AtomicBool::new(false);
+
+pub fn use_flight_keys(keys: Vec<(PadControl, Vec<u8>)>) {
+    let _ = FLIGHT_KEYS.set(keys);
+}
+
+/// Shows the flight caps (`on`) or the on-foot and driving ones again.
+pub fn show_flight_caps(on: bool) {
+    if FLIGHT_CAPS.load(Ordering::Relaxed) != on {
+        FLIGHT_CAPS.store(on, Ordering::Relaxed);
+    }
+}
+
+/// The flight labels of an icon's controls, only where they differ from the
+/// usual ones: the flight movie redraws just those icons.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook reads the flight caps")
+)]
+fn flight_labels(
+    bound: &[(PadControl, Vec<u8>)],
+    flight: &[(PadControl, Vec<u8>)],
+    controls: &[PadControl],
+) -> Option<Vec<&'static str>> {
+    let labels = labels_for(Some(flight), controls)?;
+    (labels_for(Some(bound), controls).as_ref() != Some(&labels)).then_some(labels)
+}
+
+/// The look a gameplay icon's probe selects under key caps. A source with a
+/// flight cap shows it while `flying`. Any other source keeps the on-foot or
+/// driving layout, e.g. the X/RB swap of `FlightControls::caps`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook reads the flight caps")
+)]
+fn key_cap_marker(layout: KeyCapLayout, flying: bool, flight_icons: u64, source: u8) -> usize {
+    let icon = PAD_ICONS[usize::from(source & 15)];
+    if flying && flight_icons & (1 << icon) != 0 {
+        return FLIGHT_LOOK;
+    }
+    layout.marker(source)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -749,16 +803,19 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
-/// Three standard looks plus the current on-foot and driving key caps.
-pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
+/// Three standard looks plus the current on-foot, driving and flight key caps.
+pub(crate) const LOOK_MARKERS: [&[u8]; FLIGHT_LOOK + 1] = [
     b"larp_look.L0", b"larp_look.L1", b"larp_look.L2", b"larp_look.L3", b"larp_look.L4",
     b"larp_look.L5", b"larp_look.L6", b"larp_look.L7", b"larp_look.L8", b"larp_look.L9",
     b"larp_look.L10", b"larp_look.L11", b"larp_look.L12", b"larp_look.L13",
-    b"larp_look.L14", b"larp_look.L15", b"larp_look.L16", b"larp_look.L17",
+    b"larp_look.L14", b"larp_look.L15", b"larp_look.L16", b"larp_look.L17", b"larp_look.L18",
 ];
 
 const CAP_PROBE: &[u8] = b"larp_look.Cap";
 const DRIVE_PLATFORM: &[u8] = b"platform_drive";
+const FLIGHT_PLATFORM: &[u8] = b"platform_fly";
+/// The probe of the icons outside [`PAD_ICONS`] that have a flight cap.
+pub(crate) const FLIGHT_PROBE: &[u8] = b"larp_look.Flight";
 
 // One ASCII suffix per input keeps the lookup on the UI thread constant time.
 fn cap_probe(number: u32) -> Option<Vec<u8>> {
@@ -815,11 +872,18 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
     }
     // Most icons retain their original three children. Only the small
     // group with alternate key caps needs the rest. No glyph work per frame.
-    for (count, base_name) in [(3, LIVE_BASE), (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..])] {
+    let look = |_: u32| Some(LOOK_PROBE.to_vec());
+    let flight = |_: u32| Some(FLIGHT_PROBE.to_vec());
+    let groups: [(usize, &[u8], &dyn Fn(u32) -> Option<Vec<u8>>); 3] = [
+        (LOOKS.len(), LIVE_BASE, &look),
+        (FLIGHT_ICON_LOOK + 1, b"larp_live.FlightIcon", &flight),
+        (LOOK_MARKERS.len(), b"larp_live.GameplayIcon", &cap_probe),
+    ];
+    for (count, base_name, probe) in groups {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
-        live_base(abc, numbers, &sprite, &markers[..count], base_name)?;
+        live_base(abc, numbers, &sprite, &markers[..count], base_name, probe)?;
     }
     Some(())
 }
@@ -830,6 +894,7 @@ fn live_base(
     sprite: &[u32],
     markers: &[u32],
     base_name: &[u8],
+    probe: &dyn Fn(u32) -> Option<Vec<u8>>,
 ) -> Option<()> {
     let count = markers.len();
     let base = abc.class_name(base_name)?;
@@ -934,7 +999,7 @@ fn live_base(
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+        let probe = abc.string(&probe(*number)?);
         code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
         let constructor = Body {
             parameters: 0,
@@ -947,7 +1012,13 @@ fn live_base(
     Some(())
 }
 
-fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64) {
+fn add_gameplay_caps(
+    classes: &mut Vec<Vec<u8>>,
+    number: u32,
+    key_icons: u64,
+    driving_icons: u64,
+    flight_icons: u64,
+) {
     let keyboard = alternate_platform(Some(Style::KeyCaps));
     for source in FOOT_SOURCES {
         let icon = PAD_ICONS[usize::from(source)];
@@ -970,6 +1041,9 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
         LITERAL_A_ICON => icon_class(keyboard, number),
         _ => driving(number),
     });
+    // `key_cap_marker` selects this only for an icon the flight movie redrew.
+    let flight = if flight_icons & (1 << number) != 0 { FLIGHT_PLATFORM } else { keyboard };
+    classes.push(icon_class(flight, number));
 }
 
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
@@ -977,7 +1051,8 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
 /// copies) exported again under that look's [`alternate_platform`], and a
 /// live class for each icon ([`LIVE_PLATFORM`]) that shows the look picked
 /// now, frame by frame. An icon is copied when it is one still frame of
-/// shapes of its own; which were is returned, per look.
+/// shapes of its own; which were is returned, per look, with the icons that
+/// `flight` (drawn with [`flight_labels`]) gives a flight cap.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook serves the icon movie")
@@ -986,7 +1061,8 @@ pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
     driving: Option<&[u8]>,
-) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
+    flight: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<Exported>, u64), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
         .iter()
@@ -1048,6 +1124,30 @@ pub(crate) fn with_alternates(
             driving_icons |= 1 << number;
         }
     }
+    // The flight movie redraws only the icons whose keys change in flight.
+    // Every other icon still has the title's picture there and is left out.
+    let flight = flight.and_then(|bytes| read_icons(bytes).ok());
+    let original = read.iter().find(|(style, _)| style.is_none()).map(|(_, icons)| icons);
+    let mut flight_icons = 0u64;
+    if let (Some(icons), Some(original)) = (&flight, original) {
+        for (sprite, name) in icons.movie.classes().ok_or(Refusal::Unreadable)? {
+            let Some(number) = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name)) else {
+                continue;
+            };
+            if number >= u64::BITS || flight_icons & (1 << number) != 0 {
+                continue;
+            }
+            let Some((_, shapes)) = icons.icons.iter().find(|&&(n, _)| n == number) else {
+                continue;
+            };
+            if shapes.iter().all(|&id| icons.movie.shape_look(id) == original.movie.shape_look(id)) {
+                continue;
+            }
+            let class = icon_class(FLIGHT_PLATFORM, number);
+            copies.push(gfx::SpriteCopy { from: &icons.movie, sprite, class });
+            flight_icons |= 1 << number;
+        }
+    }
     let mut abc = Abc::new();
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
@@ -1072,7 +1172,9 @@ pub(crate) fn with_alternates(
             };
             let mut classes = LOOKS.map(class).to_vec();
             if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
-                add_gameplay_caps(&mut classes, number, key_icons, driving_icons);
+                add_gameplay_caps(&mut classes, number, key_icons, driving_icons, flight_icons);
+            } else if flight_icons & (1 << number) != 0 {
+                classes.push(icon_class(FLIGHT_PLATFORM, number));
             }
             (number, classes)
         })
@@ -1080,7 +1182,7 @@ pub(crate) fn with_alternates(
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
-    Ok((combined, exported))
+    Ok((combined, exported, flight_icons))
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1257,7 +1359,7 @@ mod tests {
         assert_eq!(cap_number(b"larp_look.Capx0"), None);
         assert_eq!(cap_number(b"larp_look.Cap"), None);
         let car = KeyCapLayout::driving_with_literals(Some, &[7, 5]);
-        assert_eq!(car.marker(7), super::LOOK_MARKERS.len() - 1);
+        assert_eq!(car.marker(7), super::LITERAL_LOOK);
         assert_eq!(car.driving_label(7), Some(7));
         assert_eq!(car.driving_label(5), Some(5));
         for source in super::DRIVE_SOURCES {
@@ -1308,7 +1410,7 @@ mod tests {
             let labels = [30, 32, 31, 33].map(|number| {
                 let source = cap_number(&cap_probe(number).unwrap()).unwrap();
                 let mut names = super::LOOKS.map(|style| icon_class(alternate_platform(style), number)).to_vec();
-                add_gameplay_caps(&mut names, number, u64::MAX, 0);
+                add_gameplay_caps(&mut names, number, u64::MAX, 0, 0);
                 let class = &names[layout.marker(source)];
                 assert!(class.starts_with(alternate_platform(Some(super::Style::KeyCaps))));
                 let icon = icon_number(class).unwrap();
@@ -1803,7 +1905,7 @@ mod tests {
         ];
         let draw = |glyph: &dyn Fn(char) -> Option<Glyph>| {
             let driving = draw_key_caps(&own, glyph, &|c| labels_for(Some(&bindings), c)).unwrap();
-            super::with_alternates(&keys, &looks, Some(&driving)).unwrap().0
+            super::with_alternates(&keys, &looks, Some(&driving), None).unwrap().0
         };
         let combined = draw(&square);
         let movie = Movie::parse(&combined).unwrap();
@@ -1816,7 +1918,7 @@ mod tests {
             let mut names = super::LOOKS
                 .map(|style| super::icon_class(super::alternate_platform(style), number))
                 .to_vec();
-            super::add_gameplay_caps(&mut names, number, u64::MAX, driving_icons);
+            super::add_gameplay_caps(&mut names, number, u64::MAX, driving_icons, 0);
             let name = &names[layout.marker(source)];
             let &(id, _) = classes.iter().find(|(_, class)| *class == name.as_slice()).unwrap();
             let sprite = sprites.iter().find(|s| s.id == id).unwrap();
@@ -1857,6 +1959,75 @@ mod tests {
     }
 
     #[test]
+    fn flight_caps_cover_only_changed_icons_and_show_only_while_flying() {
+        use super::{
+            FLIGHT_ICON_LOOK, FLIGHT_LOOK, FLIGHT_PLATFORM, KeyCapLayout, Style, alternate_platform,
+            cap_number, cap_probe, draw_key_caps, flight_labels, icon_class, key_cap_marker,
+            labels_for, with_alternates,
+        };
+        use larp_formats::gfx::Movie;
+        use PadControl as C;
+
+        // Default keys as `gameinput::mnk` gives them, on foot and in flight (#3646).
+        let usual = [
+            (C::A, vec![0x10, VK_RETURN]), (C::X, vec![0x20, b'X']), (C::Y, vec![b'F']),
+            (C::LeftStickUp, vec![b'W']), (C::LeftStickDown, vec![b'S']),
+            (C::LeftStickLeft, vec![b'A']), (C::LeftStickRight, vec![b'D']),
+        ];
+        let flight = [
+            (C::A, vec![VK_RETURN]), (C::X, vec![b'Q', b'X']), (C::Y, vec![b'F']),
+            (C::LeftStickUp, vec![0x10]), (C::LeftStickDown, vec![0x11]),
+            (C::LeftStickLeft, vec![b'A']), (C::LeftStickRight, vec![b'D']),
+        ];
+        let pitch = [C::LeftStickUp, C::LeftStickDown];
+        assert_eq!(flight_labels(&usual, &flight, &pitch), Some(vec!["Shift", "Ctrl"]));
+        assert_eq!(labels_for(Some(&usual), &pitch), Some(vec!["W", "S"]));
+        assert_eq!(flight_labels(&usual, &flight, &[C::Y]), None);
+        assert_eq!(flight_labels(&usual, &flight, &[C::LeftStickLeft, C::LeftStickRight]), None);
+
+        let own = super::playstation::tests::title_like();
+        let keys = draw_key_caps(&own, &square, &|c| labels_for(Some(&usual), c)).unwrap();
+        let fly = draw_key_caps(&own, &square, &|c| flight_labels(&usual, &flight, c)).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let (combined, _, flight_icons) = with_alternates(&keys, &looks, None, Some(&fly)).unwrap();
+        // A, X, each pitch direction, both together and the whole left stick.
+        let changed = [30, 32, 12, 13, 18, 17, 20, 58].into_iter().fold(0u64, |bits, n| bits | 1 << n);
+        assert_eq!(flight_icons, changed);
+        let movie = Movie::parse(&combined).unwrap();
+        let classes = movie.classes().unwrap();
+        let sprites = movie.sprites().unwrap();
+        let front = |class: &[u8]| {
+            let &(id, _) = classes.iter().find(|(_, name)| *name == class)?;
+            let sprite = sprites.iter().find(|s| s.id == id)?;
+            movie.shape_look(super::still_shapes(sprite)?[1])
+        };
+        for number in 0..u64::BITS {
+            let class = icon_class(FLIGHT_PLATFORM, number);
+            assert_eq!(front(&class).is_some(), changed & (1 << number) != 0, "{number}");
+        }
+        for number in [30, 18] {
+            let keycap = front(&icon_class(alternate_platform(Some(Style::KeyCaps)), number));
+            assert_ne!(front(&icon_class(FLIGHT_PLATFORM, number)), keycap, "{number}");
+        }
+
+        // The gameplay probe selects the flight cap only while flying and
+        // only where one exists; the stick icons get their own probe.
+        let source = |icon| cap_number(&cap_probe(icon).unwrap()).unwrap();
+        let swap = KeyCapLayout::foot(|from| match from { 7 => 11, 11 => 7, other => other });
+        for layout in [KeyCapLayout::default(), swap] {
+            assert_eq!(key_cap_marker(layout, true, flight_icons, source(30)), FLIGHT_LOOK);
+            assert_eq!(key_cap_marker(layout, true, flight_icons, source(32)), FLIGHT_LOOK);
+            for icon in [30, 32, 33, 36] {
+                assert_eq!(key_cap_marker(layout, false, flight_icons, source(icon)), layout.marker(source(icon)));
+            }
+            assert_eq!(key_cap_marker(layout, true, flight_icons, source(33)), layout.marker(source(33)));
+            assert_eq!(key_cap_marker(layout, true, flight_icons, source(36)), layout.marker(source(36)));
+        }
+        assert_eq!(super::LOOK_MARKERS.len(), FLIGHT_LOOK + 1);
+        assert_eq!(FLIGHT_ICON_LOOK, super::LOOKS.len());
+    }
+
+    #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use larp_formats::gfx::{Change, Movie};
 
@@ -1867,7 +2038,8 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys)).unwrap();
+        let (combined, exported, flight) = with_alternates(&keys, &looks, Some(&keys), None).unwrap();
+        assert_eq!(flight, 0, "no flight movie, no flight caps");
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();
