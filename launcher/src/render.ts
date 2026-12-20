@@ -6,6 +6,7 @@ import {
   defaultUpscalerMode,
   fovSlider,
   hdrSliderFields,
+  neuralSliderFields,
   percentageKeys,
   percentageSlider,
   friendlyDescriptions,
@@ -303,7 +304,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (key === 'frame_warp_reach' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Reflex Frame Warp')) }
   }
-  if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
+  if (key.startsWith('neural_')) {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
     const enabled = settingValue('neural_rendering') === 'on'
@@ -317,7 +318,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
-    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+    if (key !== 'neural_rendering' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+    if (key === 'neural_skin_structure' && settingValue('neural_auto_mask') === 'off') {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering skin mask')) }
+    }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -396,6 +400,11 @@ function formatSliderReadout(
   }
   if (key === 'first_person_fov') {
     return fovSlider(state.definitions.get(key)?.choices ?? [], val, t('Default'))
+  }
+  if (neuralSliderFields.includes(key)) {
+    const def = state.definitions.get(key)
+    const defaultLabel = def?.defaultDetail ? t('Auto ({0})', def.defaultDetail) : t('Default')
+    return fovSlider(def?.choices ?? [], val, defaultLabel, choice => choice)
   }
   if (hdrSliderFields.includes(key)) {
     const def = state.definitions.get(key)
@@ -515,7 +524,7 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key) || percentageKeys.has(def.key))) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key) || neuralSliderFields.includes(def.key) || percentageKeys.has(def.key))) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">

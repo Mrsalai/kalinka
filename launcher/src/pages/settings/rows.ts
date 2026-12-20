@@ -8,7 +8,7 @@ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
-import { isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
+import { getFieldDimState, isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
@@ -117,9 +117,27 @@ function fields(keys: string[], filtering = false): string {
           <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
         </div>
       </div>` : ''
+      case 'neuralReset': return state.definitions.has('neural_style') ? renderNeuralReset() : ''
       default: return renderFieldByKey(key)
     }
   }).join('')}</div>`
+}
+
+// Every look setting already has its own reset. This one returns them all at once.
+function renderNeuralReset(): string {
+  const dim = getFieldDimState('neural_style')
+  const disabled = dim.disabled || !state.settingsLoaded
+  return `<div class="setting-row${dim.disabled ? ' is-dimmed' : ''}" data-row-key="neuralReset">
+    <div class="setting-info">
+      <div class="setting-label-row">
+        <span class="setting-label">${tx('Reset look')}</span>
+      </div>
+      <p class="setting-desc">${tx(dim.offHint ?? 'Returns the style, the strengths and the skin mask to their defaults.')}</p>
+    </div>
+    <div class="setting-control-cell">
+      <button type="button" class="btn sm" data-action="reset-neural-look"${disabled ? ' disabled' : ''}>${icons.revert}<span>${tx('Reset look')}</span></button>
+    </div>
+  </div>`
 }
 
 function group(label: string, contents: string): string {

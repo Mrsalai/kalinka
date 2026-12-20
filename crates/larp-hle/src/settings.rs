@@ -35,7 +35,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, NeuralLook, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of,
+};
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
@@ -326,6 +328,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralLook(_)
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
@@ -387,6 +390,20 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralLook(look) => {
+            use larp_gpu::dlss::nr::{Look, ask_look};
+            ask_look(
+                match look {
+                    NeuralLook::Style => Look::Style,
+                    NeuralLook::Intensity => Look::Intensity,
+                    NeuralLook::LocalStructure => Look::LocalStructure,
+                    NeuralLook::LocalTone => Look::LocalTone,
+                    NeuralLook::SkinStructure => Look::SkinStructure,
+                    NeuralLook::AutoMask => Look::AutoMask,
+                },
+                value,
+            )
+        }
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -445,7 +462,9 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralLook(_) => {
+            larp_gpu::dlss::nr::status()
+        }
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -880,6 +899,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralLook(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -926,6 +946,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralLook(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

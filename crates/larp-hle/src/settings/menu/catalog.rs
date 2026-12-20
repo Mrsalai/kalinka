@@ -235,6 +235,25 @@ options! {
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_style" => row("Neural Rendering style",
+            "Standard, Natural for a softer grade or Cinematic for a filmic grade. Changes at once.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_intensity" => row("Neural Rendering intensity",
+            "How strongly the model changes the picture. 1.0 is the model's own strength, 0 leaves the picture \
+             as it is.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_local_structure" => row("Neural Rendering local structure",
+            "Fine surface detail the model adds. Lower is smoother, higher is more detailed.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_local_tone" => row("Neural Rendering local tone",
+            "Local contrast and light the model adds. 0 adds none, higher values add more.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_auto_mask" => row("Neural Rendering skin mask",
+            "Finds skin and treats it on its own, so faces can keep their own detail.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_skin_structure" => row("Neural Rendering skin structure",
+            "Detail on skin while the skin mask is on. -1 treats skin like the rest of the picture, 0 is smooth.")
+            .slider().when(|v| v("neural_rendering") > 0.0 && v("neural_auto_mask") > 0.0),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
@@ -486,6 +505,9 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "quadratic") => "Quadratic",
         (_, "auto") => "Auto",
         (_, "always") => "Always",
+        (_, "standard") => "Standard",
+        (_, "natural") => "Natural",
+        (_, "cinematic") => "Cinematic",
         (_, "low") => "Low",
         (_, "medium") => "Medium",
         (_, "high") => "High",
@@ -592,6 +614,11 @@ mod tests {
             "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);
         assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
+        assert_eq!(steps("neural_style"), ["Standard", "Natural", "Cinematic"]);
+        assert_eq!(
+            steps("neural_skin_structure"),
+            ["-1", "-0.5", "0", "0.25", "0.5", "0.75", "1"]
+        );
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
         assert_eq!(steps("display_mode"), ["Windowed", "Borderless"]);
         let scales = steps("scaling_mode");
@@ -607,6 +634,11 @@ mod tests {
             ("scaling_mode", "upscaler", false),
             ("frame_generator", "frame_generation", true),
             ("neural_rendering_scale", "neural_rendering", true),
+            ("neural_style", "neural_rendering", true),
+            ("neural_intensity", "neural_rendering", true),
+            ("neural_local_structure", "neural_rendering", true),
+            ("neural_local_tone", "neural_rendering", true),
+            ("neural_auto_mask", "neural_rendering", true),
             ("gamma", "hdr", false),
             ("hdr_peak_brightness", "hdr", true),
             ("hdr_brightness", "hdr", true),
@@ -633,6 +665,16 @@ mod tests {
                     _ => panic!("unexpected dependency {key}"),
                 });
                 assert_eq!(shown, upscaler > 0.0 && strength > 0.0);
+            }
+        }
+        for on in [0.0, 1.0] {
+            for mask in [0.0, 1.0] {
+                let shown = relevant("neural_skin_structure", &|key| match key {
+                    "neural_rendering" => on,
+                    "neural_auto_mask" => mask,
+                    _ => panic!("unexpected dependency {key}"),
+                });
+                assert_eq!(shown, on > 0.0 && mask > 0.0);
             }
         }
     }
