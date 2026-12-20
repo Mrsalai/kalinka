@@ -7,6 +7,14 @@ const report = (n, us) =>
   'INFO times between presents over ' + n + ' frames: median 10.0, longest 95.0; total interval ' + us + ' us'
 const lastSecond = '60.0 fps, 16.7 ms/frame (13.1 ms preparing)'
 
+test('extra window metrics preserve the exact interval total', () => {
+  const stats = session()
+  const line = report(262, 5030101) + '; window_fps=52.09 over_33_3_ms=7 over_66_7_ms=0'
+  assert.ok(updateFrameMetrics(stats, line))
+  assert.equal(stats.fps, 262e6 / 5030101)
+  assert.equal(updateFrameMetrics(stats, lastSecond), false)
+})
+
 test('the one-second line cannot overwrite the matching window', () => {
   const stats = session()
   assert.ok(updateFrameMetrics(stats, report(100, 5000000)))
