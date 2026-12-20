@@ -18567,6 +18567,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::antilag::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -18870,6 +18871,7 @@ impl Host {
         let xefg = crate::xefg::presents();
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
+        crate::antilag::end_of_frame();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
@@ -19043,6 +19045,7 @@ impl Host {
                 let (sync_interval, flags) = present_params();
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
+                crate::antilag::frame_type(false);
                 crate::reflex::present_call_begin(reflex_frame);
                 let hr = p.swap_chain.Present(sync_interval, flags);
                 crate::reflex::present_call_end(reflex_frame);

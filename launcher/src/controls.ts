@@ -531,6 +531,7 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'anti_lag',
   'frame_warp',
   'frame_warp_reach',
 ]
@@ -588,6 +589,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Lowers input lag. Boost keeps GPU clocks high.',
+  anti_lag: 'AMD Anti-Lag 2 reduces input delay on supported AMD Radeon cards and drivers.',
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',

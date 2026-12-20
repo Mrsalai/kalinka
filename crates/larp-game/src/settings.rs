@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Anti-Lag 2, which delays the update thread to reduce input latency.
+    AntiLag,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -125,6 +127,7 @@ impl Target {
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -154,6 +157,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -703,6 +707,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2.0",
+        about: "Reduces input delay on supported AMD Radeon cards by aligning the game tick with the GPU. Requires an AMD driver with Anti-Lag 2 support.",
+        target: Target::AntiLag,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_ANTI_LAG"),
     },
     Setting {
         key: "frame_warp",
@@ -1304,6 +1318,7 @@ mod tests {
         for needed in ["RTX", "nvngx_latewarp.dll", "upscaler", "DLSS FG", "not FSR/XeSS", "Off by default"] {
             assert!(warp.about.contains(needed), "{needed}");
         }
+
         let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
         assert_eq!(reach.page, Page::Picture);
         assert_eq!(reach.target, Target::FrameWarpReach);
@@ -1318,6 +1333,19 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn anti_lag_is_a_live_amd_input_delay_option() {
+        let anti_lag = SETTINGS.iter().find(|s| s.key == "anti_lag").unwrap();
+        assert_eq!(anti_lag.page, Page::Picture);
+        assert_eq!(anti_lag.target, Target::AntiLag);
+        assert_eq!(anti_lag.target.layer_default(), Some("on"));
+        assert_eq!(anti_lag.when, When::Now);
+        assert_eq!(anti_lag.env, Some("LARP_ANTI_LAG"));
+        assert!(!anti_lag.target.in_block() && !anti_lag.at_launch() && !anti_lag.ini_only());
+        assert!(anti_lag.label.len() < 32 && lines(anti_lag.about, 74) <= 2, "{}", anti_lag.about);
+        assert_eq!(anti_lag.choices.iter().map(|choice| choice.text).collect::<Vec<_>>(), ["off", "on"]);
     }
 
     #[test]

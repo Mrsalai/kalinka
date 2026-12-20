@@ -128,6 +128,10 @@ function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
 
+function isAmdGpu(): boolean {
+  return vendor(state.hardware) === 'amd'
+}
+
 function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
@@ -285,6 +289,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
+  }
+  if (key === 'anti_lag' && !isAmdGpu()) {
+    return { disabled: true, offHint: t(friendlyDescriptions.anti_lag) }
   }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
