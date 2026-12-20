@@ -208,6 +208,53 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_LOOP_FOLD`: which programs test the iteration limit ([`loop_limit`]) of a loop
+/// closed by a jump at a way out of the loop's own (`lower`'s `fold_limits`), not at the
+/// jump by a second way out to the program's end. Unset (or `barriers`): mesh and compute
+/// programs with an `s_barrier`. A lane the limit stopped at the jump left the program and
+/// never reached the group barrier after the loop, and the group's other lanes waited there
+/// for it until Windows reset the card (`0x887A0006`). `all`: every program. `0` / `off`:
+/// none. Part of the translation ([`crate::SWITCHES`]). Adapted from MrEikka/jaxe
+/// v2026.12.18.5 (`JAXE_LOOP_FOLD`; GPL-3.0-or-later).
+pub fn loop_fold() -> LoopFold {
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| read_loop_fold(std::env::var("LARP_LOOP_FOLD").ok().as_deref()))
+}
+
+/// [`loop_fold`]'s choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    Barriers,
+    All,
+}
+
+fn read_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false" | "no") => LoopFold::Off,
+        Some("all" | "1" | "on" | "true" | "yes") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
+#[cfg(test)]
+mod loop_fold_tests {
+    use super::{LoopFold, read_loop_fold};
+
+    #[test]
+    fn barriers_unless_asked() {
+        for v in [None, Some(""), Some("barriers"), Some(" Barriers "), Some("junk")] {
+            assert_eq!(read_loop_fold(v), LoopFold::Barriers, "{v:?}");
+        }
+        for v in ["0", "OFF", "none"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::Off, "{v}");
+        }
+        for v in ["all", "1", "On"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::All, "{v}");
+        }
+    }
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 
