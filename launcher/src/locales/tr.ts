@@ -779,6 +779,7 @@ export default {
   "Console: Series S": "Konsol: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "Duruma göre etkileşim, partner menüsü veya farlar için alternatif tuş (E ya da sağ yön tuşu).",
   "Controller remappers": "Kontrolcü tuşlarını değiştiren uygulamalar",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX çalışıyor, ancak ikinci bir kontrolcü görünmüyor; bu yüzden VODKA her tuş basışını iki kez okumaz. Tuş atamasını kullanmak istiyorsanız DSX'i açık bırakın.",
   "Controls": "Kontroller",
   "Cool neutral dark": "Soğuk tonlu nötr koyu tema",
   "Copied": "Kopyalandı",

@@ -499,10 +499,161 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
+/// DSX can expose a virtual DualSense and leave the physical pad hidden
+/// (HidHide), so it is the only controller VODKA sees. The warning is a false
+/// alarm then; it only applies once Windows lists a second pad as well.
+const DSX: &str = "DSX";
+const DSX_ONLY_DETAIL: &str = "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.";
 const OVERLAYS: &[(&str, &str)] = &[
     ("rtss.exe", "RivaTuner Statistics Server"),
     ("msiafterburner.exe", "MSI Afterburner"),
 ];
+
+/// Game pads this process can see, or `None` if they cannot all be counted.
+/// Raw Input lists HID game pads: DSX's virtual DualSense, DualShock,
+/// Switch and generic pads, and Xbox One/Series `IG_` pads. XInput-only pads
+/// such as Xbox 360 controllers are added from connected XInput slots. `IG_`
+/// pads are in both lists, so they are counted once. Pads hidden from this
+/// process (HidHide) are not listed.
+fn visible_game_pads() -> Option<usize> {
+    let (hid_pads, xinput_hid_pads) = raw_input_game_pads()?;
+    let xinput_pads = xinput_game_pads()?;
+    Some(distinct_game_pads(hid_pads, xinput_hid_pads, xinput_pads))
+}
+
+/// Game pads from the Raw Input HID count, its XInput `IG_` subset and the
+/// connected XInput slots. XInput-only pads are missing from the HID count;
+/// `IG_` pads are in both and must not be counted twice.
+fn distinct_game_pads(hid_pads: usize, xinput_hid_pads: usize, xinput_pads: usize) -> usize {
+    hid_pads.saturating_sub(xinput_hid_pads) + xinput_pads.max(xinput_hid_pads)
+}
+
+/// HID Game Pad collections Windows lists to this process, and how many of
+/// them are XInput `IG_` pads, or `None` if the list cannot be read. Only
+/// Generic Desktop Game Pad collections count, so keyboards, mice and vendor
+/// collections do not.
+fn raw_input_game_pads() -> Option<(usize, usize)> {
+    use windows::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIM_TYPEHID,
+    };
+
+    const HID_USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x01;
+    const HID_USAGE_GAME_PAD: u16 = 0x05;
+    const FAILED: u32 = u32::MAX;
+
+    let list_size = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut count = 0u32;
+    // SAFETY: A null list asks for the device count, which the API writes to
+    // `count`; `list_size` is the byte size of one list entry.
+    if unsafe { GetRawInputDeviceList(None, &mut count, list_size) } == FAILED {
+        return None;
+    }
+    let mut devices = vec![RAWINPUTDEVICELIST::default(); count as usize];
+    // SAFETY: `devices` has room for `count` entries, as the first call reported.
+    let listed =
+        unsafe { GetRawInputDeviceList(Some(devices.as_mut_ptr()), &mut count, list_size) };
+    if listed == FAILED {
+        return None;
+    }
+    devices.truncate(listed as usize);
+
+    let mut pads = 0;
+    let mut xinput_hid_pads = 0;
+    for device in &devices {
+        if device.dwType != RIM_TYPEHID {
+            continue;
+        }
+        let mut info = RID_DEVICE_INFO {
+            cbSize: std::mem::size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut size = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+        // SAFETY: `info` is a live, sized RID_DEVICE_INFO that the API fills,
+        // and `size` is its byte size as RIDI_DEVICEINFO requires.
+        let read = unsafe {
+            GetRawInputDeviceInfoW(
+                Some(device.hDevice),
+                RIDI_DEVICEINFO,
+                Some((&raw mut info).cast()),
+                &mut size,
+            )
+        };
+        // An unreadable HID entry makes the count unreliable; keep the warning.
+        if read == 0 || read == FAILED {
+            return None;
+        }
+        if info.dwType != RIM_TYPEHID {
+            continue;
+        }
+        // SAFETY: A successful RIDI_DEVICEINFO read for a HID device fills `hid`.
+        let hid = unsafe { info.Anonymous.hid };
+        if hid.usUsagePage != HID_USAGE_PAGE_GENERIC_DESKTOP || hid.usUsage != HID_USAGE_GAME_PAD {
+            continue;
+        }
+        pads += 1;
+        if raw_input_is_xinput_hid(device.hDevice)? {
+            xinput_hid_pads += 1;
+        }
+    }
+    Some((pads, xinput_hid_pads))
+}
+
+/// Whether a Raw Input HID game pad carries the `IG_` XInput GIP collection
+/// (Xbox One/Series pads), which XInput lists as a connected slot too.
+fn raw_input_is_xinput_hid(device: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows::Win32::UI::Input::{GetRawInputDeviceInfoW, RIDI_DEVICENAME};
+
+    const FAILED: u32 = u32::MAX;
+    let mut chars = 0u32;
+    // SAFETY: A null buffer asks for the device path's character count, which
+    // the API writes to `chars`.
+    let queried =
+        unsafe { GetRawInputDeviceInfoW(Some(device), RIDI_DEVICENAME, None, &mut chars) };
+    if queried == FAILED || chars == 0 {
+        return None;
+    }
+    let mut name = vec![0u16; chars as usize];
+    let mut size = chars;
+    // SAFETY: `name` has `chars` UTF-16 units; the API writes at most `size`
+    // characters including the terminating null.
+    let read = unsafe {
+        GetRawInputDeviceInfoW(
+            Some(device),
+            RIDI_DEVICENAME,
+            Some(name.as_mut_ptr().cast()),
+            &mut size,
+        )
+    };
+    if read == 0 || read == FAILED {
+        return None;
+    }
+    name.truncate((size as usize).min(name.len()));
+    Some(
+        name.windows(3)
+            .any(|w| w == [u16::from(b'I'), u16::from(b'G'), u16::from(b'_')]),
+    )
+}
+
+/// Connected XInput slots (Xbox 360 and other XUSB pads, plus XInput-capable
+/// HID pads), or `None` if a slot reports an unexpected error.
+fn xinput_game_pads() -> Option<usize> {
+    use windows::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+
+    // ERROR_DEVICE_NOT_CONNECTED: the normal result for an empty slot.
+    const NOT_CONNECTED: u32 = 1167;
+    let mut pads = 0;
+    for slot in 0..4 {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: `state` is a live XINPUT_STATE that the API fills.
+        match unsafe { XInputGetState(slot, &mut state) } {
+            0 => pads += 1,
+            NOT_CONNECTED => {}
+            _ => return None,
+        }
+    }
+    Some(pads)
+}
 
 pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list
@@ -514,27 +665,33 @@ pub(crate) fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'
     found
 }
 
-pub(crate) fn check_controllers(procs: &[String]) -> Check {
+pub(crate) fn check_controllers(procs: &[String], visible_pads: Option<usize>) -> Check {
     let title = "Controller remappers";
     let found = running(REMAPPERS, procs);
     if found.is_empty() {
-        Check::new(
+        return Check::new(
             "remappers",
             title,
             Status::Ok,
             "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
-        )
-    } else {
-        Check::new(
-            "remappers",
-            title,
-            Status::Warn,
-            format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
-                found.join(", ")
-            ),
-        )
+        );
     }
+    // With the physical pad hidden, DSX's virtual pad is the only controller
+    // listed and the one VODKA should read. Only a second visible pad can be
+    // read alongside it, so only then is the duplicate-input warning accurate.
+    // An unreadable count keeps the warning.
+    if found.as_slice() == [DSX] && visible_pads.is_some_and(|pads| pads <= 1) {
+        return Check::new("remappers", title, Status::Ok, DSX_ONLY_DETAIL);
+    }
+    Check::new(
+        "remappers",
+        title,
+        Status::Warn,
+        format!(
+            "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+            found.join(", ")
+        ),
+    )
 }
 
 pub(crate) fn check_overlays(procs: &[String]) -> Option<Check> {
@@ -650,7 +807,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
-    checks.push(check_controllers(&procs));
+    checks.push(check_controllers(&procs, visible_game_pads()));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks
@@ -909,6 +1066,75 @@ mod tests {
         // Crafted relative path containing quotes/PowerShell syntax must never execute anything.
         assert_eq!(free_gb(Path::new("C'); Start-Process calc; #")), None);
         assert_eq!(free_gb(Path::new("")), None);
+    }
+
+    #[test]
+    fn dsx_without_a_second_visible_pad_is_not_a_warning() {
+        let dsx = ["dsx.exe".to_string()];
+        // HidHide only exposes DSX's virtual pad, or no pad is connected at all.
+        for pads in [Some(0), Some(1)] {
+            let check = check_controllers(&dsx, pads);
+            assert_eq!((check.id, check.status), ("remappers", Status::Ok));
+            assert_eq!(check.detail, DSX_ONLY_DETAIL);
+            assert_eq!((check.fix, check.admin, check.reboot), (None, false, false));
+        }
+        // A second pad (or an unreadable count) keeps the duplicate-input warning.
+        for pads in [Some(2), Some(3), None] {
+            let check = check_controllers(&dsx, pads);
+            assert_eq!((check.id, check.status), ("remappers", Status::Warn));
+            assert!(check.detail.starts_with("DSX running: "), "{pads:?}");
+        }
+    }
+
+    #[test]
+    fn xinput_only_pads_are_counted_without_double_counting_ig_pads() {
+        // (HID Game Pads, IG_ HID pads, XInput slots) -> distinct game pads.
+        for (input, expected) in [
+            // No pad, DSX's virtual DualSense alone, a virtual XInput pad alone.
+            ((0, 0, 0), 0),
+            ((1, 0, 0), 1),
+            ((0, 0, 1), 1),
+            // DSX's virtual DualSense beside a physical controller.
+            ((1, 0, 1), 2), // Xbox 360 or another XInput-only pad.
+            ((2, 1, 1), 2), // Xbox One/Series: an IG_ HID pad and an XInput slot.
+            ((2, 1, 2), 3), // An IG_ pad and an XInput-only pad.
+            // XInput-capable pads on their own are counted once.
+            ((1, 1, 1), 1),
+            ((2, 2, 2), 2),
+            ((1, 1, 2), 2),
+        ] {
+            assert_eq!(
+                distinct_game_pads(input.0, input.1, input.2),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_remappers_keep_the_warning_with_one_visible_pad() {
+        let procs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for names in [
+            &["ds4windows.exe"][..],
+            &["rewasd.exe", "rewasdengine.exe"][..],
+            &["x360ce.exe"][..],
+            &["joytokey.exe"][..],
+            &["antimicrox.exe"][..],
+            &["ds4windows.exe", "dsx.exe"][..],
+            &["dsx.exe", "rewasd.exe"][..],
+        ] {
+            let check = check_controllers(&procs(names), Some(1));
+            assert_eq!(check.status, Status::Warn, "{names:?}");
+        }
+        let mixed = check_controllers(&procs(&["ds4windows.exe", "dsx.exe"]), Some(1));
+        assert!(mixed.detail.starts_with("DS4Windows, DSX running: "));
+        let duplicate = check_controllers(&procs(&["rewasd.exe", "rewasdengine.exe"]), None);
+        assert!(duplicate.detail.starts_with("reWASD running: "));
+        let none = check_controllers(&procs(&["steam.exe"]), Some(0));
+        assert_eq!(
+            (none.status, none.detail.starts_with("None running.")),
+            (Status::Ok, true)
+        );
     }
 
     #[test]

@@ -738,6 +738,7 @@ export default {
   "Console: Series S": "コンソール: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "状況に応じた操作、仲間メニュー、ヘッドライトの代替 (E または右)。",
   "Controller remappers": "コントローラーのリマップソフト",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX が実行中ですが、2 台目のコントローラーが見えないため、VODKA はボタンを二重に読み取りません。DSX のリマップ機能を使う場合は、開いたままにしてください。",
   "Controls": "操作",
   "Cool neutral dark": "クールなニュートラルダーク",
   "Copied": "コピーしました",

@@ -803,6 +803,7 @@ export default {
   "Console: Series S": "主機：Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "情境互動、同伴選單或備用車燈開關（E 或方向鍵右）。",
   "Controller remappers": "手把對映程式",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX 正在執行，但未偵測到第二個手把，因此 VODKA 不會重複讀取每次按鍵。如需使用它的按鍵對映，請保持開啟。",
   "Controls": "操作設定",
   "Cool neutral dark": "冷調中性深色",
   "Copied": "已複製",
