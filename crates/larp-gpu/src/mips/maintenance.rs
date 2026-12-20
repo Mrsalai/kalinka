@@ -226,8 +226,8 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         !m.store.kept.is_empty()
             && m.store
                 .kept
-                .values()
-                .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
+                .iter()
+                .any(|(_, name)| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
     });
     if has_sparse_kept {
         drop(guard);
