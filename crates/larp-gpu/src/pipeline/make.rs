@@ -760,6 +760,9 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
+            // stays missing (SousaTrashBin/larp 908203b, `LARP_SHADOW_WAIT`).
+            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -4624,7 +4627,33 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            shadow: false,
         })
+    }
+
+    #[test]
+    fn shadow_pipelines_are_lasting_and_never_async_geometry() {
+        let graphics = Arc::new(GraphicsState::depth_tested_for_test());
+
+        let plain = Pending::new(vec![test_shader("mesh", "1111111111111111")], Some(Arc::clone(&graphics)));
+        assert!(!plain.lasting());
+        assert!(plain.is_async_geometry());
+
+        let shadow_shader = Arc::new(Shader {
+            stage: "mesh",
+            hash: "2222222222222222".to_owned(),
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            compile_started: Default::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            shadow: true,
+        });
+        let shadow = Pending::new(vec![shadow_shader], Some(graphics));
+        assert!(shadow.lasting());
+        assert!(!shadow.is_async_geometry());
     }
 
     #[test]

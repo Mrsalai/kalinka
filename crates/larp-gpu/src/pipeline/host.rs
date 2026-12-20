@@ -113,6 +113,14 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
+
+    #[cfg(test)]
+    pub(crate) fn depth_tested_for_test() -> Self {
+        let mut g = Self::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.targets.NumRenderTargets = 1;
+        g
+    }
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -2541,6 +2549,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            shadow: false,
         })
     }
 
