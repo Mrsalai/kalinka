@@ -1596,11 +1596,27 @@ fn sr_override(value: &str) -> Option<bool> {
     }
 }
 
-/// LARP_DLSS_KEEP_SR: 1/true/on/yes keeps SR resident, 0/false/off/no
-/// releases it on the first RR success. Unset or unrecognized selects auto.
+/// LARP_DLSS_KEEP_SR: unset (the default) keeps SR resident like v0.6.3.
+/// `auto` releases it under steady Ray Reconstruction on tight cards;
+/// 1/true/on/yes keeps it resident, 0/false/off/no releases it on the first
+/// RR success. Unrecognized values select auto.
 fn keep_sr_with_rr() -> Option<bool> {
     static KEEP: OnceLock<Option<bool>> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
+    *KEEP.get_or_init(|| keep_sr_choice(std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref()))
+}
+
+/// [`keep_sr_with_rr`]'s choice from the raw environment value. Unset keeps
+/// SR resident (the v0.6.3 behaviour). The auto-release under Ray
+/// Reconstruction froze 6 GB cards when the feature had to be re-created on
+/// a fallback (issue reports, and a 0.6.4 backport test on an RTX 4050
+/// Laptop). `auto` and unrecognized values select the smart release
+/// ([`sr_override`] `None`), `1` keeps it resident, `0` releases on the
+/// first RR success.
+fn keep_sr_choice(raw: Option<&str>) -> Option<bool> {
+    match raw {
+        None => Some(true),
+        Some(s) => sr_override(s),
+    }
 }
 
 // A context can be replaced during a settings change. Keep backoff for
@@ -2295,6 +2311,15 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keep_sr_defaults_to_resident_and_auto_releases() {
+        assert_eq!(super::keep_sr_choice(None), Some(true), "unset keeps SR resident");
+        assert_eq!(super::keep_sr_choice(Some("1")), Some(true));
+        assert_eq!(super::keep_sr_choice(Some("0")), Some(false));
+        assert_eq!(super::keep_sr_choice(Some("auto")), None, "auto selects the smart release");
+        assert_eq!(super::keep_sr_choice(Some("unrecognized")), None);
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];
