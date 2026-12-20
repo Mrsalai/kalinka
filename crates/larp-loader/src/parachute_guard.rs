@@ -148,11 +148,10 @@ mod tests {
 
     #[test]
     fn recovers_only_the_captured_parachute_call() {
-        let offset = DISPATCH_RVA - FAULT_RVA;
-        let mut image = vec![0u8; offset + DISPATCH_CODE.len()];
-        image[..FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
-        image[offset..].copy_from_slice(&DISPATCH_CODE);
-        let base = image.as_ptr() as usize - FAULT_RVA;
+        let mut image = vec![0u8; DISPATCH_RVA + DISPATCH_CODE.len()];
+        image[FAULT_RVA..FAULT_RVA + FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
+        image[DISPATCH_RVA..].copy_from_slice(&DISPATCH_CODE);
+        let base = image.as_ptr() as usize;
         assert!(!enable_parachute_guard("other image", base));
         assert!(!enable_parachute_guard(TITLE_HASH, usize::MAX));
         assert!(matches_image(base));
@@ -185,12 +184,12 @@ mod tests {
         fault.ExceptionAddress = ctx.Rip as *mut _;
         fault.NumberParameters = 2;
 
-        image[offset] ^= 1;
+        image[DISPATCH_RVA] ^= 1;
         assert!(!recover_for(base, &fault, &mut ctx));
-        image[offset] ^= 1;
-        image[0] ^= 1;
+        image[DISPATCH_RVA] ^= 1;
+        image[FAULT_RVA] ^= 1;
         assert!(!recover_for(base, &fault, &mut ctx));
-        image[0] ^= 1;
+        image[FAULT_RVA] ^= 1;
         fault.ExceptionFlags = 1;
         assert!(!recover_for(base, &fault, &mut ctx));
         fault.ExceptionFlags = 0;
