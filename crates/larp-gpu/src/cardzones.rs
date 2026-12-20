@@ -1027,15 +1027,19 @@ fn program_names() -> &'static ProgramNames {
     static NAMES: OnceLock<ProgramNames> = OnceLock::new();
     NAMES.get_or_init(|| {
         let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
-        text.iter()
-            .flat_map(|t| t.lines())
-            .filter_map(|line| {
-                let mut columns = line.split('\t');
-                let (hash, name) = (columns.next()?, columns.next()?);
-                (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
-            })
-            .collect()
+        parse_program_names(text.as_deref().unwrap_or_default())
     })
+}
+
+fn parse_program_names(text: &str) -> ProgramNames {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let (hash, name) = (columns.next()?, columns.next()?);
+            (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
 /// With timing enabled the sums need the stage and hash even for a named program.
@@ -1062,6 +1066,23 @@ mod tests {
         assert_eq!(state.load(Ordering::Relaxed), byte);
         assert_eq!(times(), expected);
         assert_eq!(draws_by_pipeline(), expected);
+    }
+
+    #[test]
+    fn program_names_keep_the_first_shader_with_or_without_a_utf8_bom() {
+        for prefix in ["", "\u{feff}"] {
+            let names = parse_program_names(&format!("{prefix}abcd\tsky\r\nef01\twater\r\n"));
+            let mut label = String::new();
+            append_program(&mut label, &names, "pixel", "abcd", true);
+            assert_eq!(label, "sky [pixel abcd]");
+            assert_eq!(names["ef01"], "water");
+        }
+    }
+
+    #[test]
+    fn program_names_keep_the_last_nonempty_label_verbatim() {
+        let names = parse_program_names("abcd\tfirst\nabcd\t\u{feff}last\nabcd\t\n");
+        assert_eq!(names["abcd"], "\u{feff}last");
     }
 
     #[test]
