@@ -105,10 +105,11 @@ impl Opt {
     }
 
     /// Intel's swap chain generates, so XeSS comes and goes with a start.
+    /// While it presents it follows the frame generation count at once.
     fn waits_for_xess(&self) -> bool {
         use larp_gpu::dlssfg::{xess_asked, xess_presents};
         match self.def.target {
-            Target::FrameGeneration => xess_presents() || xess_asked(),
+            Target::FrameGeneration => xess_asked() && !xess_presents(),
             Target::FrameGenerator => {
                 xess_presents() || self.wanted.is_some_and(|i| self.def.choices[i].text == "xess")
             }

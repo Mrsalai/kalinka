@@ -1100,7 +1100,7 @@ export default {
   "Installing…": "설치 중…",
   "Intel XeSS 3.0.2": "Intel XeSS 3.0.2",
   "Intel XeSS 3.0.2 Runtime Required": "Intel XeSS 3.0.2 런타임 필요",
-  "Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).": "NVIDIA/AMD GPU에서 Intel XeSS 프레임 생성은 2×로 작동합니다(3×/4×는 Intel Arc 필요).",
+  "Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.": "Intel XeSS는 2×–4×를 생성합니다. 실행 중에는 F10에서 2×, 3×, 4× 또는 끔으로 즉시 전환할 수 있습니다.",
   "Intel XeSS SR + FG": "Intel XeSS SR + FG",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "NVIDIA와 AMD에서는 Intel XeSS를 2×로 사용할 수 있습니다. 3×와 4×에는 Intel Arc가 필요합니다.",
   "Interact / D-Pad Right": "상호작용 / 십자키 오른쪽",

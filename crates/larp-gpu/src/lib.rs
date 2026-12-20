@@ -64,6 +64,8 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
+mod xepacing;
+mod xeunlock;
 mod fsrfg;
 pub mod capture;
 pub mod console;

@@ -683,7 +683,18 @@ mod sampler {
             // XeSS's proxy presents once per game frame and reports how
             // many pictures it shows. Other backends already count them.
             let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-            frame_generation(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)
+            let estimate =
+                frame_generation(fg.backend(), rate * f64::from(fg.xess.unwrap_or(1)), title)?;
+            // XeSS says how many pictures it shows for each of the title's
+            // (2x, 3x or 4x, after any cap): the badge names that, not the
+            // estimate, which a single slow present would pull off it.
+            Some(match fg.xess {
+                Some(each) => FrameGeneration {
+                    ratio: each as f32,
+                    ..estimate
+                },
+                None => estimate,
+            })
         }
 
         fn view(&self) -> PerfView {
@@ -872,6 +883,11 @@ mod sampler {
                 assert!(paused.frame_generation.is_none());
                 assert_eq!(s.view_with(xess, None).frame_generation, Some(FrameGeneration {
                     backend: "XeSS".into(), fps: 200.0, ratio: 2.0,
+                }));
+                // XeSS's own multiplier wins over the presents' estimate.
+                s.presents[1].1 = 1090;
+                assert_eq!(s.view_with(FrameGen { xess: Some(4), ..dlss }, None).frame_generation, Some(FrameGeneration {
+                    backend: "XeSS".into(), fps: 360.0, ratio: 4.0,
                 }));
             }
         }

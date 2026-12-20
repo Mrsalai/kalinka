@@ -124,10 +124,6 @@ function neuralRenderingGpu(gpu: string): boolean {
     || /^PRO (?:500|1000|2000|3000|4000|4500|5000|6000) Blackwell(?: Generation)?$/i.test(model)
 }
 
-function isIntelGpu(): boolean {
-  return vendor(state.hardware) === 'intel'
-}
-
 function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
@@ -140,12 +136,10 @@ function selectedRuntimes() {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
+  // XeSS generates 2×–4× on every GPU: off Intel Arc the core unlocks libxess_fg 1.3.1.78.
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  if (!fsrOnly2x) return segmentedTitleControls.frame_generation
+  const reason = 'FSR Frame Generation supports 2× only.'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -788,7 +782,6 @@ export {
   isBulkSetupFix,
   isBusyProcess,
   isFieldModified,
-  isIntelGpu,
   isNvidiaGpu,
   isLaunchModified,
   isTitleModified,

@@ -1038,7 +1038,7 @@ export default {
   "Installing…": "Yükleniyor…",
   "Intel XeSS 3.0.2": "Intel XeSS 3.0.2",
   "Intel XeSS 3.0.2 Runtime Required": "Intel XeSS 3.0.2 bileşeni gerekiyor",
-  "Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).": "Intel XeSS kare oluşturma, NVIDIA/AMD GPU modellerinde 2× modunda çalışır (3×/4× için Intel Arc gerekir).",
+  "Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.": "Intel XeSS 2×–4× üretir; çalışırken F10 ile 2×, 3×, 4× veya Kapalı arasında anında geçiş yapılır.",
   "Intel XeSS SR + FG": "Intel XeSS SR + FG",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "Intel XeSS, NVIDIA/AMD kartlarda 2× çalışır (3×/4× için Intel Arc gerekir).",
   "Interact / D-Pad Right": "Etkileşime geç / Sağ yön tuşu",
