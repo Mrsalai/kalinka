@@ -8661,7 +8661,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
@@ -9618,7 +9618,7 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
@@ -9627,11 +9627,13 @@ impl State {
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
+            // The reflection rays' hit distance (red) and their traced size
+            // (#4000): copied before this dispatch, as the title reuses the
+            // memory before the DLSS evaluate.
+            if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                let traced = self.probe_view_words(true, 0, 1032, 0, 2);
+                crate::rr::copy_hit_distance(list, resource, &traced);
+            }
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,
@@ -13729,7 +13731,7 @@ impl State {
             return false;
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p);
         }
         // Only buffer-storing or replaced pipelines can modify buffers read by
         // subsequent draws. For graphics/mesh draws `bind` already bumped
