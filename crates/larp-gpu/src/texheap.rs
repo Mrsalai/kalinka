@@ -548,7 +548,8 @@ mod tests {
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         const GIB: u64 = 1 << 30;
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
+        // The size bands judge the card's own (system) budget.
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: budget });
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
         assert_eq!(select_block_size(Some("32"), card(0, GIB)), BLOCK_COMPACT);
@@ -584,7 +585,7 @@ mod tests {
 
     #[test]
     fn explicit_block_size_takes_precedence_over_budget() {
-        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
+        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 5 << 30 });
         let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);

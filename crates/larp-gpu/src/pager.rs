@@ -2466,7 +2466,7 @@ mod tests {
         for (native, target) in [
             (3977 * MIB, 0),
             (3977 * MIB, 3977 * MIB),
-            (3977 * MIB, auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false)),
+            (3977 * MIB, auto_category_target(4000 * MIB, 7200 * MIB, 7200 * MIB, 8 << 30, false)),
             (3977 * MIB, 6000 * MIB),
             (0, 2500 * MIB),
         ] {
@@ -2620,31 +2620,31 @@ mod tests {
     #[test]
     fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 3600 * MIB);
-        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 3000 * MIB);
-        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), 3 << 30);
-        assert_eq!(auto_category_target(0, 0, 8 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 0, 0, false), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, 16 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 8 << 30, false), 3600 * MIB);
+        assert_eq!(auto_category_target(0, 6000 * MIB, 6000 * MIB, 8 << 30, false), 3000 * MIB);
+        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, (6 << 30) + 0x1FFFF, 8 << 30, false), 3 << 30);
+        assert_eq!(auto_category_target(0, 0, 0, 8 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 4 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, 10 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 0, 0, 0, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, 0, false), 0);
     }
 
     #[test]
     fn auto_category_target_on_nvidia_under_wine_is_a_third_at_most_3000_mb() {
         const MIB: u64 = 1 << 20;
         // An asked-for target still stands.
-        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true), 5000 * MIB);
+        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 10 << 30, 12 << 30, true), 5000 * MIB);
         // Any card size: a third, at most 3000 MB.
-        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 0, 0, true), 0);
+        assert_eq!(auto_category_target(0, 10302 * MIB, 10302 * MIB, 12 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 22 << 30, 22 << 30, 24 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 7 << 30, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, 0, true), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
