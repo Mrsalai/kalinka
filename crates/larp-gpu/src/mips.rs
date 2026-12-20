@@ -691,8 +691,10 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
+use crate::host::mip_early::{Batch as UploadBatch, Ticket as UploadTicket};
+
 struct Operations {
-    ops: Vec<Op>,
+    ops: UploadBatch,
     // Parallel to just the loaded Shows, in the same critical section.
     // The host passes only handles back to sent(). Never reconstruct the
     // submitted destination from a possibly newer Record::shown.
@@ -714,7 +716,7 @@ impl Operations {
 }
 
 static OPS: Mutex<Operations> = Mutex::new(Operations {
-    ops: Vec::new(),
+    ops: UploadBatch::new(),
     loaded: VecDeque::new(),
     queued: 0,
 });
@@ -730,11 +732,21 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    TAKEN.store(q.queued, Relaxed);
-    std::mem::take(&mut q.ops)
+/// What waits for the submission about to start, in order, together with any
+/// early-recorded upload list for this drain.
+pub(crate) fn take_with_ticket() -> (Vec<Op>, UploadTicket) {
+    let batch = {
+        let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        TAKEN.store(q.queued, Relaxed);
+        q.ops.take()
+    };
+    crate::host::mip_early::prepare();
+    batch
+}
+
+#[cfg(test)]
+fn take() -> Vec<Op> {
+    take_with_ticket().0
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
