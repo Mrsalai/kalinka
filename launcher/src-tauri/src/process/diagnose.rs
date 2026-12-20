@@ -2,7 +2,11 @@ use super::*;
 
 /// The loader appends one timestamped record per panic or fault. A stack alone
 /// can exceed 24 lines, and the previous run can be just seconds old.
-pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+fn latest_crash_record_matching(
+    text: &str,
+    started: u64,
+    matches_pid: impl Fn(u32) -> bool,
+) -> Option<&str> {
     // A title line may itself quote a timestamp. Only a complete header at
     // the start of a line can end the previous report.
     let mut end = text.len();
@@ -16,14 +20,28 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
             let process = process.parse::<u32>().ok()?;
             let time = time.parse::<u64>().ok()?;
             end = start;
-            (process == pid && time >= started).then_some(body.trim())
+            (matches_pid(process) && time >= started).then_some(body.trim())
         })
+}
+
+pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+    latest_crash_record_matching(text, started, |process| process == pid)
+}
+
+/// Match the latest crash record appended during a locked wrapped session where the
+/// Unix runner PID cannot equal Wine's guest PID. Require a non-zero guest PID.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn latest_appended_crash_record(text: &str, started: u64) -> Option<&str> {
+    latest_crash_record_matching(text, started, |process| process > 0)
 }
 
 pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
     // Prefer the child's own output. It survives a fault before the file was flushed.
     if !report.diagnostics.fault.is_empty() {
         return report.diagnostics.fault.join("\n");
+    }
+    if let Some(record) = &report.diagnostics.appended_crash {
+        return record.clone();
     }
     if report.pid == 0 {
         return String::new();
@@ -64,6 +82,8 @@ pub(super) fn diagnose_exit(
         if tail.is_empty()
             && report.diagnostics.panic.is_none()
             && report.diagnostics.terminal.is_none()
+            && report.diagnostics.image_error.is_none()
+            && !(report.diagnostics.guest_started && report.exit.code() == Some(78))
         {
             return (
                 format!(
@@ -75,7 +95,8 @@ pub(super) fn diagnose_exit(
             );
         }
     }
-    let code = guest_code(&tail).or_else(|| report.exit.code());
+    let code =
+        guest_code(&tail, report.exit.code(), &report.diagnostics).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
@@ -117,7 +138,8 @@ pub(super) fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> 
     let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
     let site = location.split_whitespace().next().and_then(|token| {
         let (module, offset) = token.rsplit_once("+0x")?;
-        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         Some((module, u64::from_str_radix(offset, 16).ok()?))
@@ -405,19 +427,47 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
     }
 }
 
-fn guest_code(tail: &str) -> Option<i32> {
+fn guest_code(tail: &str, exit_code: Option<i32>, diagnostics: &Diagnostics) -> Option<i32> {
     if !crate::platform::WRAPPED {
         return None;
     }
-    let token = tail
-        .lines()
-        .next()?
-        .strip_prefix("unhandled exception 0x")?
-        .split_whitespace()
-        .next()?;
-    (token.len() == 8)
-        .then(|| u32::from_str_radix(token, 16).ok().map(|c| c as i32))
-        .flatten()
+    let lower = tail.to_ascii_lowercase();
+    if let Some((exc, _)) = last_unhandled(&lower) {
+        if exit_code == Some(0x09) && (exc & 0xff) != 0x09 {
+            return Some(0xC000_0409u32 as i32);
+        }
+        return Some(exc as i32);
+    }
+    if let Some(first) = tail.lines().next() {
+        let trimmed = first.trim();
+        let body = trimmed.strip_prefix("larp: ").unwrap_or(trimmed);
+        let lower_body = body.to_ascii_lowercase();
+        if let Some(token) = lower_body
+            .strip_prefix("unhandled exception 0x")
+            .and_then(|rest| rest.split_whitespace().next())
+            && token.len() == 8
+            && let Ok(code) = u32::from_str_radix(token, 16)
+        {
+            if exit_code == Some(0x09) && (code & 0xff) != 0x09 {
+                return Some(0xC000_0409u32 as i32);
+            }
+            return Some(code as i32);
+        }
+        if loader_failure_header(tail).is_some() {
+            if lower_body.starts_with("host gpu failure:") {
+                return Some(0x887A_0005u32 as i32);
+            }
+            if trapped_import(trimmed).is_some() || lower_body.starts_with("panic on thread ") {
+                return Some(0xC000_0409u32 as i32);
+            }
+            if commit_failure(&lower_body) && exit_code == Some(0x09) {
+                return Some(0xC000_0409u32 as i32);
+            }
+        }
+    } else if diagnostics.panic.is_some() && exit_code == Some(0x09) {
+        return Some(0xC000_0409u32 as i32);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -426,12 +476,24 @@ mod primary_tests {
 
     #[test]
     fn primary_exception_reads_only_the_last_unhandled_header() {
-        let av = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)";
-        let tail = format!("{av}\n  rax 0x0\n  #0  nvwgf2umx.dll+0x460be7\n  title said: x\ncrash reporter: done");
-        assert_eq!(last_unhandled(&tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
-        assert_eq!(primary_exception(0xc000_0409, &tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
+        let av =
+            "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)";
+        let tail = format!(
+            "{av}\n  rax 0x0\n  #0  nvwgf2umx.dll+0x460be7\n  title said: x\ncrash reporter: done"
+        );
+        assert_eq!(
+            last_unhandled(&tail),
+            Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7))))
+        );
+        assert_eq!(
+            primary_exception(0xc000_0409, &tail),
+            Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7))))
+        );
         assert_eq!(fault_site(&tail, 0xc000_0409), None);
-        assert_eq!(fault_site(&tail, 0xc000_0005), Some(("nvwgf2umx.dll", 0x460be7)));
+        assert_eq!(
+            fault_site(&tail, 0xc000_0005),
+            Some(("nvwgf2umx.dll", 0x460be7))
+        );
         // Only a fail-fast exit defers to an exception of another code.
         assert_eq!(primary_exception(0xc000_0005, &tail), None);
         assert_eq!(primary_exception(101, &tail), None);
@@ -447,7 +509,10 @@ mod primary_tests {
         }
         // A site the header does not name stays unknown, the code does not.
         assert_eq!(
-            primary_exception(0xc000_0409, "unhandled exception 0xc0000005 at 0x7ff612340000"),
+            primary_exception(
+                0xc000_0409,
+                "unhandled exception 0xc0000005 at 0x7ff612340000"
+            ),
             Some((0xc000_0005, None))
         );
     }

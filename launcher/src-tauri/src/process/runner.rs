@@ -309,11 +309,20 @@ impl Runner {
             }
             Kind::Profile => {}
         };
-        let report = self.execute(
+        #[cfg(target_os = "linux")]
+        let guest_logs = LinuxGuestLogs::capture(ctx, config, kind);
+        let mut report = self.execute(
             first,
             output,
             kind == Kind::Play && config.launch.auto_minimize,
         )?;
+        #[cfg(target_os = "linux")]
+        if !self.active.lock().unwrap().cancelled {
+            let harvested = guest_logs.harvest(kind, &mut report);
+            if !harvested.is_empty() {
+                output.lines(&harvested);
+            }
+        }
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -429,6 +438,13 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                let is_guest_trace = lower.contains("larp_gpu::")
+                    || lower.contains("larp_loader::")
+                    || lower.contains("larp_hle::")
+                    || lower.contains("larp_core::");
+                if is_guest_trace {
+                    diagnostics.guest_started = true;
+                }
                 if crate::platform::WRAPPED
                     && !guest_started
                     && output.status.kind == Kind::Play
@@ -496,6 +512,215 @@ impl Runner {
             compatibility_mode: false,
             diagnostics,
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxFileState {
+    Absent,
+    Regular {
+        dev: u64,
+        ino: u64,
+        mtime: (i64, i64),
+        len: u64,
+    },
+    Blocked,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct LinuxGuestLogs {
+    last_run_log: Option<(PathBuf, LinuxFileState)>,
+    crash_log: Option<(PathBuf, LinuxFileState)>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxGuestLogs {
+    fn snapshot(path: PathBuf) -> (PathBuf, LinuxFileState) {
+        use std::os::unix::fs::MetadataExt;
+        let state = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => LinuxFileState::Regular {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                len: meta.len(),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => LinuxFileState::Absent,
+            _ => LinuxFileState::Blocked,
+        };
+        (path, state)
+    }
+
+    fn open_regular_nofollow(path: &Path) -> Option<(File, std::fs::Metadata)> {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .ok()?;
+        let file = File::from(fd);
+        let meta = file.metadata().ok()?;
+        meta.is_file().then_some((file, meta))
+    }
+
+    pub(super) fn capture(ctx: &LaunchContext, config: &Config, kind: Kind) -> Self {
+        let log_path = match ctx.inherited("LARP_LOG_FILE") {
+            Some(raw) if raw.is_empty() => None,
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                path.is_absolute().then_some(path)
+            }
+            None if config.linux.runner == crate::platform::Runner::Proton => {
+                Some(config.paths.cache_dir.join("last-run.log"))
+            }
+            None => None,
+        };
+        Self::capture_paths(
+            log_path,
+            match kind {
+                Kind::Play => Some(config.paths.data_dir.join("7952987A").join("crashes.log")),
+                Kind::Shaders => Some(
+                    config
+                        .paths
+                        .cache_dir
+                        .join("shaders")
+                        .join("prep-crashes.log"),
+                ),
+                Kind::Profile => None,
+            },
+        )
+    }
+
+    pub(super) fn capture_paths(last_run_log: Option<PathBuf>, crash_log: Option<PathBuf>) -> Self {
+        Self {
+            last_run_log: last_run_log.map(Self::snapshot),
+            crash_log: crash_log.map(Self::snapshot),
+        }
+    }
+
+    pub(super) fn harvest(&self, kind: Kind, report: &mut RunReport) -> Vec<Line> {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut forwarded = Vec::new();
+        if report.exit.signal().is_some() {
+            return forwarded;
+        }
+        if !report.diagnostics.guest_started
+            && report.diagnostics.fault.is_empty()
+            && report.diagnostics.panic.is_none()
+            && report.diagnostics.terminal.is_none()
+            && report.diagnostics.image_error.is_none()
+            && let Some((path, before)) = &self.last_run_log
+            && *before != LinuxFileState::Blocked
+            && let Some((mut file, meta)) = Self::open_regular_nofollow(path)
+        {
+            let now = LinuxFileState::Regular {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                len: meta.len(),
+            };
+            if meta.len() > 0 && now != *before {
+                const MAX_LOG_BYTES: u64 = 256 * 1024;
+                let start = meta.len().saturating_sub(MAX_LOG_BYTES);
+                if file.seek(SeekFrom::Start(start)).is_ok() {
+                    let mut bytes = Vec::new();
+                    if (&mut file)
+                        .take(MAX_LOG_BYTES)
+                        .read_to_end(&mut bytes)
+                        .is_ok()
+                    {
+                        let slice = if start > 0 {
+                            match bytes.iter().position(|&b| b == b'\n') {
+                                Some(pos) => &bytes[pos + 1..],
+                                None => &[],
+                            }
+                        } else {
+                            &bytes[..]
+                        };
+                        let text = String::from_utf8_lossy(slice);
+                        let mut parsed = Vec::new();
+                        for raw in text.lines() {
+                            let clean = raw.trim_end_matches('\r');
+                            let lower = clean.to_ascii_lowercase();
+                            if lower.contains("larp_gpu::")
+                                || lower.contains("larp_loader::")
+                                || lower.contains("larp_hle::")
+                                || lower.contains("larp_core::")
+                            {
+                                report.diagnostics.guest_started = true;
+                            }
+                            let line = Line {
+                                source: "stderr",
+                                text: clean.to_owned(),
+                            };
+                            report.diagnostics.observe(kind, &line, &lower);
+                            if kind == Kind::Shaders {
+                                report.diagnostics.preparation.combined(&line);
+                            }
+                            parsed.push(line);
+                        }
+                        if !report.exit.success() && !parsed.is_empty() {
+                            let tail_start = parsed.len().saturating_sub(40);
+                            forwarded.extend_from_slice(&parsed[tail_start..]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if report.diagnostics.fault.is_empty()
+            && let Some((path, before)) = &self.crash_log
+            && *before != LinuxFileState::Blocked
+            && let Some((mut file, meta)) = Self::open_regular_nofollow(path)
+        {
+            const MAX_CRASH_BYTES: u64 = 64 * 1024;
+            let start = match *before {
+                LinuxFileState::Absent => Some(meta.len().saturating_sub(MAX_CRASH_BYTES)),
+                LinuxFileState::Regular {
+                    dev,
+                    ino,
+                    len: prev_len,
+                    ..
+                } => {
+                    if (meta.dev(), meta.ino()) == (dev, ino) {
+                        (meta.len() > prev_len)
+                            .then(|| prev_len.max(meta.len().saturating_sub(MAX_CRASH_BYTES)))
+                    } else {
+                        Some(meta.len().saturating_sub(MAX_CRASH_BYTES))
+                    }
+                }
+                LinuxFileState::Blocked => None,
+            };
+            if let Some(offset) = start
+                && meta.len() > offset
+                && file.seek(SeekFrom::Start(offset)).is_ok()
+            {
+                let mut bytes = Vec::new();
+                if (&mut file)
+                    .take(MAX_CRASH_BYTES)
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                    && let Some(record) = latest_appended_crash_record(
+                        &String::from_utf8_lossy(&bytes),
+                        report.started,
+                    )
+                {
+                    if !report.exit.success()
+                        && let Some(first_line) = record.lines().next()
+                    {
+                        forwarded.push(Line {
+                            source: "launcher",
+                            text: format!("Recovered guest crash record: {first_line}"),
+                        });
+                    }
+                    report.diagnostics.appended_crash = Some(record.to_owned());
+                }
+            }
+        }
+        forwarded
     }
 }
 

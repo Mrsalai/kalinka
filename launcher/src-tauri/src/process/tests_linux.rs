@@ -291,6 +291,230 @@ fn host_signal_and_exit_do_not_claim_guest_crashes() {
 }
 
 #[test]
+fn linux_recovers_truncated_guest_codes_and_proton_file_logs_without_claiming_stale_records() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let data = dir.path().join("data");
+    let crashes_dir = data.join("7952987A");
+    let shaders_dir = cache.join("shaders");
+    fs::create_dir_all(&crashes_dir).unwrap();
+    fs::create_dir_all(&shaders_dir).unwrap();
+
+    let last_run = cache.join("last-run.log");
+    let crashes = crashes_dir.join("crashes.log");
+    let prep_crashes = shaders_dir.join("prep-crashes.log");
+
+    // Pre-existing logs before spawn must never be attributed to a failed host wrapper exit.
+    fs::write(
+        &last_run,
+        "2026-12-17T10:00:00Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=bad (0x887e0003)\n",
+    )
+    .unwrap();
+    fs::write(
+        &crashes,
+        "unix time 50, process 284\nlarp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x2215c35\n",
+    )
+    .unwrap();
+
+    let baseline = LinuxGuestLogs::capture_paths(Some(last_run.clone()), Some(crashes.clone()));
+    let mut host_fail = RunReport {
+        exit: ExitStatus::from_raw(1 << 8),
+        pid: 0,
+        started: 100,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    assert!(baseline.harvest(Kind::Play, &mut host_fail).is_empty());
+    let (msg, startup, crash) = diagnose_exit(Kind::Play, &host_fail, dir.path(), &data, None);
+    assert!(msg.contains("runner exited"), "{msg}");
+    assert!(startup.is_none() && crash.is_none());
+
+    // Appending a crash record during the run (while Proton swallowed stderr and truncated
+    // 0xC0000005 to exit status 5) recovers the watchdog diagnosis and Crash card.
+    let baseline = LinuxGuestLogs::capture_paths(Some(last_run.clone()), Some(crashes.clone()));
+    OpenOptions::new()
+        .append(true)
+        .open(&crashes)
+        .unwrap()
+        .write_all(
+            b"unix time 120, process 284\nlarp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x2215c35\n  rax 0x0\n",
+        )
+        .unwrap();
+    let mut watchdog = RunReport {
+        exit: ExitStatus::from_raw(5 << 8),
+        pid: 0,
+        started: 100,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    // Host wrapper notice on stderr must not suppress harvesting guest files.
+    let host_notice = Line {
+        source: "stderr",
+        text: format!("VODKA log: {}", last_run.display()),
+    };
+    watchdog.diagnostics.observe(
+        Kind::Play,
+        &host_notice,
+        &host_notice.text.to_ascii_lowercase(),
+    );
+    let forwarded = baseline.harvest(Kind::Play, &mut watchdog);
+    assert!(!forwarded.is_empty());
+    let (msg, startup, crash) =
+        diagnose_exit(Kind::Play, &watchdog, dir.path(), &data, Some(0x10de));
+    assert!(msg.contains("30-Second Hang Watchdog"), "{msg}");
+    assert!(startup.is_none());
+    assert_eq!(crash.unwrap().id, "watchdog");
+
+    // GPU device hang (0x887A0005 truncated to 5), trapped import (0xC0000409 truncated to 9),
+    // and non-unwinding Rust panic (0xC0000409 truncated to 9).
+    let baseline = LinuxGuestLogs::capture_paths(None, Some(crashes.clone()));
+    OpenOptions::new()
+        .append(true)
+        .open(&crashes)
+        .unwrap()
+        .write_all(
+            b"unix time 130, process 312\nlarp: host GPU failure: Present; device removed: DXGI_ERROR_DEVICE_HUNG (0x887A0006)\n",
+        )
+        .unwrap();
+    let mut gpu_hang = RunReport {
+        exit: ExitStatus::from_raw(5 << 8),
+        pid: 0,
+        started: 125,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    baseline.harvest(Kind::Play, &mut gpu_hang);
+    let (msg, _, crash) = diagnose_exit(Kind::Play, &gpu_hang, dir.path(), &data, Some(0x10de));
+    assert!(msg.contains("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"), "{msg}");
+    assert_eq!(crash.unwrap().id, "gpu");
+
+    let mut import_diag = Diagnostics::default();
+    let trap = Line {
+        source: "stderr",
+        text: "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called".into(),
+    };
+    import_diag.observe(Kind::Play, &trap, &trap.text.to_ascii_lowercase());
+    let import_report = RunReport {
+        exit: ExitStatus::from_raw(9 << 8),
+        pid: 0,
+        started: 130,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: import_diag,
+    };
+    let (msg, _, crash) = diagnose_exit(Kind::Play, &import_report, dir.path(), &data, None);
+    assert!(msg.contains("libHttpClient.GDK.dll!HCInitialize"), "{msg}");
+    assert_eq!(crash.unwrap().id, "http-init");
+
+    let mut panic_diag = Diagnostics::default();
+    let panic_line = Line {
+        source: "stderr",
+        text: "thread 'render' panicked at crates/larp-gpu/src/host.rs:10:5: boom".into(),
+    };
+    panic_diag.observe(
+        Kind::Play,
+        &panic_line,
+        &panic_line.text.to_ascii_lowercase(),
+    );
+    let panic_report = RunReport {
+        exit: ExitStatus::from_raw(9 << 8),
+        pid: 0,
+        started: 130,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: panic_diag,
+    };
+    let (msg, _, crash) = diagnose_exit(Kind::Play, &panic_report, dir.path(), &data, None);
+    assert!(msg.contains("internal VODKA error"), "{msg}");
+    assert_eq!(crash.unwrap().id, "panic");
+
+    // Fresh last-run.log surfaces startup errors and DXR exit 78 when Proton drops stderr,
+    // while symlinks are rejected.
+    fs::remove_file(&last_run).unwrap();
+    let baseline = LinuxGuestLogs::capture_paths(Some(last_run.clone()), None);
+    fs::write(
+        &last_run,
+        "2026-12-17T12:00:00Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=sdk (0x887e0003)\n",
+    )
+    .unwrap();
+    let mut sdk_err = RunReport {
+        exit: ExitStatus::from_raw(1 << 8),
+        pid: 0,
+        started: 140,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    baseline.harvest(Kind::Play, &mut sdk_err);
+    let (_, startup, crash) = diagnose_exit(Kind::Play, &sdk_err, dir.path(), &data, None);
+    assert_eq!(startup, Some(StartupError::Agility));
+    assert_eq!(crash.unwrap().id, "agility");
+
+    fs::remove_file(&last_run).unwrap();
+    let baseline = LinuxGuestLogs::capture_paths(Some(last_run.clone()), None);
+    fs::write(
+        &last_run,
+        "2026-12-17T12:01:00Z INFO larp_gpu::host: probing adapter\n",
+    )
+    .unwrap();
+    let mut dxr_err = RunReport {
+        exit: ExitStatus::from_raw(78 << 8),
+        pid: 0,
+        started: 145,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    baseline.harvest(Kind::Play, &mut dxr_err);
+    let (msg, _, crash) = diagnose_exit(Kind::Play, &dxr_err, dir.path(), &data, None);
+    assert!(msg.contains("Unsupported GPU (exit 78)"), "{msg}");
+    assert_eq!(crash.unwrap().id, "dxr");
+
+    let target = dir.path().join("outside.log");
+    fs::write(&target, "2026-12-17T12:02:00Z INFO larp_gpu::host: bad\n").unwrap();
+    fs::remove_file(&last_run).unwrap();
+    let sym_baseline = LinuxGuestLogs::capture_paths(Some(last_run.clone()), None);
+    symlink(&target, &last_run).unwrap();
+    let mut sym_report = RunReport {
+        exit: ExitStatus::from_raw(78 << 8),
+        pid: 0,
+        started: 150,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    assert!(sym_baseline.harvest(Kind::Play, &mut sym_report).is_empty());
+    let (msg, _, crash) = diagnose_exit(Kind::Play, &sym_report, dir.path(), &data, None);
+    assert!(msg.contains("runner exited"), "{msg}");
+    assert!(crash.is_none());
+
+    // Offline shader preparation recovers prep-crashes.log records too.
+    let prep_baseline = LinuxGuestLogs::capture_paths(None, Some(prep_crashes.clone()));
+    fs::write(
+        &prep_crashes,
+        "unix time 160, process 412\nlarp: unhandled exception 0xc0000005 at amdxc64.dll+0x1234\n",
+    )
+    .unwrap();
+    let mut prep_report = RunReport {
+        exit: ExitStatus::from_raw(5 << 8),
+        pid: 0,
+        started: 155,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: Diagnostics::default(),
+    };
+    prep_baseline.harvest(Kind::Shaders, &mut prep_report);
+    let (msg, _, _) = diagnose_exit(Kind::Shaders, &prep_report, dir.path(), &data, Some(0x1002));
+    assert!(msg.contains("AMD shader compiler crashed"), "{msg}");
+}
+
+#[test]
 fn setup_guards_both_installations_and_rejects_untrusted_fixes() {
     isolated(fake_package, |base| {
         let root = base.join("install");

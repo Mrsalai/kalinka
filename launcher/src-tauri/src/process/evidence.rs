@@ -111,6 +111,10 @@ pub(super) struct Diagnostics {
     pub(super) archive_failures: [Option<ArchiveFailure>; 2],
     pub(super) stderr_lines: u64,
     pub(super) archive_fault: Option<(Instant, &'static str)>,
+    /// Crash-log record appended during this locked Linux run when Proton drops stderr.
+    pub(super) appended_crash: Option<String>,
+    /// Whether guest runtime output was observed during this run.
+    pub(super) guest_started: bool,
 }
 
 impl Diagnostics {
