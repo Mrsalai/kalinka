@@ -11,7 +11,7 @@ export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
     ['Preset', ['preset', 'console']],
-    ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
+    ['Image quality', ['upscaler', 'fsr_version', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'frame_warp']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],

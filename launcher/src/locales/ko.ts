@@ -2036,4 +2036,9 @@ export default {
   "Mods are off": "모드가 꺼져 있습니다",
   "Add a mod": "모드 추가",
   "Open mods folder": "모드 폴더 열기",
+  "FSR version": "FSR 버전",
+  "Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.": "사용할 AMD FSR: FSR 4 또는 FSR 3.1. 자동은 RX 9000 그래픽카드에서 FSR 4를, 이전 AMD 그래픽카드에서 FSR 3.1을 사용합니다.",
+  "Only when Upscaler is set to FSR.": "업스케일러가 FSR일 때만 적용됩니다.",
+  "FSR 4": "FSR 4",
+  "FSR 3.1": "FSR 3.1",
 } satisfies Record<string, string>

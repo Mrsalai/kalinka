@@ -1988,4 +1988,9 @@ export default {
   "Mods are off": "MOD はオフです",
   "Add a mod": "MOD を追加",
   "Open mods folder": "MOD フォルダーを開く",
+  "FSR version": "FSR バージョン",
+  "Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.": "使用する AMD FSR：FSR 4 または FSR 3.1。「自動」では RX 9000 シリーズで FSR 4、それより古い AMD GPU で FSR 3.1 を使用します。",
+  "Only when Upscaler is set to FSR.": "アップスケーラーが FSR の場合のみ。",
+  "FSR 4": "FSR 4",
+  "FSR 3.1": "FSR 3.1",
 } satisfies Record<string, string>

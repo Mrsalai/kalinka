@@ -345,11 +345,15 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. A new FSR version asked for raises it once: the context the
+/// title makes at its reset takes it.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0
+        && taken != NOT_TAKEN
+        && (taken != asked_for() || (upscaler_of(taken) == FSR && crate::fsr::reset_wanted()))
+    {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.

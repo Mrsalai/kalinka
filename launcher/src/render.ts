@@ -332,6 +332,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
   }
+  // Auto upscales with FSR on a GPU without DLSS.
+  if (key === 'fsr_version' && up !== 'fsr' && !(up === 'default' && !isNvidiaGpu())) {
+    return { disabled: true, offHint: t('Only when Upscaler is set to FSR.') }
+  }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS, FSR or Auto.') }

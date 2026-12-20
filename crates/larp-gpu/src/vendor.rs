@@ -430,6 +430,22 @@ pub(crate) fn blackwell_gpu() -> bool {
     policy().family == GpuFamily::NvidiaBlackwell
 }
 
+/// The FSR upscaler an unset `fsr_version` takes (`crate::fsr`): FSR 4 on an
+/// RX 9000 card (RDNA 4), FSR 3.1 on an older AMD card, where the runtime may
+/// offer FSR 4 too though it is made for RDNA 4; `None`, the newest the
+/// runtime offers, on another vendor's card. From VGLALALA/vodka-rdna@42cbb4b.
+pub(crate) fn fsr_default_major() -> Option<u32> {
+    fsr_default_for(policy().vendor, policy().family)
+}
+
+fn fsr_default_for(vendor: Vendor, family: GpuFamily) -> Option<u32> {
+    match (vendor, family) {
+        (Vendor::Amd, GpuFamily::Rdna4) => Some(4),
+        (Vendor::Amd, _) => Some(3),
+        _ => None,
+    }
+}
+
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
@@ -570,6 +586,25 @@ fn affected_shadow_driver(umd: Option<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsr_defaults_to_fsr_4_on_rdna_4_and_to_fsr_3_1_on_older_radeons() {
+        assert_eq!(fsr_default_for(Vendor::Amd, GpuFamily::Rdna4), Some(4));
+        for family in [GpuFamily::Rdna3, GpuFamily::Rdna2, GpuFamily::Other] {
+            assert_eq!(fsr_default_for(Vendor::Amd, family), Some(3), "{family:?}");
+        }
+        for vendor in [Vendor::Nvidia, Vendor::Intel, Vendor::Other(0)] {
+            assert_eq!(
+                fsr_default_for(vendor, GpuFamily::Other),
+                None,
+                "{vendor:?}"
+            );
+        }
+        assert_eq!(
+            fsr_default_for(Vendor::Nvidia, GpuFamily::NvidiaBlackwell),
+            None
+        );
+    }
 
     #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {

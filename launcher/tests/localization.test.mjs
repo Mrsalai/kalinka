@@ -118,6 +118,32 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
   assert.ok(context.getFieldDimState(key).disabled)
 })
 
+test('FSR version is offered only while FSR upscales and is translated in every language', async () => {
+  const key = 'fsr_version'
+  const options = segmentedTitleControls[key]
+  assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'Auto'], ['4', 'FSR 4'], ['3.1', 'FSR 3.1']])
+  const names = ['getFieldDimState']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = {}
+  const context = { config: { launch: {} }, settingValue: key => values[key] ?? 'default', hdrSliderFields, t }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
+  for (const nvidia of [false, true]) {
+    context.isNvidiaGpu = () => nvidia
+    for (const up of ['fsr', 'default', 'dlss', 'xess', 'off']) {
+      values.upscaler = up
+      // Auto upscales with FSR where DLSS is not offered.
+      assert.equal(context.getFieldDimState(key).disabled, !(up === 'fsr' || (up === 'default' && !nvidia)), `${up} ${nvidia}`)
+    }
+  }
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const text of [settingCopy[key].label, friendlyDescriptions[key], 'Only when Upscaler is set to FSR.']) {
+      assert.notEqual(t(text), text, code + ' ' + text)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['dlss', 'default']) {
     for (const size of ['default', '1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440']) assert.ok(allowsNative('series-s', size, mode, true))

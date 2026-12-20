@@ -1832,4 +1832,9 @@ export default {
   "Mods are off": "Le mod sono disattivate",
   "Add a mod": "Aggiungi una mod",
   "Open mods folder": "Apri cartella delle mod",
+  "FSR version": "Versione FSR",
+  "Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.": "Quale AMD FSR viene usato: FSR 4 o FSR 3.1. Auto usa FSR 4 sulle schede RX 9000 e FSR 3.1 sulle schede AMD meno recenti.",
+  "Only when Upscaler is set to FSR.": "Solo con l’upscaler su FSR.",
+  "FSR 4": "FSR 4",
+  "FSR 3.1": "FSR 3.1",
 } satisfies Record<string, string>

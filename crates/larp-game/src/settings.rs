@@ -47,6 +47,9 @@ pub enum Target {
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
     Sharpener,
+    /// The AMD FSR upscaler version (`larp_gpu::fsr::ask_version`): 4 or
+    /// 3.1; by default FSR 4 on an RX 9000 card (RDNA 4), else FSR 3.1.
+    FsrVersion,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     /// DLSS 5 neural rendering on the finished picture
@@ -124,6 +127,7 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
+            Target::FsrVersion => Some("FSR 4 on RX 9000 cards, else FSR 3.1"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
@@ -159,6 +163,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::FsrVersion
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -262,6 +267,18 @@ pub fn output_choice(text: &str) -> Option<(u32, u32)> {
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
         .map(|c| size_of(c.value))
+}
+
+/// The `fsr_version` value a text names: FSR 4 (`4`, `4.0`, `fsr4`) or
+/// FSR 3.1 (`3`, `3.1`, `3.1.6`, `fsr3.1`), case and spaces ignored.
+pub fn fsr_version_value(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.strip_prefix("fsr").unwrap_or(&text).trim();
+    match text.split('.').next() {
+        Some("4") => Some(4.0),
+        Some("3") if text == "3" || text == "3.1" || text.starts_with("3.1.") => Some(3.1),
+        _ => None,
+    }
 }
 
 /// When a changed value reaches the game.
@@ -643,6 +660,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "Which AMD FSR upscaler runs while FSR upscales: FSR 4 or FSR 3.1. By default FSR 4 on RX 9000 cards (RDNA 4), else FSR 3.1.",
+        target: Target::FsrVersion,
+        choices: &[c("4", 4.0), c("3.1", 3.1)],
+        when: When::Reset,
+        env: Some("LARP_FSR_VERSION"),
     },
     Setting {
         key: "ray_reconstruction",
@@ -1190,6 +1217,36 @@ mod tests {
         assert_eq!(def.target, Target::NeuralRenderingScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
+    }
+
+    #[test]
+    fn fsr_version_offers_fsr_4_and_3_1_and_reads_their_names() {
+        let def = SETTINGS.iter().find(|s| s.key == "fsr_version").unwrap();
+        assert_eq!(
+            (def.page, def.target, def.when),
+            (Page::Picture, Target::FsrVersion, When::Reset)
+        );
+        assert_eq!(def.choices, &[c("4", 4.0), c("3.1", 3.1)]);
+        assert_eq!(def.env, Some("LARP_FSR_VERSION"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(
+            def.label.len() < 32 && lines(def.about, 74) <= 2,
+            "{}",
+            def.about
+        );
+        for text in ["4", "4.0", " 4.0.2 ", "FSR4", "fsr 4"] {
+            assert_eq!(fsr_version_value(text), Some(4.0), "{text}");
+        }
+        for text in ["3", "3.1", "3.1.6", "FSR3.1", "fsr 3.1"] {
+            assert_eq!(fsr_version_value(text), Some(3.1), "{text}");
+        }
+        for text in ["", "default", "2", "3.0", "3.10", "31", "40", "5"] {
+            assert_eq!(fsr_version_value(text), None, "{text}");
+        }
+        // Each choice's text reads back as itself.
+        for choice in def.choices {
+            assert_eq!(fsr_version_value(choice.text), Some(choice.value));
+        }
     }
 
     #[test]

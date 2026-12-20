@@ -16,6 +16,7 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
         Target::FrameGenerator => {
             Some(s.menu.frame_gen.auto.unwrap_or(larp_gpu::dlssfg::Backend::Dlss).setting())
         }
+        Target::FsrVersion => Some(larp_gpu::fsr::default_choice()),
         Target::RainFix => {
             let on = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             Some(if on { 1.0 } else { 0.0 })
