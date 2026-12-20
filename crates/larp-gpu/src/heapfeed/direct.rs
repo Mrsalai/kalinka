@@ -69,10 +69,10 @@ const SPAN: usize = 512;
 const LOCK_SPAN: usize = 64 << 10;
 
 /// Number of cache-line-isolated stripe locks for parallel in-place writes
-/// into CPU-mapped `GPU_UPLOAD` card memory (Slice A). Disjoint 64 KiB
-/// stripes (e.g. concurrent transient pages and triple-buffered frame heaps)
+/// into CPU-mapped `GPU_UPLOAD` card memory. Disjoint 64 KiB lock buckets
+/// (e.g. concurrent transient pages and triple-buffered frame heaps)
 /// memcpy into WC VRAM in parallel with zero lock contention, while any
-/// overlapping ranges still serialize strictly in ascending stripe order (P1).
+/// overlapping ranges still serialize strictly in ascending stripe order.
 const STRIPE_LOCK_COUNT: usize = 64;
 
 #[repr(align(64))]
@@ -81,9 +81,12 @@ struct StripeLock(std::sync::Mutex<()>);
 static STRIPE_LOCKS: [StripeLock; STRIPE_LOCK_COUNT] = [const { StripeLock(std::sync::Mutex::new(())) }; STRIPE_LOCK_COUNT];
 
 /// Shared-read / exclusive-write gate synchronizing parallel fast-path direct
-/// decisions with `cut_locked`. Lock order DAG:
-///   `CARDS_OWN.read()` (0) -> `FEED` (1) -> `CUT_GATE` (2) -> `STRIPE_LOCKS[0..63]` (3, ascending).
-/// (`CARDS_OWN.write()` is a leaf lock that acquires no other lock.)
+/// decisions with `cut_locked`. Acyclic lock order:
+/// - `send()`: `FEED` -> `SUBMIT_COALESCE` -> `CARDS_OWN.read()`
+/// - `put_direct()` / `flush_pending()` / `push_queued()`: `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS[0..63]` (ascending)
+/// - `written_direct_fast()`: `CARDS_OWN.read()` -> `CUT_GATE.read()` -> `STRIPE_LOCKS[0..63]` (never takes `FEED`)
+/// - `cards_own()`: `CARDS_OWN.write()` is a leaf lock (acquires no other lock)
+/// - `cut_locked()`: `CUT_GATE.write()` is a leaf lock (never takes `FEED`, `CARDS_OWN`, or `STRIPE_LOCKS`)
 static CUT_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Published CPU mapping base of the `GPU_UPLOAD` fed heap (0 until ready).
@@ -208,11 +211,15 @@ impl Marks {
     }
 
     /// `[from, to)` written in place with submissions up to `cut` cut: the
-    /// next one is the first to see it.
+    /// next one is the first to see it. Callers hold exclusive `STRIPE_LOCKS`
+    /// covering `[from, to)` (or run single-threaded under diagnostics/tests).
     fn wrote(&self, from: usize, to: usize, cut: u64) {
+        let next = cut + 1;
         for s in stripes_of(from, to) {
-            if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Release);
+            if let Some(d) = self.direct.get(s)
+                && d.load(Relaxed) < next
+            {
+                d.store(next, Release);
             }
         }
     }
@@ -290,8 +297,12 @@ pub(super) fn start(heap_len: usize, direct_base: usize) {
 /// stamps `wrote` + `writing`, drops `CUT_GATE.read()`, and returns the
 /// `(StripeGuards, epoch)` for the caller's parallel WC memcpy. Returns `None`
 /// if any piece must fall back to the slow path.
-pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<(StripeGuards, u64)> {
-    let m = MARKS.get()?;
+fn try_begin_fast_on(
+    m: &Marks,
+    pieces: &[(usize, usize)],
+    start: usize,
+    is_post_cut: impl FnOnce() -> bool,
+) -> Option<(StripeGuards, u64)> {
     let mut mask = 0u64;
     for &(a, b) in pieces {
         mask |= stripe_mask(a - start, b - start);
@@ -300,7 +311,7 @@ pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<
         return None;
     }
     let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
-    if post_cut() {
+    if is_post_cut() {
         return None;
     }
     let guards = lock_stripes(mask);
@@ -321,6 +332,10 @@ pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<
     let epoch = writing(pieces.len());
     drop(cut_guard);
     Some((guards, epoch))
+}
+
+pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<(StripeGuards, u64)> {
+    try_begin_fast_on(MARKS.get()?, pieces, start, post_cut)
 }
 
 /// Slow-path single-piece direct write decision (called under `FEED` lock):
@@ -402,13 +417,23 @@ pub(super) fn wrote(from: usize, to: usize) {
     }
 }
 
+fn queued_on(m: &Marks, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let _guards = lock_stripes(stripe_mask(from, to));
+    m.queued(from, to);
+}
+
 /// Heap offsets `[from, to)` were queued for a copy: acquire their stripe
 /// locks so any in-flight fast-path WC memcpy finishes before `PENDING` is
 /// stamped and the newer queued copy takes over.
 pub(super) fn queued(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
     if let Some(m) = MARKS.get() {
-        let _guards = lock_stripes(stripe_mask(from, to));
-        m.queued(from, to);
+        queued_on(m, from, to);
     }
 }
 
@@ -420,10 +445,10 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
     }
 }
 
-/// `n` writes in place decided under the feed's lock (held): counted until
-/// their bytes are written ([`written`]); the epoch to give it.
+/// `n` writes in place decided under the feed's lock (or `CUT_GATE.read()`):
+/// counted until their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
-    let epoch = EPOCH.load(Relaxed);
+    let epoch = EPOCH.load(Acquire);
     WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
     epoch
 }
@@ -772,5 +797,50 @@ mod tests {
         m.sent([(512, 140)].into_iter(), 3);
         assert_eq!(m.check(512, 512 + 140, 2, 3), Verdict::CopyPending);
         assert_eq!(m.check(512, 512 + 140, 3, 3), Verdict::InPlace);
+    }
+
+    #[test]
+    fn try_begin_fast_respects_cut_gate_and_queued_marks() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        // Empty/inverted range queued() is a safe no-op.
+        super::queued(128, 128);
+        super::queued(256, 128);
+
+        let m = Marks::new(4 * SPAN);
+        m.sent([(0, (4 * SPAN) as u64)].into_iter(), 0);
+
+        // Post-cut blocks try_begin_fast_on cleanly.
+        assert!(super::try_begin_fast_on(&m, &[(0, 128)], 0, || true).is_none());
+
+        // CUT_GATE.write() blocks try_begin_fast_on until released.
+        let entered = AtomicBool::new(false);
+        let ready = Barrier::new(2);
+        std::thread::scope(|s| {
+            let write_guard = super::CUT_GATE.write().unwrap_or_else(|e| e.into_inner());
+            let worker = s.spawn(|| {
+                ready.wait();
+                let res = super::try_begin_fast_on(&m, &[(0, 128)], 0, || false);
+                entered.store(true, std::sync::atomic::Ordering::Release);
+                if let Some((guards, epoch)) = res {
+                    super::written(epoch, 1);
+                    drop(guards);
+                }
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(!entered.load(std::sync::atomic::Ordering::Acquire), "fast path bypassed CUT_GATE.write()");
+            drop(write_guard);
+            worker.join().unwrap();
+            assert!(entered.load(std::sync::atomic::Ordering::Acquire));
+        });
+
+        // queued_on marks stripe PENDING and blocks fast path on that stripe while disjoint stripe stays open.
+        super::queued_on(&m, 0, 128);
+        assert!(super::try_begin_fast_on(&m, &[(0, 128)], 0, || false).is_none());
+        let (guards, epoch) = super::try_begin_fast_on(&m, &[(SPAN, SPAN + 128)], 0, || false).unwrap();
+        super::written(epoch, 1);
+        drop(guards);
     }
 }

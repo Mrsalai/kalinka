@@ -1147,7 +1147,7 @@ impl Feed {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.push_queued(piece, block.start, block_len as u64);
+            self.push_queued_inner(piece, block.start, block_len as u64, false);
         }
         writes.clear();
         if writes.capacity() > 65536 {
@@ -1176,10 +1176,15 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
+        self.push_queued_inner(piece, at, len, true);
+    }
+
+    fn push_queued_inner(&mut self, piece: Piece, at: u64, len: u64, mark_direct: bool) {
         let Piece { buffer, offset, data, arena } = piece;
         // An appended piece may cross into a new stripe. Mark every
-        // piece, even if it won't get its own queue entry.
-        if self.direct != 0 {
+        // piece unless the caller (`flush_pending`) already marked the
+        // full block PENDING before reading title gaps.
+        if mark_direct && self.direct != 0 {
             direct::queued(at as usize, (at + len) as usize);
         }
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
@@ -1296,16 +1301,18 @@ impl Feed {
     /// `LARP_HEAP_DIRECT` slow-path fallback (called under `FEED` lock):
     /// flushes any buffered `pending_small`, then tries a stripe-locked
     /// direct write into the `GPU_UPLOAD` card buffer. Lock order:
-    /// `FEED` (1) -> `CUT_GATE.read()` (2) -> `STRIPE_LOCKS` (3).
+    /// `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS`. Returns a deferred WC
+    /// copy so the caller releases `FEED` before executing `take()` while
+    /// keeping `STRIPE_LOCKS` held.
     fn put_direct(
         &mut self,
         start: usize,
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-    ) -> Result<bool, Want> {
+    ) -> Result<DirectWrite, Want> {
         if self.direct == 0 {
-            return Ok(false);
+            return Ok(DirectWrite::Queued);
         }
         // Buffered small writes hold older bytes: queue them first (marked
         // pending, so `try_begin_slow` below holds the stripe if they overlap).
@@ -1316,7 +1323,7 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             if !direct::may(from - start, to - start) {
-                return Ok(false);
+                return Ok(DirectWrite::Queued);
             }
             direct::wrote(from - start, to - start);
             let beside = &mut model[from - start..to - start];
@@ -1324,16 +1331,36 @@ impl Feed {
             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
             // heap's range lies in it), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
-            return Ok(true);
+            return Ok(DirectWrite::Done);
         }
         let Some((guards, epoch)) = direct::try_begin_slow(from - start, to - start) else {
-            return Ok(false);
+            return Ok(DirectWrite::Queued);
         };
-        take(from, dst, to - from);
-        direct::written(epoch, 1);
-        drop(guards);
-        Ok(true)
+        Ok(DirectWrite::Deferred(DeferredDirect {
+            from,
+            dst,
+            len: to - from,
+            guards,
+            epoch,
+        }))
     }
+}
+
+/// A stripe-locked direct WC copy prepared under `FEED` to execute after
+/// `FEED` is dropped. `STRIPE_LOCKS` remain held until after `direct::written`.
+struct DeferredDirect {
+    from: usize,
+    dst: *mut u8,
+    len: usize,
+    guards: direct::StripeGuards,
+    epoch: u64,
+}
+
+enum DirectWrite {
+    Queued,
+    #[cfg(feature = "diagnostics")]
+    Done,
+    Deferred(DeferredDirect),
 }
 
 /// Cache-line-isolated counter for cross-shard copy ordering so hot `SEQ`
@@ -2448,12 +2475,12 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
-/// Parallel lock-striped fast path for `LARP_HEAP_DIRECT` (Slice A):
-/// bypasses the global `FEED` mutex and streams disjoint 64 KiB stripes
-/// (FrameHeaps 1-3, TransientPool pages, Material CBs) concurrently from all
-/// 8 recording/update threads directly into persistent-mapped `GPU_UPLOAD`
-/// VRAM. Falls back cleanly to the slow `FEED` path on `post_cut`, buffered
-/// `pending_small`, `CopyPending`, `InFlight`, or `LARP_HEAP_CHECK=1`.
+/// Parallel lock-striped fast path for `LARP_HEAP_DIRECT`: bypasses the
+/// global `FEED` mutex and streams disjoint 64 KiB lock buckets (FrameHeaps
+/// 1-3, TransientPool pages, Material CBs) concurrently from recording/update
+/// threads directly into persistent-mapped `GPU_UPLOAD` VRAM. Falls back
+/// cleanly to the slow `FEED` path on `post_cut`, buffered `pending_small`,
+/// `CopyPending`, `InFlight`, or `LARP_HEAP_CHECK=1`.
 fn written_direct_fast(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
     let direct_base = direct::base();
     if direct_base == 0 || HAS_PENDING_SMALL.load(Ordering::Acquire) {
@@ -2470,8 +2497,8 @@ fn written_direct_fast(address: usize, end: usize, start: usize, stop: usize, ev
     let mut pieces: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
     // Hold the shared `CARDS_OWN` read lock across `try_begin_fast` and the WC
     // memcpy so `cards_own()` cannot flip GPU-owned ranges mid-write. Lock order:
-    // `CARDS_OWN.read()` -> `CUT_GATE.read()` -> `STRIPE_LOCKS` (safe because
-    // `CARDS_OWN.write()` is a leaf lock that acquires no other lock).
+    // `CARDS_OWN.read()` -> `CUT_GATE.read()` -> `STRIPE_LOCKS` (never acquires
+    // `FEED`; `CARDS_OWN.write()` is a leaf lock that acquires no other lock).
     let cards_own_guard = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
     let skip = cards_own_guard.as_deref().map_or(&[][..], Vec::as_slice);
     if skip.is_empty() {
@@ -2547,24 +2574,33 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // A deferred direct WC copy to perform after `feed` is released, plus
+        // the end offset of the covered piece.
+        let mut deferred: Option<(DeferredDirect, usize)> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made) {
-                    Ok(direct) => direct,
-                    Err(want) => {
-                        wanted = Some((want, a));
+                match feed.put_direct(start, a, b, &mut made) {
+                    Ok(DirectWrite::Deferred(d)) => {
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        deferred = Some((d, b));
                         break;
                     }
-                };
-                if !direct {
-                    match feed.queue(start, a, b, &mut made) {
+                    #[cfg(feature = "diagnostics")]
+                    Ok(DirectWrite::Done) => {}
+                    Ok(DirectWrite::Queued) => match feed.queue(start, a, b, &mut made) {
                         Ok(()) => {}
                         Err(want) => {
                             wanted = Some((want, a));
                             break;
                         }
+                    },
+                    Err(want) => {
+                        wanted = Some((want, a));
+                        break;
                     }
                 }
                 {
@@ -2579,7 +2615,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             }
             // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+            let covered_end = deferred
+                .as_ref()
+                .map(|(_, b)| *b)
+                .or_else(|| wanted.as_ref().map(|w| w.1))
+                .unwrap_or(to);
+            let passed = covered_end - from;
             if kept < passed {
                 if !refused {
                     count(REFUSED, 1);
@@ -2592,6 +2633,17 @@ pub fn written(address: usize, len: usize, event: Event) {
         held.finish();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
+        if let Some((d, next_at)) = deferred {
+            // Execute WC memcpy after releasing `FEED`, while `STRIPE_LOCKS` stay held.
+            take(d.from, d.dst, d.len);
+            direct::written(d.epoch, 1);
+            drop(d.guards);
+            if next_at >= end {
+                return;
+            }
+            at = next_at;
+            continue;
+        }
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -5529,5 +5581,16 @@ mod tests {
         let mut multi = vec![(10, 1), (30, 3)];
         merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
         assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
+    #[test]
+    fn written_direct_fast_bails_when_base_unset_or_pending_small() {
+        let prev = HAS_PENDING_SMALL.swap(true, Ordering::AcqRel);
+        assert!(!written_direct_fast(0, 64, 0, 1024, Event::WriteBack));
+        HAS_PENDING_SMALL.store(false, Ordering::Release);
+        // With direct::base() == 0, fast path also returns false cleanly.
+        assert_eq!(direct::base(), 0);
+        assert!(!written_direct_fast(0, 64, 0, 1024, Event::WriteBack));
+        HAS_PENDING_SMALL.store(prev, Ordering::Release);
     }
 }
