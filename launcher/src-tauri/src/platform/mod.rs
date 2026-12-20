@@ -51,6 +51,9 @@ pub(crate) struct Capabilities {
     cache_dir: PathBuf,
     logs: PathBuf,
     runner_choices: Vec<&'static str>,
+    /// Installed Proton versions the Linux runner path can pick from.
+    #[cfg(target_os = "linux")]
+    proton_versions: Vec<ProtonVersion>,
     default_pins: crate::settings::Values,
     pickers: Vec<(&'static str, &'static str)>,
     prefixes: Option<[PathBuf; 2]>,
@@ -75,6 +78,8 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         cache_dir: c.paths.cache_dir.clone(),
         logs: base.join("logs"),
         runner_choices: vec![],
+        #[cfg(target_os = "linux")]
+        proton_versions: Vec::new(),
         default_pins: Default::default(),
         pickers: vec![("gameDir", "directory"), ("larpExe", "exe")],
         prefixes: None,

@@ -365,3 +365,26 @@ test('N14 a delayed background scan cannot reinstate an obsolete setup failure',
   assert.deepEqual(Array.from(s.setupChecks, row => row.status), ['ok'])
   assert.equal(s.setupReport.current.error, false)
 })
+
+test('Proton version picker lists detected Proton installs and keeps custom paths', () => {
+  const picker = statements.find(node => ts.isFunctionDeclaration(node) && node.name.text === 'protonPicker')
+  const render = linux => {
+    const state = { boot: { platform: { protonVersions: [
+      { name: 'GE-Proton11-16', path: '/p/GE-Proton11-16' },
+      { name: 'Proton - Experimental', path: '/p/Proton - Experimental' },
+    ] } }, config: { linux } }
+    const context = { state, esc: value => String(value), t: value => value,
+      tx: value => value, runnerBlocked: () => false, icons: { chevron: '' } }
+    const source = ts.transpileModule(picker.getText().replace(/^export /, ''),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
+    runInNewContext(source + '\nresult = protonPicker(state.config.linux)', context)
+    return context.result
+  }
+  const picked = render({ runner: 'proton', proton: '/p/GE-Proton11-16' })
+  assert.match(picked, /data-proton-pick/)
+  assert.match(picked, /<option value="\/p\/GE-Proton11-16" selected>GE-Proton11-16<\/option>/)
+  assert.doesNotMatch(picked, /Detected automatically|Custom path/)
+  assert.match(render({ runner: 'proton', proton: '' }), /<option value="" selected>Detected automatically<\/option>/)
+  assert.match(render({ runner: 'proton', proton: '/custom/p' }), /<option value="\/custom\/p" selected data-proton-custom>Custom path<\/option>/)
+  assert.equal(render({ runner: 'wine', wine: '/wine' }), '')
+})

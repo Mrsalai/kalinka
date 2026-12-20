@@ -13,7 +13,7 @@ import { state } from './state'
 import type { Bootstrap, LinuxOptions } from './types'
 import { esc } from './ui'
 import { views } from './views'
-import { runnerLabels, runnerBlocked, setupReport, pinKeys, type Pin, type RunnerPath } from './runner-settings'
+import { runnerLabels, runnerBlocked, setupReport, syncProtonPicker, pinKeys, type Pin, type RunnerPath } from './runner-settings'
 import { tx } from './render'
 
 // Path changes fire on blur, before the destination button receives its
@@ -96,6 +96,7 @@ async function commitRunner(key: string, value: string): Promise<void> {
     setupReport.editing = undefined
     if (!path) restoreRunnerField(key)
     if (saved && path && field) field.title = value || field.getAttribute('placeholder') || ''
+    if (saved && key === 'proton') syncProtonPicker()
     if (saved && key === 'runner' && (state.tab === 'Play' || state.tab === 'System')) {
       const focused = document.activeElement === field
       views.renderPane()

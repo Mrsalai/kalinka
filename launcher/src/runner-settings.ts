@@ -47,6 +47,51 @@ export function renderPins(): string {
   </details>`
 }
 
+function protonPicker(options: LinuxOptions): string {
+  const versions = state.boot?.platform?.protonVersions
+  if (options.runner !== 'proton' || !versions?.length) return ''
+  const current = options.proton || ''
+  const known = versions.some(version => version.path === current)
+  const custom = !known ? `<option value="${esc(current)}" selected${current ? ' data-proton-custom' : ''}>${esc(
+    current ? t('Custom path') : t('Detected automatically'))}</option>` : ''
+  return `<div class="setting-row" data-row-key="runner-proton-pick">
+    <div class="setting-info"><label class="setting-label" for="runner-proton-pick">${tx('Proton version')}</label></div>
+    <div class="setting-control-cell"><div class="select-wrap">
+      <select id="runner-proton-pick" class="select-native" data-proton-pick${runnerBlocked() ? ' disabled' : ''}>
+        ${custom}${versions.map(version => `<option value="${esc(version.path)}"${version.path === current ? ' selected' : ''}>${esc(version.name)}</option>`).join('')}
+      </select><span class="select-chevron">${icons.chevron}</span>
+    </div></div>
+  </div>`
+}
+
+/// Reflect a committed custom Proton path in the picker without a re-render.
+export function syncProtonPicker(): void {
+  const select = document.getElementById('runner-proton-pick') as HTMLSelectElement | null
+  const current = state.config?.linux?.proton || ''
+  if (!select) return
+  if (!current) {
+    if (!Array.from(select.options).some(option => option.value === '')) {
+      const auto = document.createElement('option')
+      auto.value = ''
+      auto.textContent = t('Detected automatically')
+      select.prepend(auto)
+    }
+    select.value = ''
+    return
+  }
+  if (!Array.from(select.options).some(option => option.value === current)) {
+    let custom = select.querySelector<HTMLOptionElement>('option[data-proton-custom]')
+    if (!custom) {
+      custom = document.createElement('option')
+      custom.dataset.protonCustom = ''
+      custom.textContent = t('Custom path')
+      select.prepend(custom)
+    }
+    custom.value = current
+  }
+  select.value = current
+}
+
 function runnerPath(key: RunnerPath, options: LinuxOptions): string {
   const value = options[key]
   const hints = state.boot.platform.prefixes
@@ -81,6 +126,9 @@ export function syncRunnerControls(): void {
   const busy = runnerBlocked()
   for (const field of document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-runner-field]')) {
     field.disabled = busy && !(editing && field.dataset.runnerField === setupReport.editing)
+  }
+  for (const picker of document.querySelectorAll<HTMLSelectElement>('[data-proton-pick]')) {
+    picker.disabled = busy && !(editing && setupReport.editing === 'proton')
   }
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-runner-action], [data-revert-key^="runner-"]')) {
     button.disabled = busy && !(editing && !!button.dataset.runnerAction)
@@ -118,6 +166,7 @@ export function renderRunnerSetup(): string {
     ${selectField('runner', 'Runner', options.runner, facts.runnerChoices)}
     <details id="runner-paths"${options.runner === 'wine' || requiredSetupFailure() ? ' open' : ''}>
       <summary>${tx('Runner paths')}</summary>
+      ${options.runner === 'proton' ? protonPicker(options) : ''}
       ${paths.map(key => runnerPath(key, options)).join('')}
     </details>
     <p class="runtime-detail" id="runner-hint"></p>
