@@ -2946,6 +2946,28 @@ impl Shadow {
         (from - start, (address + len).clamp(from, end) - start)
     }
 
+    /// Fuses [`Shadow::refresh`] and [`Shadow::gpu_writes`] for a plain
+    /// mirrored copy whose write is declared at every use: one deferred lock
+    /// and one list walk for both effects. Returns false when the owned,
+    /// fed, uploaded, piece or readback paths need their separate handling.
+    pub(crate) fn refresh_and_gpu_writes(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        ask: crate::askwhy::Ask,
+    ) -> bool {
+        if self.fed || self.owned || self.pieces || self.uploaded.is_some() || self.readback.is_some() {
+            return false;
+        }
+        let _zone = larp_tracy::zone_fine!("mirror: refresh and shader writes declared");
+        self.place.asked(ask.who());
+        self.place.wrote();
+        let len = len.min(self.start + self.len - address);
+        list.defer_refresh_and_write(self, address as usize, len as usize, ask);
+        true
+    }
+
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// (unordered access): after the list's submission has run, the range
     /// is copied back into title memory, where the title reads it; until

@@ -113,6 +113,18 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// The slot count of a title layout (`0` for no layout), as [`entries`] reads
+/// it. Used to bound the descriptor memory a table fill may write.
+#[inline]
+pub(crate) fn layout_slots(layout: u64) -> u32 {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: a layout the title's fill names, title data that lives as long
+    // as the object using it, same as [`entries`].
+    u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
@@ -379,6 +391,13 @@ fn persistent() -> Option<&'static Persistent> {
         p.high
     );
     Some(p)
+}
+
+/// The declared slot count of persistent table `i`, if its layout exists.
+pub(crate) fn persistent_slots(i: u32) -> Option<u32> {
+    let p = persistent()?;
+    let layout = *p.layouts.get(i as usize)?;
+    (layout != 0).then(|| layout_slots(layout))
 }
 
 /// The count of writes into persistent table `i` so far.

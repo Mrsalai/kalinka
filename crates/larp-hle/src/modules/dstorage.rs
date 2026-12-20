@@ -22,6 +22,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -567,6 +568,8 @@ struct Lanes {
     burst_threshold: Option<usize>,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    /// Oldest submitted time among queued reads, for diagnostics.
+    oldest_at: Cell<Option<Instant>>,
 }
 
 /// A queue's requests in the scheduler.
@@ -609,6 +612,10 @@ struct Job {
     lane: u64,
     seq: u64,
     burst: bool,
+    /// The lane's priority class (0 Low through 3 Realtime).
+    class: usize,
+    /// When the queue was submitted, for queue-wait diagnostics.
+    submitted_at: Instant,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -694,6 +701,18 @@ fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i3
     }
 }
 
+/// Configured primary worker priority and whether adaptive boosts are automatic.
+fn configured_priority() -> (i32, bool) {
+    static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        (
+            worker_priority(asked.as_deref(), larp_gpu::list::translator_priority),
+            asked.is_none(),
+        )
+    })
+}
+
 /// Spend the available spawn attempts on primaries first. A failed attempt
 /// must never leave a surviving worker gated on burst demand or priority.
 fn spawn_workers(
@@ -708,6 +727,328 @@ fn spawn_workers(
         }
     }
     (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
+}
+
+/// Lightweight DirectStorage diagnostics: per-request queue wait/service time,
+/// queue depth, read class/compression/bytes/failures, and worker priorities.
+/// Updates are lock-free and allocate nothing; a compact `info!` summary is
+/// emitted every five seconds while requests run, or earlier when the oldest
+/// queued request has waited too long. Opt-in with `LARP_DSTORAGE_DIAG=1`;
+/// disabled by default.
+mod diag {
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{
+        AtomicBool, AtomicI32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    };
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+
+    use super::{BCPACK, Request, ZLIB, configured_priority};
+
+    const REPORT_INTERVAL_MS: u64 = 5_000;
+    const OLDEST_REPORT: Duration = Duration::from_millis(250);
+    const OLDEST_COOLDOWN_MS: u64 = 1_000;
+    const MAX_WORKERS: usize = 64;
+    const UNKNOWN_PRIORITY: i32 = i32::MIN;
+    // Microseconds: 0-15 exact, then 16 sub-buckets per octave through u32::MAX.
+    const HIST_BUCKETS: usize = 464;
+    const CLASSES: usize = 4;
+    const COMPRESSIONS: usize = 4;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static NEXT_REPORT_MS: AtomicU64 = AtomicU64::new(0);
+    static REPORTING: AtomicBool = AtomicBool::new(false);
+    static LAST_REPORT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    static BURST_STARTS: AtomicU64 = AtomicU64::new(0);
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    static DEST_BYTES: AtomicU64 = AtomicU64::new(0);
+    static SOURCE_BYTES: AtomicU64 = AtomicU64::new(0);
+    static CLASS_REQUESTS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+    static CLASS_BYTES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+    static COMP_REQUESTS: [AtomicU64; COMPRESSIONS] = [const { AtomicU64::new(0) }; COMPRESSIONS];
+    static COMP_BYTES: [AtomicU64; COMPRESSIONS] = [const { AtomicU64::new(0) }; COMPRESSIONS];
+    static QUEUE_DEPTH_MAX: AtomicU64 = AtomicU64::new(0);
+    static QUEUE_DEPTH_NOW: AtomicU64 = AtomicU64::new(0);
+    static QUEUE_WAIT_US: Histogram = Histogram::new();
+    static SERVICE_US: Histogram = Histogram::new();
+
+    // Last applied OS priority per worker slot, split by worker kind.
+    static PRIMARY_ACTUAL: [AtomicI32; MAX_WORKERS] =
+        [const { AtomicI32::new(UNKNOWN_PRIORITY) }; MAX_WORKERS];
+    static BURST_ACTUAL: [AtomicI32; MAX_WORKERS] =
+        [const { AtomicI32::new(UNKNOWN_PRIORITY) }; MAX_WORKERS];
+
+    struct Histogram {
+        buckets: [AtomicU64; HIST_BUCKETS],
+        max_us: AtomicU64,
+    }
+
+    impl Histogram {
+        const fn new() -> Self {
+            Self {
+                buckets: [const { AtomicU64::new(0) }; HIST_BUCKETS],
+                max_us: AtomicU64::new(0),
+            }
+        }
+
+        fn record(&self, us: u64) {
+            let capped = us.min(u64::from(u32::MAX));
+            self.buckets[bucket_index(capped as u32)].fetch_add(1, Relaxed);
+            self.max_us.fetch_max(capped, Relaxed);
+        }
+
+        fn summary(&self) -> Option<(f64, f64, f64)> {
+            let mut counts = [0u64; HIST_BUCKETS];
+            let mut total = 0u64;
+            for (index, bucket) in self.buckets.iter().enumerate() {
+                let count = bucket.swap(0, Relaxed);
+                counts[index] = count;
+                total += count;
+            }
+            let max_us = self.max_us.swap(0, Relaxed);
+            if total == 0 {
+                return None;
+            }
+            let pick = |q: f64| -> u64 {
+                let target = ((total - 1) as f64 * q) as u64;
+                let mut seen = 0u64;
+                for (index, &count) in counts.iter().enumerate() {
+                    seen += count;
+                    if seen > target {
+                        return bucket_mid_us(index).min(max_us);
+                    }
+                }
+                max_us
+            };
+            Some((pick(0.5) as f64 / 1e3, pick(0.99) as f64 / 1e3, max_us as f64 / 1e3))
+        }
+    }
+
+    fn bucket_index(us: u32) -> usize {
+        if us < 16 {
+            return us as usize;
+        }
+        let msb = 31 - us.leading_zeros() as usize;
+        let shift = msb - 4;
+        let mantissa = ((us >> shift) & 0x1f) as usize;
+        16 + (msb - 4) * 16 + (mantissa - 16)
+    }
+
+    fn bucket_bounds(index: usize) -> (u64, u64) {
+        if index < 16 {
+            return (index as u64, index as u64);
+        }
+        let msb = (index - 16) / 16 + 4;
+        let sub = (index - 16) % 16;
+        let shift = msb - 4;
+        let lower = u64::from((16 + sub as u32) << shift);
+        let upper = lower + (1u64 << shift) - 1;
+        (lower, upper)
+    }
+
+    fn bucket_mid_us(index: usize) -> u64 {
+        let (lower, upper) = bucket_bounds(index);
+        (lower + upper) / 2
+    }
+
+    #[inline]
+    fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_DIAG").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn queue_depth(depth: usize) {
+        if !enabled() {
+            return;
+        }
+        let depth = depth as u64;
+        QUEUE_DEPTH_NOW.store(depth, Relaxed);
+        QUEUE_DEPTH_MAX.fetch_max(depth, Relaxed);
+    }
+
+    pub(super) fn request_started(burst: bool, class: usize, request: &Request, queue_wait: Duration) {
+        if !enabled() {
+            return;
+        }
+        QUEUE_WAIT_US.record(duration_us(queue_wait));
+        REQUESTS.fetch_add(1, Relaxed);
+        if burst {
+            BURST_STARTS.fetch_add(1, Relaxed);
+        }
+        let class = class.min(CLASSES - 1);
+        let bytes = u64::from(request.destination_size);
+        DEST_BYTES.fetch_add(bytes, Relaxed);
+        SOURCE_BYTES.fetch_add(u64::from(request.source_size), Relaxed);
+        CLASS_REQUESTS[class].fetch_add(1, Relaxed);
+        CLASS_BYTES[class].fetch_add(bytes, Relaxed);
+        let options = request.options;
+        let compression = match (options & ZLIB != 0, options & BCPACK != 0) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+        };
+        COMP_REQUESTS[compression].fetch_add(1, Relaxed);
+        COMP_BYTES[compression].fetch_add(bytes, Relaxed);
+    }
+
+    pub(super) fn request_finished(service: Duration, failed: bool) {
+        if !enabled() {
+            return;
+        }
+        SERVICE_US.record(duration_us(service));
+        if failed {
+            FAILURES.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn duration_us(duration: Duration) -> u64 {
+        duration.as_micros().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(super) fn actual_priority(slot: usize, burst: bool, priority: i32) {
+        if !enabled() || slot >= MAX_WORKERS {
+            return;
+        }
+        let table = if burst { &BURST_ACTUAL } else { &PRIMARY_ACTUAL };
+        table[slot].store(priority, Relaxed);
+    }
+
+    /// Time-based or old-request report gate. Returns whether a summary was
+    /// emitted, letting the caller keep logging out of measured service time.
+    pub(super) fn maybe_report(now: Instant, oldest: Option<Duration>) -> bool {
+        if !enabled() {
+            return false;
+        }
+        let epoch = *EPOCH.get_or_init(Instant::now);
+        let elapsed_ms = now.saturating_duration_since(epoch).as_millis() as u64;
+        let due = report_due(elapsed_ms, oldest);
+        if !due {
+            return false;
+        }
+        if REPORTING.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+            return false;
+        }
+        let due = report_due(elapsed_ms, oldest);
+        if !due {
+            REPORTING.store(false, Release);
+            return false;
+        }
+        NEXT_REPORT_MS.store(elapsed_ms.saturating_add(REPORT_INTERVAL_MS), Relaxed);
+        let last_ms = LAST_REPORT_MS.swap(elapsed_ms, Relaxed);
+        let seconds = if last_ms == u64::MAX {
+            elapsed_ms
+        } else {
+            elapsed_ms.saturating_sub(last_ms)
+        };
+        emit(seconds as f64 / 1e3);
+        REPORTING.store(false, Release);
+        true
+    }
+
+    fn report_due(elapsed_ms: u64, oldest: Option<Duration>) -> bool {
+        let due = NEXT_REPORT_MS.load(Relaxed);
+        if if due == 0 { elapsed_ms >= REPORT_INTERVAL_MS } else { elapsed_ms >= due } {
+            return true;
+        }
+        if oldest.is_some_and(|age| age >= OLDEST_REPORT) {
+            let last = LAST_REPORT_MS.load(Relaxed);
+            let since = if last == u64::MAX { u64::MAX } else { elapsed_ms.saturating_sub(last) };
+            return since >= OLDEST_COOLDOWN_MS;
+        }
+        false
+    }
+
+    fn emit(seconds: f64) {
+        let requests = REQUESTS.swap(0, Relaxed);
+        let burst_starts = BURST_STARTS.swap(0, Relaxed);
+        let failures = FAILURES.swap(0, Relaxed);
+        let dest_mb = DEST_BYTES.swap(0, Relaxed) as f64 / 1e6;
+        let source_mb = SOURCE_BYTES.swap(0, Relaxed) as f64 / 1e6;
+        let queue = match QUEUE_WAIT_US.summary() {
+            Some((p50, p99, max)) => format!("p50 {p50:.2}/p99 {p99:.1}/max {max:.1} ms"),
+            None => "none".into(),
+        };
+        let service = match SERVICE_US.summary() {
+            Some((_, p99, max)) => format!("p99 {p99:.1}/max {max:.1} ms"),
+            None => "none".into(),
+        };
+        let classes = breakdown(&CLASS_REQUESTS, &CLASS_BYTES, &["low", "normal", "high", "rt"]);
+        let compression = breakdown(
+            &COMP_REQUESTS,
+            &COMP_BYTES,
+            &["plain", "zlib", "bcpack", "zlib+bcpack"],
+        );
+        let max_depth = QUEUE_DEPTH_MAX.swap(0, Relaxed);
+        let now_depth = QUEUE_DEPTH_NOW.load(Relaxed);
+        let (configured_primary, configured_auto) = configured_priority();
+        let actual_primary = actual_priorities(&PRIMARY_ACTUAL);
+        let actual_burst = actual_priorities(&BURST_ACTUAL);
+        tracing::info!(
+            "dstorage: last {seconds:.1} s: {requests} requests ({burst_starts} burst, {failures} failed, \
+             {dest_mb:.1} MB destinations from {source_mb:.1} MB sources); queue wait {queue}; \
+             service {service}; queue depth max {max_depth} now {now_depth}; \
+             classes {classes}; compression {compression}; priorities configured primary {configured_primary} \
+             auto {configured_auto} burst {THREAD_PRIORITY_BELOW_NORMAL}, actual primary {actual_primary}, \
+             burst {actual_burst}"
+        );
+    }
+
+    fn breakdown(counts: &[AtomicU64; 4], bytes: &[AtomicU64; 4], names: &[&str; 4]) -> String {
+        let mut parts = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let count = counts[index].swap(0, Relaxed);
+            let mb = bytes[index].swap(0, Relaxed) as f64 / 1e6;
+            if count > 0 || mb > 0.0 {
+                parts.push(format!("{name} {count} ({mb:.1} MB)"));
+            }
+        }
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
+    }
+
+    fn actual_priorities(values: &[AtomicI32; MAX_WORKERS]) -> String {
+        let mut counts = BTreeMap::new();
+        for value in values {
+            let priority = value.load(Relaxed);
+            if priority != UNKNOWN_PRIORITY {
+                *counts.entry(priority).or_insert(0usize) += 1;
+            }
+        }
+        if counts.is_empty() {
+            "none".into()
+        } else {
+            counts.iter().map(|(p, n)| format!("{p}x{n}")).collect::<Vec<_>>().join(",")
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn histogram_buckets_cover_u32_and_summary_uses_bounded_accumulators() {
+            for us in [0u32, 1, 15, 16, 17, 31, 32, 255, 1_000, 1_000_000, u32::MAX] {
+                let index = bucket_index(us);
+                assert!(index < HIST_BUCKETS, "{us} -> {index}");
+                let (lower, upper) = bucket_bounds(index);
+                assert!(lower <= u64::from(us) && u64::from(us) <= upper, "{us}: {lower}..={upper}");
+            }
+            let hist = Histogram::new();
+            for us in [100u64, 200, 300, 400, 5000] {
+                hist.record(us);
+            }
+            let (p50, p99, max) = hist.summary().expect("samples");
+            assert!((0.25..=0.35).contains(&p50), "p50 {p50}");
+            assert!((0.35..=0.45).contains(&p99), "p99 {p99}");
+            assert!((max - 5.0).abs() < 1e-9, "max {max}");
+            assert!(hist.summary().is_none());
+        }
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -731,6 +1072,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 finished_waiters: 0,
+                oldest_at: Cell::new(None),
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -755,6 +1097,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             ecores,
             explicit.is_some(),
         );
+        let (configured_primary, configured_auto) = configured_priority();
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
@@ -778,6 +1121,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             requested = workers,
             burst = burst_started,
+            primary_priority = configured_primary,
+            auto_priority = configured_auto,
+            burst_priority = THREAD_PRIORITY_BELOW_NORMAL,
+            starvation_guard = guard,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -879,7 +1226,7 @@ fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, lar
     }
 }
 
-fn set_worker_priority(priority: i32, burst: bool) -> bool {
+fn set_worker_priority(priority: i32, burst: bool, slot: usize) -> bool {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     // SAFETY: the pseudo-handle refers to this worker.
     if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
@@ -887,6 +1234,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
         tracing::warn!(priority, burst, %error, "dstorage: setting worker priority failed");
         false
     } else {
+        diag::actual_priority(slot, burst, priority);
         true
     }
 }
@@ -894,14 +1242,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
     crate::modules::placement::bind_background_ecores(true);
-    static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
-    let (primary, auto) = *PRIORITY.get_or_init(|| {
-        let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
-        (
-            worker_priority(asked.as_deref(), larp_gpu::list::translator_priority),
-            asked.is_none(),
-        )
-    });
+    let (primary, auto) = configured_priority();
     let base = if burst {
         THREAD_PRIORITY_BELOW_NORMAL
     } else {
@@ -910,7 +1251,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     let adaptive = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let mut current = base;
-    let _ = set_worker_priority(base, burst);
+    let _ = set_worker_priority(base, burst, reader);
     let mut lanes = scheduler.lock();
     loop {
         let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
@@ -920,7 +1261,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     // Don't hold lanes across a priority change. Recheck the
                     // predicate before sleeping so Submit cannot lose a wake.
                     drop(lanes);
-                    let restored = set_worker_priority(base, burst);
+                    let restored = set_worker_priority(base, burst, reader);
                     lanes = scheduler.lock();
                     if restored {
                         current = base;
@@ -940,9 +1281,16 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                 }
             }
         };
+        let oldest_pending = lanes.oldest_at.get();
         drop(lanes);
+        let taken_at = Instant::now();
+        let queue_wait = taken_at.saturating_duration_since(job.submitted_at);
+        diag::request_started(job.burst, job.class, &job.request, queue_wait);
+        let oldest_wait = oldest_pending.map(|at| taken_at.saturating_duration_since(at));
+        let reported = diag::maybe_report(taken_at, Some(oldest_wait.unwrap_or_default().max(queue_wait)));
+        let started_at = if reported { Instant::now() } else { taken_at };
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
-        if priority != current && set_worker_priority(priority, burst) {
+        if priority != current && set_worker_priority(priority, burst, reader) {
             current = priority;
         }
         stats::started(job.queued);
@@ -950,7 +1298,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         // Only the shared-core starvation escape ends here. On larger hosts
         // both leading primaries keep their boost through staging and landing.
         if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
-            && set_worker_priority(base, burst)
+            && set_worker_priority(base, burst, reader)
         {
             current = base;
         }
@@ -971,6 +1319,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let finished_at = Instant::now();
+        diag::request_finished(finished_at.saturating_duration_since(started_at), result.is_err());
+        diag::maybe_report(finished_at, None);
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
@@ -1105,6 +1456,8 @@ impl Lanes {
             lane: id,
             seq,
             burst,
+            class,
+            submitted_at: submitted.at,
             request,
             into,
             staging,
@@ -1206,6 +1559,8 @@ impl Lanes {
                 urgent |= lane.class >= 2;
             }
         }
+        self.oldest_at.set(oldest);
+        diag::queue_depth(waiting);
         let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
         (waiting, enabled)
     }
@@ -2314,6 +2669,7 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: Some(4),
             finished_waiters: 0,
+            oldest_at: Cell::new(None),
         }
     }
 

@@ -1014,7 +1014,9 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         }
     }
     start(p, REQUESTED);
+    let wait = crate::draw::stages::measure_wait(crate::draw::stages::Stage::DrawPipeline);
     wait_until_ready(p, frame);
+    drop(wait);
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {

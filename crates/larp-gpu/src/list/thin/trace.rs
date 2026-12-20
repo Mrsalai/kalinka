@@ -2,6 +2,7 @@
 //! is summarized. Its lifetime can begin well before the submission.
 
 use super::{Recording, held};
+use crate::draw::stages;
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
@@ -82,6 +83,7 @@ pub(super) struct RecordingTrace {
     pending: Option<Dispatch>,
     overflow: usize,
     dropped_until: Option<Instant>,
+    stages: stages::Totals,
 }
 
 pub(super) fn last_done(slots: &[Option<Arc<Recording>>], submit: Instant) -> Option<Arc<RecordingTrace>> {
@@ -98,6 +100,10 @@ impl RecordingTrace {
             self.pending = Some(Dispatch { queued, resumed: now });
             self.queue_us += now.saturating_duration_since(queued).as_micros() as u64;
         }
+    }
+
+    pub(super) fn add_stages(&mut self, totals: &stages::Totals) {
+        self.stages.merge(totals);
     }
 
     pub(super) fn chunk(&mut self, sample: Chunk) {
@@ -208,6 +214,25 @@ impl RecordingTrace {
             timeline = %Timeline(self, submit),
             "deferred lists: last recording during submission (start_ns,duration_ns,calls,close,tid,worker,whole_chunk_cycles)"
         );
+        for (stage, c) in self.stages.iter() {
+            if c.calls == 0 && c.wait_ns == 0 {
+                continue;
+            }
+            let per_call_us = if c.calls == 0 {
+                0.0
+            } else {
+                c.total_ns as f64 / c.calls as f64 / 1_000.0
+            };
+            tracing::info!(
+                stage = stage.name(),
+                calls = c.calls,
+                total_us = c.total_ns / 1_000,
+                per_call_us = format_args!("{per_call_us:.3}"),
+                max_us = c.max_ns / 1_000,
+                wait_us = c.wait_ns / 1_000,
+                "deferred lists: stage time of the last recording"
+            );
+        }
     }
 }
 
@@ -408,6 +433,24 @@ mod tests {
         assert_eq!((w.inter_chunk, w.trailing, w.close_chunk), (us(63), us(1), us(1)));
         let w = t.window(base + us(256), base + us(260));
         assert_eq!((w.unknown, w.translate, w.inter_chunk), (us(0), us(2), us(1)));
+    }
+
+    #[test]
+    fn stage_totals_accumulate_across_traced_chunks() {
+        let mut t = RecordingTrace::default();
+        for _ in 0..2 {
+            let mut totals = stages::Totals::default();
+            {
+                let _collector = stages::Collector::install(&mut totals);
+                {
+                    let _call = stages::measure(stages::Stage::DrawCall).unwrap();
+                }
+            }
+            t.add_stages(&totals);
+        }
+        let (_, call) = t.stages.iter().find(|(stage, _)| *stage == stages::Stage::DrawCall).unwrap();
+        assert_eq!(call.calls, 2);
+        assert!(call.total_ns >= call.max_ns);
     }
 
     #[test]
