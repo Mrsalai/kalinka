@@ -14,6 +14,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CStr, c_char, c_void};
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -21,6 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
+use super::files_opens as opens;
 use crate::{HleExport, HleModule, hle_export};
 
 /// The host's own function: what the import would have been bound to.
@@ -262,6 +264,8 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
     let p = wide(path);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
@@ -269,7 +273,7 @@ pub extern "system" fn CreateFileW(
         share,
         security,
         disposition,
-        flags,
+        given,
         template,
     )
 }
@@ -283,6 +287,8 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -291,7 +297,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
@@ -302,7 +308,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
@@ -317,6 +323,44 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    create_file2(path, access, share, disposition, params, opens::buffered())
+}
+
+/// The flags are the params' `dwFileFlags` (none without params). Other
+/// flags go in a copy of the params; the title's are left as they were.
+fn create_file2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+    buffered: bool,
+) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    // SAFETY: the title's params begin with their size. Only params of the
+    // size we know are copied (a copy of others would lose or invent bytes).
+    let whole =
+        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
+    let mut own = None;
+    if whole {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe {
+            params
+                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
+                .read_unaligned()
+        };
+        let flags = copy.dwFileFlags;
+        let given = opens::flags_for(access, flags, buffered);
+        opens::note(access, flags, given);
+        if given != flags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own
+        .as_ref()
+        .map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
