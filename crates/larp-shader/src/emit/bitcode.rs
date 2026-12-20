@@ -986,7 +986,7 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, and `fabs`.
+    /// bitcasts, negations, constant scales, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
@@ -1043,6 +1043,16 @@ impl Module {
                         } else {
                             false
                         }
+                    }
+                    // Scaling an infinite reciprocal still leaves a non-finite value.
+                    // Keep the legacy zero guard when a later mask multiplies it by zero.
+                    Op::Bin(Bin::Mul, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (matches!(a, V::Const(_)) || matches!(b, V::Const(_))) =>
+                    {
+                        self.may_be_non_finite(*a, depth - 1)
+                            || self.may_be_non_finite(*b, depth - 1)
                     }
                     Op::Bin(Bin::Sub, a, b)
                         if depth > 0
