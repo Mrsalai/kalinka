@@ -131,7 +131,7 @@ export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 if [[ $runner == proton ]]; then
     # MFG-Unlocker under Proton needs nvcuda exposed so Streamline's DLSS-G
     # wrapper can be patched (#3059). Respect an explicit override (including 0).
-    if [[ -n ${LARP_MFG_UNLOCKER:-} && ! -v PROTON_NVIDIA_NVCUDA ]]; then
+    if [[ -n ${LARP_MFG_UNLOCKER:-} && ${LARP_MFG_UNLOCKER} != 0 && ! -v PROTON_NVIDIA_NVCUDA ]]; then
         export PROTON_NVIDIA_NVCUDA=1
     fi
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
