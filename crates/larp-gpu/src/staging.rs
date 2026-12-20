@@ -106,6 +106,31 @@ pub(crate) struct Staging<B = ID3D12Resource> {
 unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
+    #[cfg(test)]
+    pub(crate) fn for_test_with_arena(buffer: B, waiting: u32) -> Self {
+        Self {
+            arenas: vec![Some(Arena {
+                buffer,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting, sent_in: 0, idle_since: None },
+            })],
+            current: Some(0),
+            name: "test staging",
+            made: |_, _| {},
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena_waiting(&self, arena: usize) -> u32 {
+        self.arenas[arena].as_ref().unwrap().usage.waiting
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena_sent_in(&self, arena: usize) -> u64 {
+        self.arenas[arena].as_ref().unwrap().usage.sent_in
+    }
+
     /// Adapted from @frizzynero's Whiskey v0.1.1. When the current arena
     /// fills, prefer the tightest unused tail over restarting a free arena.
     /// A waiting or in-flight prefix is never rewound, even for an exact fit.

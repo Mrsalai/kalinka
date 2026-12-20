@@ -10660,7 +10660,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: send.dst_at,
+                    at: send.dst_at + send.at,
                     len: send.len,
                 })
                 .collect();
@@ -10670,10 +10670,7 @@ impl Host {
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
             for send in up {
-                if send.own_buffer() {
-                    retire(send.upload);
-                }
-                retire(send.copy);
+                send.retire_with(retire, retire);
             }
         }
         self.readback_up_send(number, owned, coalesce);
@@ -10706,7 +10703,7 @@ impl Host {
                 order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_at + send.at, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -10747,10 +10744,7 @@ impl Host {
         for send in owned {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
-            if send.own_buffer() {
-                retire(send.upload);
-            }
-            held.push(send.copy);
+            send.retire_with(retire, |copy| held.push(copy));
         }
         keep_small(number, (lease, list), held);
     }
