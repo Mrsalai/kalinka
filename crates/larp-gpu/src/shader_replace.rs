@@ -2373,4 +2373,140 @@ mod tests {
         assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut mismatched).is_none());
         assert_eq!(mismatched, before);
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 and a compiled 2561af9577c47289.compute.dxil (VODKA_TEST_2561_DIR or target/shader-replace)"]
+    fn compiled_2561_builds_compute_pso_on_card() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let dir = std::env::var_os("VODKA_TEST_2561_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace")
+            });
+        let loaded = super::read(&dir, true).expect("read shader-replace directory");
+        let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+        let file = loaded.files.get(&key).expect("2561af9577c47289 replacement present");
+        let mut host_shader = test_compute_host(vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ]);
+        assert!(super::apply_file("2561af9577c47289", "compute", file, &mut host_shader).is_some());
+        assert_eq!(host_shader.user_data_dwords(), 12);
+        assert!(host_shader.user_data.contains(&UserData {
+            index: 8,
+            slot: 0,
+            root: RootType::Other(USER_GROUP_BASE),
+            dword: 0,
+        }));
+
+        let device = &crate::host::host().expect("D3D12 host").device;
+        let table_range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(super::SLOT_TABLES),
+            RegisterSpace: super::ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::USER_DATA_SPACE,
+                        Num32BitValues: host_shader.user_data_dwords(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &table_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(super::SLOT_SHIFTS),
+                        RegisterSpace: super::ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = (0u32..5)
+            .map(|n| D3D12_STATIC_SAMPLER_DESC {
+                Filter: if n == 2 {
+                    D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT
+                } else {
+                    D3D12_FILTER_MIN_MAG_MIP_POINT
+                },
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                MaxLOD: f32::MAX,
+                ShaderRegister: n,
+                RegisterSpace: super::SAMPLER_SPACE,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                ..Default::default()
+            })
+            .collect();
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: samplers.len() as u32,
+                    pStaticSamplers: samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        // SAFETY: descriptor arrays and shader bytecode live through the calls.
+        unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            let mut error: Option<ID3DBlob> = None;
+            let res = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error));
+            if let Err(e) = res {
+                let msg = error.map(|b| {
+                    let s = std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                    String::from_utf8_lossy(s).into_owned()
+                });
+                panic!("root signature serialization failed ({e}): {msg:?}");
+            }
+            let blob = blob.unwrap();
+            let rs_bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, rs_bytes).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: host_shader.dxil.as_ptr().cast(),
+                        BytecodeLength: host_shader.dxil.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("driver accepts compiled 2561af9577c47289 with 12-dword USER_GROUP_BASE root");
+            device.GetDeviceRemovedReason().unwrap();
+            drop(pso);
+        }
+    }
 }

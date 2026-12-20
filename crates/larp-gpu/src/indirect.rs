@@ -1579,6 +1579,197 @@ mod tests {
         assert_eq!(split_on_card_for("2dc364df5d3278b8", [PART + 1, 2, 1]), expected_y2);
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 to execute split 2D indirect dispatches on the card"]
+    fn light_atlas_sprite_split_2d_executes_every_group_on_card() {
+        use crate::hostmem::Pool;
+
+        const GROUPS_X: u32 = PART + 1;
+        const GROUPS_Y: u32 = 3;
+        const TOTAL_GROUPS: usize = (GROUPS_X * GROUPS_Y) as usize;
+        const TOTAL_SLOTS: usize = TOTAL_GROUPS + 1;
+        const HITS_BYTES: u64 = (TOTAL_SLOTS * size_of::<u32>()) as u64;
+
+        const PROBE: &str = r#"
+cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
+RWStructuredBuffer<uint> hits : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 gid : SV_GroupID) {
+    uint gx = gid.x + ud[2].x;
+    uint idx = (gx < 65536u && gid.y < 3u && gid.z == 0u) ? (gid.y * 65536u + gx) : 196608u;
+    uint prev;
+    InterlockedAdd(hits[idx], 1u, prev);
+}
+"#;
+
+        let host = host().expect("D3D12 host");
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: source and entry strings live through the call.
+        let compiled = unsafe {
+            D3DCompile(
+                PROBE.as_ptr().cast(),
+                PROBE.len(),
+                s!("split_2d_probe"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = compiled {
+            let msg = errors.map(|b| {
+                // SAFETY: valid D3DBlob memory.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                };
+                String::from_utf8_lossy(slice).into_owned()
+            });
+            panic!("2D split probe shader failed to compile ({e}): {msg:?}");
+        }
+        let code = code.unwrap();
+        let test_root = crate::host::root_signature_from_params(
+            &host.device,
+            &[
+                crate::host::root_param_constants(0, 12),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ],
+        )
+        .unwrap();
+        // SAFETY: live root signature and compiled shader bytecode.
+        let test_pso: ID3D12PipelineState = unsafe {
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&test_root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        };
+        let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: PART_BYTES as u32,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &argument,
+            NodeMask: 0,
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        // SAFETY: description of one dispatch argument with no root arguments.
+        unsafe {
+            host.device
+                .CreateCommandSignature(&sig_desc, None::<&ID3D12RootSignature>, &mut sig)
+                .unwrap();
+        }
+        let sig = sig.unwrap();
+
+        let make_buf = |kind, state| -> ID3D12Resource {
+            let mut desc = crate::poolheap::buffer_desc(HITS_BYTES);
+            if kind != D3D12_HEAP_TYPE_DEFAULT {
+                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            }
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                ..Default::default()
+            };
+            let mut resource = None;
+            // SAFETY: heap, desc, and out pointer live through creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource)
+                    .unwrap();
+            }
+            resource.unwrap()
+        };
+
+        let (src, data) = host.upload_buffer(Pool::Upload, PART_BYTES).unwrap();
+        // SAFETY: mapped upload buffer holds one dispatch record.
+        unsafe { data.cast::<[u32; 3]>().write_unaligned([GROUPS_X, GROUPS_Y, 1]) };
+        let zeros = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let hits = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let back = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: zeros is an upload buffer of HITS_BYTES bytes.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            zeros.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr)).unwrap();
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, HITS_BYTES as usize);
+            zeros.Unmap(0, None);
+        }
+
+        // Pass 1: zero the hit counters. Keep buffers in COMMON across passes
+        // so bound_split's Enhanced Barrier never mixes with legacy barriers.
+        let init = host.new_list().unwrap();
+        // SAFETY: valid live buffers of HITS_BYTES bytes.
+        unsafe { init.list.CopyBufferRegion(&hits, 0, &zeros, 0, HITS_BYTES) };
+        init.note_gpu_work();
+        init.close();
+        host.execute(&[&init]);
+        init.release();
+
+        // Pass 2: run bound_split and the exact draw.rs ExecuteIndirect loop.
+        let run = host.new_list().unwrap();
+        let (dst, at) = bound_split(&run, (&src, 0), "2561af9577c47289").unwrap();
+        let ud_zero = [0u32; 12];
+        // SAFETY: open list with live root signature, PSO, UAV, scratch, and command signature.
+        unsafe {
+            run.list.SetComputeRootSignature(&test_root);
+            run.list.SetPipelineState(&test_pso);
+            run.list.SetComputeRoot32BitConstants(0, 12, ud_zero.as_ptr().cast(), 0);
+            run.list.SetComputeRootUnorderedAccessView(1, hits.GetGPUVirtualAddress());
+            for part in 0..SPLIT {
+                run.list.SetComputeRoot32BitConstant(0, part * PART, 8);
+                let off = at + u64::from(part) * PART_BYTES;
+                run.list.ExecuteIndirect(&sig, 1, &dst, off, None, 0);
+            }
+            run.list.SetComputeRoot32BitConstant(0, 0, 8);
+        }
+        run.note_gpu_work();
+        run.close();
+        host.execute(&[&run]);
+        run.release();
+
+        // Pass 3: read back hit counters.
+        let copy = host.new_list().unwrap();
+        // SAFETY: pass 2 completed before copy runs.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &hits, 0, HITS_BYTES) };
+        copy.note_gpu_work();
+        copy.close();
+        host.execute(&[&copy]);
+        copy.release();
+
+        // SAFETY: live device handle.
+        unsafe { host.device.GetDeviceRemovedReason().unwrap() };
+
+        // SAFETY: copy completed; readback buffer holds TOTAL_SLOTS u32 entries.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let counts = std::slice::from_raw_parts(mapped.cast::<u32>(), TOTAL_SLOTS);
+            let oob = counts[TOTAL_GROUPS];
+            let bad = counts[..TOTAL_GROUPS]
+                .iter()
+                .enumerate()
+                .find(|&(_, &n)| n != 1)
+                .map(|(i, &n)| (i % GROUPS_X as usize, i / GROUPS_X as usize, n));
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert_eq!(oob, 0, "out-of-bounds group executions: {oob}");
+            assert_eq!(bad, None, "unexpected hit count at (x, y, count): {bad:?}");
+        }
+    }
+
     #[test]
     #[ignore = "requires D3D12 to run the clamp and read back its records"]
     fn water_resolve_records_preserve_every_group_at_native_4k() {
