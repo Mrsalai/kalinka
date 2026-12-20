@@ -1,9 +1,10 @@
 //! Ultrawide and any-resolution support, built into VODKA.
 //!
-//! This is VI-Ultrawide v0.1.9 by outcome (<https://github.com/outcome/VI-Ultrawide>,
-//! commit 2368fc4), vendored as a library
+//! This is VI-Ultrawide v0.1.11 by outcome (<https://github.com/outcome/VI-Ultrawide>,
+//! commit b97f616), vendored as a library
 //! with local changes for the options directory, image selection, VODKA's
-//! Resolution option and memory budgets, and outcome's pause map fix (b97f616).
+//! Resolution option and memory budgets, and the default horizontal safe-zone
+//! floor (`0.5`).
 //! Its `dxgi.dll` proxy, Wine check and test pad are left out.
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
