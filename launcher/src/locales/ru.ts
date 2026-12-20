@@ -1057,6 +1057,8 @@ export default {
   "Hash Mismatch": "Контрольная сумма не совпадает",
   "Headlights": "Фары",
   "Heat haze": "Марево",
+  "Whiter sunlight": "Более белый солнечный свет",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Убирает желтизну солнечного света в игре. При 0% он не меняется, при 100% становится самым белым. Только для версии игры 1.0.2.1.",
   "Height of the water reflection.": "Высота отражения воды.",
   "Height-map shadow quality": "Качество теней по карте высот",
   "Hide shader progress": "Скрыть ход подготовки шейдеров",

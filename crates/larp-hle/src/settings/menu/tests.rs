@@ -468,6 +468,30 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
 }
 
 #[test]
+fn whiter_sunlight_is_an_effect_that_changes_live_and_is_saved() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-sunlight-menu-{}.ini", std::process::id()));
+    let contents = "[picture]\nwhiter_sunlight = default\n; keep\n";
+    std::fs::write(&s.path, contents).unwrap();
+    s.file = file::File::parse(contents);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let i = s.opts.iter().position(|o| o.def.target == OptionTarget::WhiterSunlight).unwrap();
+
+    select(&mut s, Tab::Graphics, Item::Option("whiter_sunlight"));
+    assert_eq!(s.opts[i].when(false), When::Now);
+    for (pick, strength) in [(Some(4), 1.0), (Some(0), 0.0), (Some(2), 0.5), (None, 0.0)] {
+        change(&mut s, i, pick);
+        assert_eq!(crate::sunlight::strength(), strength);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread[i].running, pick);
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn neural_rendering_round_trips_launcher_and_f10_choices() {
     if !isolated(&[]) { return }
     use crate::settings::options;

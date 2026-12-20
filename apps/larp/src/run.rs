@@ -330,6 +330,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    crate::hooks::sunlight(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);

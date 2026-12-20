@@ -994,6 +994,8 @@ export default {
   "Hash Mismatch": "عدم تطابق قيمة التجزئة",
   "Headlights": "المصابيح الأمامية",
   "Heat haze": "تموّج الهواء الساخن",
+  "Whiter sunlight": "ضوء شمس أكثر بياضًا",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "يزيل الاصفرار من ضوء الشمس في اللعبة. عند 0% يبقى كما هو، وعند 100% يكون الأكثر بياضًا. لإصدار اللعبة 1.0.2.1 فقط.",
   "Height-map shadow quality": "جودة ظلال خريطة الارتفاع",
   "Hide shader progress": "إخفاء تقدّم تجهيز المظللات",
   "Hide the progress bar while shaders and pipelines are prepared.": "يخفي شريط التقدّم أثناء تجهيز المظللات ومسارات الرسم.",

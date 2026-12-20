@@ -1039,6 +1039,8 @@ export default {
   "Hash Mismatch": "哈希值不匹配",
   "Headlights": "车灯",
   "Heat haze": "热浪",
+  "Whiter sunlight": "更白的阳光",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "去除游戏阳光中的黄色。0% 保持不变，100% 最白。仅适用于游戏版本 1.0.2.1。",
   "Height of the water reflection.": "水面反射的渲染高度。",
   "Height-map shadow quality": "高度图阴影质量",
   "Hide shader progress": "隐藏着色器准备进度",

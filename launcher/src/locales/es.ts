@@ -1017,6 +1017,8 @@ export default {
   "Hash Mismatch": "El hash no coincide",
   "Headlights": "Faros",
   "Heat haze": "Distorsión por calor",
+  "Whiter sunlight": "Luz solar más blanca",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Quita el tono amarillo de la luz solar del juego. El 0 % la deja sin cambios y el 100 % es la más blanca. Solo para la versión 1.0.2.1 del juego.",
   "Height-map shadow quality": "Calidad de sombras del mapa de alturas",
   "Hide shader progress": "Ocultar progreso de los shaders",
   "Hide the progress bar while shaders and pipelines are prepared.": "Oculta la barra de progreso mientras se preparan los shaders y los pipelines.",

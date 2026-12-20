@@ -994,6 +994,8 @@ export default {
   "Hash Mismatch": "Dosya özeti uyuşmuyor",
   "Headlights": "Farlar",
   "Heat haze": "Sıcak hava dalgalanması",
+  "Whiter sunlight": "Daha beyaz güneş ışığı",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Oyundaki güneş ışığının sarılığını giderir. %0 değiştirmez, %100 en beyaz halidir. Yalnızca oyunun 1.0.2.1 sürümü için.",
   "Height-map shadow quality": "Yükseklik haritası gölge kalitesi",
   "Hide shader progress": "Shader hazırlama ilerlemesini gizle",
   "Hide the progress bar while shaders and pipelines are prepared.": "Shader’lar ve işlem hatları hazırlanırken ilerleme çubuğunu gizler.",

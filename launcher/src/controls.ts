@@ -512,6 +512,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'whiter_sunlight',
   'first_person',
   'first_person_fov',
 ]
@@ -598,6 +599,7 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Darkens corners when aiming or driving fast.',
   dark_edges: 'Removes dark screen borders. Turn back on if edges look blocky.',
   heat_haze: 'Adds a shimmer above hot surfaces.',
+  whiter_sunlight: "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.",
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
@@ -879,6 +881,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 // Use the backend's discrete choices. Population steps are intentionally uneven.
 export const percentageKeys = new Set([
   'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity',
+  'whiter_sunlight',
 ])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {

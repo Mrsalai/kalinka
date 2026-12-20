@@ -225,6 +225,9 @@ options! {
         "dark_edges" => row("Dark screen edges",
             "Darkens the borders of the picture. If the edges look blocky with this off, turn it back on."),
         "heat_haze" => row("Heat haze", "Shimmer above hot roads and engines."),
+        "whiter_sunlight" => row("Whiter sunlight",
+            "Takes the yellow out of the game's light. 0% leaves it unchanged. Requires game version 1.0.2.1.")
+            .slider(),
         "rain_fix" => row("Rain fix",
             "Brings back missing rain in free roam. Missions and cutscenes keep their own rain."),
     }

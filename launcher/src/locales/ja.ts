@@ -925,6 +925,8 @@ export default {
   "Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.": "ハードウェアアクセラレータによる GPU スケジューリングをオンにしました。反映するには Windows を再起動してください。",
   "Headlights": "ヘッドライト",
   "Heat haze": "陽炎",
+  "Whiter sunlight": "日光を白くする",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "ゲームの日光から黄色みを取り除きます。0%では変更せず、100%で最も白くなります。ゲームのビルド1.0.2.1のみ対応。",
   "Height of the water reflection.": "水面反射の高さ。",
   "Height-map shadow quality": "ハイトマップシャドウの品質",
   "Hide shader progress": "シェーダーの準備状況を非表示にする",

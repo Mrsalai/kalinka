@@ -119,9 +119,10 @@ test('both curve controls select Linear for missing and explicit linear values',
   }
 })
 
-test('percentage sliders round-trip all runtime choices, including irregular steps and 100% defaults', () => {
+test('percentage sliders round-trip all runtime choices, including irregular steps and their defaults', () => {
   assert.deepEqual([...percentageKeys].sort(), [
     'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
+    'whiter_sunlight',
   ])
   for (const key of percentageKeys) {
     const name = title.split('key: "' + key + '"')[1].match(/choices: (\w+)/)[1]
@@ -139,10 +140,11 @@ test('percentage sliders round-trip all runtime choices, including irregular ste
       assert.equal(slider.isDefault, false)
       assert.equal(slider.max, choices.length - 1)
     }
-    const auto = percentageSlider(choices, 'default')
-    assert.equal(auto.text, '100%')
+    const unchanged = key === 'whiter_sunlight' ? '0%' : '100%'
+    const auto = percentageSlider(choices, 'default', unchanged)
+    assert.equal(auto.text, unchanged)
     assert.equal(auto.isDefault, true)
-    assert.equal(auto.index, choices.indexOf('100%'))
+    assert.equal(auto.index, choices.indexOf(unchanged))
   }
 })
 

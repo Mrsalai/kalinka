@@ -1052,6 +1052,8 @@ export default {
   "Hash Mismatch": "雜湊值不匹配",
   "Headlights": "車燈",
   "Heat haze": "熱浪",
+  "Whiter sunlight": "更白的陽光",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "去除遊戲陽光中的黃色。0% 保持不變，100% 最白。僅適用於遊戲版本 1.0.2.1。",
   "Height of the water reflection.": "水面反射的渲染高度。",
   "Height-map shadow quality": "高度圖陰影品質",
   "Hide shader progress": "隱藏著色器準備進度",

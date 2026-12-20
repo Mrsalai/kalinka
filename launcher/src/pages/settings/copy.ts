@@ -107,6 +107,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Darkens the borders of the image. If the edges look blocky with this off, turn it back on.',
   },
   heat_haze: { label: 'Heat haze', description: 'Shimmer above hot roads and engines.', impact: { GPU: 1 } },
+  whiter_sunlight: {
+    label: 'Whiter sunlight',
+    description: "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.",
+  },
   neural_rendering: {
     label: 'Neural Rendering',
     description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.',

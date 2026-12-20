@@ -1017,6 +1017,8 @@ export default {
   "Hash Mismatch": "Falsche Prüfsumme",
   "Headlights": "Scheinwerfer",
   "Heat haze": "Hitzeflimmern",
+  "Whiter sunlight": "Weißeres Sonnenlicht",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Nimmt dem Sonnenlicht im Spiel den Gelbstich. Bei 0 % bleibt es unverändert, bei 100 % ist es am weißesten. Nur für Spielversion 1.0.2.1.",
   "Height-map shadow quality": "Schattenqualität der Höhenkarte",
   "Hide shader progress": "Shader-Fortschritt ausblenden",
   "Hide the progress bar while shaders and pipelines are prepared.": "Blendet den Fortschrittsbalken aus, während Shader und Pipelines vorbereitet werden.",

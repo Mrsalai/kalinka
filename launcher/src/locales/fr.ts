@@ -1077,6 +1077,8 @@ export default {
   "Hash Mismatch": "Empreinte numérique incorrecte",
   "Headlights": "Phares",
   "Heat haze": "Déformation de l’image due à la chaleur",
+  "Whiter sunlight": "Lumière du soleil plus blanche",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Retire le jaune de la lumière du soleil du jeu. À 0 %, elle reste inchangée ; à 100 %, elle est la plus blanche. Version 1.0.2.1 du jeu uniquement.",
   "Height of the water reflection.": "Hauteur du reflet de l’eau.",
   "Height-map shadow quality": "Qualité des ombres de la carte de hauteur",
   "Hide shader progress": "Masquer la progression des shaders",

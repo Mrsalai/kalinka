@@ -1043,6 +1043,8 @@ export default {
   "Hash Mismatch": "해시 불일치",
   "Headlights": "전조등",
   "Heat haze": "아지랑이 (Heat Haze)",
+  "Whiter sunlight": "더 하얀 햇빛",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "게임 햇빛의 노란 기운을 없앱니다. 0%에서는 그대로 두고 100%에서 가장 하얗습니다. 게임 빌드 1.0.2.1 전용입니다.",
   "Height of the water reflection.": "수면 반사 텍스처의 세로 픽셀 크기입니다.",
   "Height-map shadow quality": "높이 맵 그림자 품질",
   "Hide shader progress": "셰이더 준비 진행률 숨기기",

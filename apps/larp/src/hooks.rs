@@ -3587,6 +3587,59 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+static ORIG_TIMECYCLE_LAYERS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TIMECYCLE_GRADE: AtomicUsize = AtomicUsize::new(0);
+static SUNLIGHT: std::sync::OnceLock<(usize, larp_game::hooks::Sunlight)> = std::sync::OnceLock::new();
+
+extern "system" fn timecycle_layers(pass: u32) {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u32) =
+        unsafe { std::mem::transmute(ORIG_TIMECYCLE_LAYERS.load(Ordering::Acquire)) };
+    original(pass);
+    if let Some((base, at)) = SUNLIGHT.get() {
+        // SAFETY: the table is for this exact image at `base`, and this pass of its update has just run.
+        unsafe { larp_hle::sunlight::after_update(pass, *base, at) };
+    }
+}
+
+extern "system" fn timecycle_grade() {
+    if let Some((base, at)) = SUNLIGHT.get() {
+        // SAFETY: as above; this is part of the update, which has filled the variables.
+        unsafe { larp_hle::sunlight::before_grade(*base, at) };
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(ORIG_TIMECYCLE_GRADE.load(Ordering::Acquire)) };
+    original();
+}
+
+/// Detours the last step of the title's timecycle update, and the part of it
+/// that copies the colour temperature, in the image at `base` for the `whiter_sunlight`
+/// option (`larp_hle::sunlight`).
+pub fn sunlight(blake3_hex: &str, base: usize) {
+    let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.sunlight) else {
+        tracing::warn!("hook: none for this build (sunlight): the option does nothing");
+        return;
+    };
+    let _ = SUNLIGHT.set((base, at));
+    let specs = [
+        ("timecycle layers", at.layers, timecycle_layers as *const () as usize, &ORIG_TIMECYCLE_LAYERS),
+        ("timecycle grade", at.grade, timecycle_grade as *const () as usize, &ORIG_TIMECYCLE_GRADE),
+    ];
+    let mut all = true;
+    for (name, f, hook, original) in specs {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (sunlight)", f.rva),
+            Err(e) => {
+                all = false;
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (sunlight)", f.rva);
+            }
+        }
+    }
+    larp_hle::sunlight::mark_hooked(all);
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::*;
