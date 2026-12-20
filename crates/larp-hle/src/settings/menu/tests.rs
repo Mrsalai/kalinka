@@ -1053,6 +1053,19 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
             assert!(line.contains(backend));
             if tag != "en" { assert!(!line.contains(" is active."), "{tag}: {line}"); }
         }
+        assert_eq!(
+            feedback::display("No effect while HDR10 is inactive.".to_owned()),
+            larp_core::i18n::text("live.hdr_inactive"), "{tag}"
+        );
+        for (raw, key) in [
+            ("Now: borderless fullscreen.", "vmenu.choice.borderless"),
+            ("Now: windowed.", "vmenu.choice.windowed"),
+        ] {
+            let shown = feedback::display(raw.to_owned());
+            if tag != "en" {
+                assert_eq!(shown, message("vmenu.this_run", &[&larp_core::i18n::text(key)]), "{tag}");
+            }
+        }
         let counts = message("dyn.pipes", &[&"123", &"456"]);
         let cap = message("dyn.gpu", &[&"DLSS INT8", &3]);
         let notice = message("dyn.active", &[&3, &cap]);

@@ -2,6 +2,12 @@
 
 Open F10, choose Interface, then Language. Use the left and right arrows to change the language. Auto uses the Windows UI language. A saved choice goes in the picture section of settings.ini. LARP_LANGUAGE overrides the choice. LARP_GAME_LANGUAGE remains independent.
 
+## Community review
+
+- [ThodProd](https://github.com/ikurta92-png/vodka/pull/1) contributed seven Russian catalog changes and identified the window mode status mismatch.
+- [glestvargas-create](https://github.com/skuza-oss/vodka/pull/4420#issuecomment-7876612980) supplied a 499-string Brazilian Portuguese pack. Selected wording was adapted to the current catalog, including the inactive HDR10 message.
+- [rainstorm](https://github.com/skuza-oss/vodka/pull/4420#issuecomment-7878968282) supplied a machine-assisted Korean review and suggested fixes. The review covered 110 keys. Three GPU text layout test strings remain unchanged. Native review is still welcome.
+
 ## Japanese and Arabic
 
 The F10 language selector includes 日本語 and العربية. Matching strings reuse the launcher catalogs, including the Japanese work by [Jear-Bear (#2226)](https://github.com/skuza-oss/vodka/pull/2226). Both overlay translations still need native review.

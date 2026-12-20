@@ -570,6 +570,22 @@ mod tests {
     }
 
     #[test]
+    fn overlay_preserves_searchable_tags_and_graph_spacing() {
+        for locale in CATALOGS {
+            assert!(locale.message("ui.0_1_low_7e17bf").is_some(), "{}", locale.tag);
+            let graph = locale.message("ui.1_low_abf862").unwrap();
+            assert!(graph.ends_with(' '), "{}", locale.tag);
+            for &(key, source) in CATALOGS[ENGLISH].messages {
+                for token in ["[advisor]", "keyboard_driving", "nvngx_dlssd.dll"] {
+                    if source.contains(token) {
+                        assert!(locale.message(key).unwrap().contains(token), "{} {key}: {token}", locale.tag);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlay_catalogs_fit_fixed_columns() {
         for locale in CATALOGS {
             let get = |key| locale.message(key).expect("missing overlay key");

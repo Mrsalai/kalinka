@@ -75,11 +75,12 @@ fn status(s: &str) -> Option<String> {
     let retry = t("live.retry");
     let startup = t("live.start");
     let exact = match s {
-        "now: borderless fullscreen" => {
+        "Now: borderless fullscreen." | "now: borderless fullscreen" => {
             return Some(tf("vmenu.this_run", &[&t("vmenu.choice.borderless")]));
         }
-        "now: windowed" => return Some(tf("vmenu.this_run", &[&t("vmenu.choice.windowed")])),
+        "Now: windowed." | "now: windowed" => return Some(tf("vmenu.this_run", &[&t("vmenu.choice.windowed")])),
         "Rebind cancelled." => "controls.note.rebind_cancelled",
+        "No effect while HDR10 is inactive." => "live.hdr_inactive",
         "Requested, but Windows HDR is off on this display (running SDR)." => "live.sdr",
         "Paused for GPU memory. Waiting for 300 stable frames." => "live.steady",
         "Fell back to DLSS SR after driver refusals." => "live.fallback",

@@ -1677,6 +1677,7 @@
         "live.or": "or",
         "live.hdr": "HDR10 active. Paper white {0} nits",
         "live.sdr": "Windows HDR off, using SDR",
+        "live.hdr_inactive": "No effect while HDR10 is inactive.",
         "live.rr": "Upscales {0}, SR fallbacks {1}",
         "live.fallback": "Driver rejected RR. Using DLSS SR",
         "live.depth": "Waiting for depth and motion vectors",

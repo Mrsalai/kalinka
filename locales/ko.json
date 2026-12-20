@@ -1676,6 +1676,7 @@
     "live.or": "또는",
     "live.hdr": "HDR10 활성화. 기준 흰색 {0}니트",
     "live.sdr": "Windows HDR 꺼짐, SDR 사용",
+    "live.hdr_inactive": "HDR10이 꺼져 있으면 적용되지 않습니다.",
     "live.rr": "업스케일링 {0}회, SR 대체 {1}회",
     "live.fallback": "드라이버가 RR 거부. DLSS SR 사용",
     "live.depth": "깊이 및 모션 벡터 대기 중",
