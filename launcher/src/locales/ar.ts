@@ -1198,7 +1198,6 @@ export default {
   "Only when Upscaler Sharpening is on.": "فقط عند تفعيل زيادة الحدة أثناء رفع الدقة.",
   "Game Default (TAAU)": "إعداد اللعبة الافتراضي (TAAU)",
   "Choose DLSS, FSR or XeSS to adjust this.": "اختر DLSS أو FSR أو XeSS لتعديل هذا الإعداد.",
-  "Only when Upscaler is set to DLSS, FSR or Auto.": "متاح فقط عند ضبط رفع الدقة على DLSS أو FSR أو «تلقائي».",
   "Only when Upscaler is set to DLSS or Auto.": "متاح فقط عند ضبط رفع الدقة على DLSS أو «تلقائي».",
   "Only {0} GB free on the shader cache drive: keep at least 20 GB free.": "المساحة المتاحة على قرص التخزين المؤقت للمظللات هي {0} غيغابايت فقط. اترك 20 غيغابايت على الأقل متاحة.",
   "Open Folder": "فتح المجلد",

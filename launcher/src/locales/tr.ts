@@ -1198,7 +1198,6 @@ export default {
   "Only when Upscaler Sharpening is on.": "Yalnızca ölçekleyici keskinleştirmesi açıkken.",
   "Game Default (TAAU)": "Oyun varsayılanı (TAAU)",
   "Choose DLSS, FSR or XeSS to adjust this.": "Bu ayarı değiştirmek için DLSS, FSR veya XeSS seçin.",
-  "Only when Upscaler is set to DLSS, FSR or Auto.": "Yalnızca çözünürlük yükseltici DLSS, FSR veya Otomatik olarak ayarlandığında kullanılabilir.",
   "Only when Upscaler is set to DLSS or Auto.": "Yalnızca çözünürlük yükseltici DLSS veya Otomatik olarak ayarlandığında kullanılabilir.",
   "Only {0} GB free on the shader cache drive: keep at least 20 GB free.": "Shader önbelleğinin bulunduğu sürücüde yalnızca {0} GB boş alan var. En az 20 GB boş alan bırakın.",
   "Open Folder": "Klasörü aç",

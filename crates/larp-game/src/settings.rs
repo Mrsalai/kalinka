@@ -44,7 +44,7 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
-    /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
+    /// Which sharpening filter runs on DLSS or XeSS output (`larp_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
@@ -616,7 +616,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening strength for the upscaled picture (off to 1.0): RCAS or NIS with DLSS and FSR, CAS with DLSS only.",
+        about: "Sharpening strength for the upscaled picture (off to 1.0): RCAS or NIS with DLSS, FSR and XeSS, CAS with DLSS and XeSS.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -638,7 +638,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpener",
         page: Page::Picture,
         label: "Sharpening filter",
-        about: "RCAS (default) or NIS with DLSS and FSR. CAS requires DLSS. Switches live.",
+        about: "RCAS (default) or NIS with DLSS, FSR and XeSS. CAS requires DLSS or XeSS. Switches live.",
         target: Target::Sharpener,
         choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,

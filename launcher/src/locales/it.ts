@@ -1210,7 +1210,6 @@ export default {
   "Only when Upscaler Sharpening is on.": "Solo se la nitidezza dell’upscaler è attiva.",
   "Game Default (TAAU)": "Predefinito del gioco (TAAU)",
   "Choose DLSS, FSR or XeSS to adjust this.": "Scegli DLSS, FSR o XeSS per modificare questa opzione.",
-  "Only when Upscaler is set to DLSS, FSR or Auto.": "Solo con l’upscaler su DLSS, FSR o Auto.",
   "Only when Upscaler is set to DLSS or Auto.": "Solo con l’upscaler su DLSS o Auto.",
   "Only {0} GB free on the shader cache drive: keep at least 20 GB free.": "Solo {0} GB liberi sull’unità della cache shader. Lascia almeno 20 GB liberi.",
   "Open Folder": "Apri cartella",

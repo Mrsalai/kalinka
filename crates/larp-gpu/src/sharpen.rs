@@ -1,7 +1,7 @@
 //! Sharpening of the upscaled picture, selectable live via [`ask_mode`].
-//! DLSS uses AMD FidelityFX RCAS (default), AMD FidelityFX CAS or NVIDIA NIS.
-//! FSR keeps its built-in RCAS unless NIS is selected and ready. The title's
-//! own upscaler is unchanged.
+//! DLSS and XeSS use AMD FidelityFX RCAS (default), AMD FidelityFX CAS or
+//! NVIDIA NIS. FSR keeps its built-in RCAS unless NIS is selected and ready.
+//! The title's own upscaler is unchanged.
 //!
 //! # HDR-safe math (`SHARPEN_HDR`)
 //!
@@ -973,6 +973,7 @@ pub fn status() -> String {
     }
     let backend = match crate::dlss::upscaler() {
         crate::dlss::DLSS => "DLSS",
+        crate::dlss::XESS => "XeSS",
         crate::dlss::FSR if mode == Mode::Nis => "FSR",
         crate::dlss::FSR => return "FSR's own sharpening (RCAS).".to_owned(),
         _ => return "The title's own upscaler is not sharpened.".to_owned(),

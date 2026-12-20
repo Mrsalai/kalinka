@@ -103,10 +103,13 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
     context.isNvidiaGpu = () => nvidia
     for (const up of ['fsr', 'default', 'off', 'xess']) {
       values.upscaler = up
-      assert.equal(context.getFieldDimState(key).disabled, ['off', 'xess'].includes(up))
+      // XeSS's picture is sharpened by the same pass as DLSS's.
+      assert.equal(context.getFieldDimState(key).disabled, up === 'off')
       const render = value => context.renderSegmentedHtml('setting', key, value, segmentedTitleControls[key])
       assert.match(render('nis'), /data-seg-value="nis"\s+aria-checked="true"/)
-      if (up === 'fsr' || !nvidia) {
+      if (up === 'xess') {
+        assert.match(render('cas'), /data-seg-value="cas"\s+aria-checked="true"/)
+      } else if (up === 'fsr' || !nvidia) {
         assert.doesNotMatch(render('cas'), /data-seg-value="cas"/)
         assert.match(render('cas'), /data-seg-value="default"\s+aria-checked="true"/)
       }

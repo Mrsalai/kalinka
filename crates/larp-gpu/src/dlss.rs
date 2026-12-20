@@ -1977,11 +1977,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
+            // The title's reactive mask as XeSS's responsive mask, moved to
+            // the read and back as for DLSS (`reactive_input`).
+            let mask_state = (crate::xess::takes_mask()
+                && !title_mask.is_null()
+                && crate::resource::host_side(title_mask).is_some())
+            .then(|| read::<u32>(desc, MASK_STATE));
+            let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+            let (reactive, restore_mask) = reactive_input(
+                mask_state,
+                mask_alias.is_some(),
+                |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+                || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+            );
             let asked = crate::xess::Dispatch {
                 color,
                 depth,
                 vectors,
                 exposure,
+                reactive,
                 output: out,
                 jitter,
                 vectors_scale: scale,
@@ -1990,7 +2004,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            let Ok(recorded) = crate::xess::dispatch(xess, list, state, &asked) else {
+            let dispatched = crate::xess::dispatch(xess, list, state, &asked);
+            // The mask back to its producer's layout, recorded or not.
+            drop(restore_mask);
+            let Ok(recorded) = dispatched else {
                 crate::dlssfg::missed_upscale(Some(title_list));
                 return;
             };
