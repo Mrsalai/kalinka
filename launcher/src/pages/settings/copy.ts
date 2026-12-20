@@ -198,6 +198,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Detailed DualSense vibration. Requires a USB connection.',
   },
   dsLightbar: { label: 'Light bar', description: 'Game changes the color with what happens on screen.' },
+  swap_face_buttons: {
+    label: 'Swap A/B and X/Y',
+    description: 'Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.',
+  },
   left_stick_sensitivity: {
     label: 'Left stick sensitivity',
     description: 'Below 100% also lowers the top movement speed.',

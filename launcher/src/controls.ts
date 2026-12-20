@@ -602,6 +602,7 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Scales the F9 FPS overlay.',
+  swap_face_buttons: 'Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
   left_stick_curve: 'Quadratic gives finer precision on small stick movements.',
   right_stick_sensitivity: 'Adjusts right stick speed. Below 100% caps turn speed.',
@@ -640,6 +641,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   ray_reconstruction: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
+  swap_face_buttons: 'off',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [

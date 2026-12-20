@@ -82,6 +82,22 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
+fn map_face_buttons(buttons: u32, swap: bool) -> u32 {
+    if !swap {
+        return buttons;
+    }
+    let other = buttons & !(A | B | X | Y);
+    other | ((buttons & (A | X)) << 1) | ((buttons & (B | Y)) >> 1)
+}
+
+#[test]
+fn face_buttons_follow_controller_layout() {
+    for (input, swapped) in [(A, B), (B, A), (X, Y), (Y, X), (A | B | X, A | B | Y)] {
+        assert_eq!(map_face_buttons(input | UP, false), input | UP);
+        assert_eq!(map_face_buttons(input | UP, true), swapped | UP);
+    }
+}
+
 /// Host pad slots: what the host's source lists, joined into [`PAD`].
 const PADS: usize = 4;
 /// The title's devices: the gamepad, the keyboard.
@@ -1958,6 +1974,16 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
+        let swap = crate::settings::swap_face_buttons();
+        for (pad, is_ps) in pads.iter_mut().zip(ps_slots) {
+            if let Some(pad) = pad {
+                pad.buttons = map_face_buttons(pad.buttons, swap && !is_ps);
+            }
+        }
+        let physical_zero = physical_zero.map(|mut pad| {
+            pad.buttons = map_face_buttons(pad.buttons, swap && !ps_slots[0]);
+            pad
+        });
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)

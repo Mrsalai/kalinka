@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "Os mods estão desativados",
   "Add a mod": "Adicionar um mod",
   "Open mods folder": "Abrir pasta de mods",
+  "Swap A/B and X/Y": "Inverter A/B e X/Y",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "Corresponde aos rótulos dos controles Nintendo no jogo e no menu F10. As teclas do teclado permanecem inalteradas.",
 } satisfies Record<string, string>

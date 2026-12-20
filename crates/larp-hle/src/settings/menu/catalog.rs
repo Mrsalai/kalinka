@@ -277,6 +277,8 @@ options! {
              Always shows what is holding your FPS back at the top of the screen."),
     }
     CONTROLLER("Controller") {
+        "swap_face_buttons" => row("Swap A/B and X/Y",
+            "Match Nintendo controller labels in the game and this menu. Keyboard bindings stay unchanged."),
         "left_stick_sensitivity" => row("Left stick sensitivity",
             "Below 100% also reduces movement speed and steering at full tilt.").slider(),
         "left_stick_curve" => row("Left stick response", "Quadratic gives finer control near the center of the stick."),
