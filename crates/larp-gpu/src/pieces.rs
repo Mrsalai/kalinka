@@ -125,9 +125,10 @@ pub(crate) const LARGE: u64 = 256 << 20;
 /// sparse `256 MiB` buffers take `LARGE / SLOT` = 4 contiguous slots.
 const SLOT: u64 = 64 << 20;
 /// Default size of a whole-committed large geometry buffer when tiled/sparse
-/// resources are disabled (NVIDIA/Wine). Override via `LARP_PIECES_WHOLE_MB`
-/// (`64..=256`, rounded up to a `64 MiB` slot multiple).
-const WHOLE_LARGE_DEFAULT: u64 = 64 << 20;
+/// resources are disabled (NVIDIA/Wine). Kept at [`LARGE`] (`256 MiB`) by
+/// default so smaller whole-buffer sizes (`LARP_PIECES_WHOLE_MB=64|128`) can be
+/// evaluated separately from idle whole-buffer reclamation.
+const WHOLE_LARGE_DEFAULT: u64 = LARGE;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
 /// A piece's alignment and unit.
@@ -490,6 +491,26 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Lets `trim_idle()` return immediately without locking when none exist (e.g.
 /// native Windows sparse mode).
 static WHOLE_LARGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WHOLE_LARGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static WHOLE_LARGE_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+static WHOLE_LARGE_RETIRED: AtomicU64 = AtomicU64::new(0);
+static WHOLE_LARGE_RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn record_whole_large_alloc(live: &AtomicU64, peak: &AtomicU64, size: u64) {
+    let now = live.fetch_add(size, Relaxed).saturating_add(size);
+    peak.fetch_max(now, Relaxed);
+}
+
+fn record_whole_large_retire(
+    live: &AtomicU64,
+    retired: &AtomicU64,
+    retired_bytes: &AtomicU64,
+    size: u64,
+) {
+    live.fetch_sub(size, Relaxed);
+    retired.fetch_add(1, Relaxed);
+    retired_bytes.fetch_add(size, Relaxed);
+}
 /// Only publication nests locks, always STATE then PENDING. In particular
 /// a host drain never waits for the piece table to become available.
 static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
@@ -681,6 +702,7 @@ impl State {
         self.buffers.insert(slot, Buffer { resource, slots, size, total_units, space, sparse, empty_since: None });
         if is_whole_large {
             WHOLE_LARGE_COUNT.fetch_add(1, Relaxed);
+            record_whole_large_alloc(&WHOLE_LARGE_BYTES, &WHOLE_LARGE_PEAK_BYTES, size);
         }
         if large {
             self.large_made += 1;
@@ -807,6 +829,12 @@ impl State {
         let b = self.buffers.remove(&slot)?;
         if b.space.is_some() && b.sparse.is_none() {
             WHOLE_LARGE_COUNT.fetch_sub(1, Relaxed);
+            record_whole_large_retire(
+                &WHOLE_LARGE_BYTES,
+                &WHOLE_LARGE_RETIRED,
+                &WHOLE_LARGE_RETIRED_BYTES,
+                b.size,
+            );
         }
         for s in slot..slot + b.slots {
             self.taken[s as usize] = false;
@@ -888,9 +916,14 @@ pub(crate) fn trim_idle() {
     drop(g);
     if !retired.is_empty() {
         let retired_bytes: u64 = retired.iter().map(|b| b.size).sum();
-        tracing::debug!(
+        tracing::info!(
             count = retired.len(),
             mb = retired_bytes >> 20,
+            total_retired = WHOLE_LARGE_RETIRED.load(Relaxed),
+            total_retired_mb = WHOLE_LARGE_RETIRED_BYTES.load(Relaxed) >> 20,
+            live_mb = WHOLE_LARGE_BYTES.load(Relaxed) >> 20,
+            peak_mb = WHOLE_LARGE_PEAK_BYTES.load(Relaxed) >> 20,
+            buffer_mb = large_buffer_bytes() >> 20,
             "pieces: released empty whole-committed geometry buffer(s)"
         );
         for b in retired {
@@ -906,23 +939,23 @@ mod trim_tests {
 
     #[test]
     fn empty_whole_large_detection_requires_full_coalesced_range() {
-        let total = units_for(WHOLE_LARGE_DEFAULT);
-        assert!(!is_all_free(None, total));
-        assert!(!is_all_free(Some(&BTreeMap::new()), total));
-        assert!(!is_all_free(Some(&BTreeMap::from([(0, total)])), 0));
-        assert!(!is_all_free(Some(&BTreeMap::from([(0, total - 1)])), total));
-        assert!(!is_all_free(Some(&BTreeMap::from([(0, 100), (200, total - 200)])), total));
-        assert!(is_all_free(Some(&BTreeMap::from([(0, total)])), total));
+        let small_total = units_for(64 << 20);
+        assert!(!is_all_free(None, small_total));
+        assert!(!is_all_free(Some(&BTreeMap::new()), small_total));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, small_total)])), 0));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, small_total - 1)])), small_total));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, 100), (200, small_total - 200)])), small_total));
+        assert!(is_all_free(Some(&BTreeMap::from([(0, small_total)])), small_total));
         let large_total = units_for(LARGE);
-        assert!(!is_all_free(Some(&BTreeMap::from([(0, total)])), large_total));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, small_total)])), large_total));
         assert!(is_all_free(Some(&BTreeMap::from([(0, large_total)])), large_total));
     }
 
     #[test]
-    fn whole_large_bytes_defaults_to_64_mib_and_aligns_overrides() {
-        assert_eq!(parse_whole_large_bytes(None), 64 << 20);
-        assert_eq!(parse_whole_large_bytes(Some("")), 64 << 20);
-        assert_eq!(parse_whole_large_bytes(Some("0")), 64 << 20);
+    fn whole_large_bytes_defaults_to_256_mib_and_aligns_overrides() {
+        assert_eq!(parse_whole_large_bytes(None), 256 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("")), 256 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("0")), 256 << 20);
         assert_eq!(parse_whole_large_bytes(Some("32")), 64 << 20);
         assert_eq!(parse_whole_large_bytes(Some("64")), 64 << 20);
         assert_eq!(parse_whole_large_bytes(Some("96")), 128 << 20);
@@ -930,6 +963,29 @@ mod trim_tests {
         assert_eq!(parse_whole_large_bytes(Some("256")), 256 << 20);
         assert_eq!(parse_whole_large_bytes(Some("512")), 256 << 20);
         assert_eq!(units_for(64 << 20), ((64 << 20) - TAIL) as u32 / UNIT as u32);
+    }
+
+    #[test]
+    fn whole_large_accounting_tracks_peak_and_retired_bytes() {
+        let live = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let retired = AtomicU64::new(0);
+        let retired_bytes = AtomicU64::new(0);
+
+        record_whole_large_alloc(&live, &peak, 256 << 20);
+        record_whole_large_alloc(&live, &peak, 256 << 20);
+        assert_eq!(live.load(Relaxed), 512 << 20);
+        assert_eq!(peak.load(Relaxed), 512 << 20);
+
+        record_whole_large_retire(&live, &retired, &retired_bytes, 256 << 20);
+        assert_eq!(live.load(Relaxed), 256 << 20);
+        assert_eq!(peak.load(Relaxed), 512 << 20);
+        assert_eq!(retired.load(Relaxed), 1);
+        assert_eq!(retired_bytes.load(Relaxed), 256 << 20);
+
+        record_whole_large_alloc(&live, &peak, 64 << 20);
+        assert_eq!(live.load(Relaxed), 320 << 20);
+        assert_eq!(peak.load(Relaxed), 512 << 20);
     }
 
     #[test]
