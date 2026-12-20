@@ -713,6 +713,15 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency_priority::set_heap(
+        &host.device,
+        &heap,
+        if shared {
+            crate::residency_priority::Priority::Low
+        } else {
+            crate::residency_priority::Priority::Elevated
+        },
+    );
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,
