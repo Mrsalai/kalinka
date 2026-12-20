@@ -1330,6 +1330,20 @@ mod loops_open_tests {
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
+
+    #[test]
+    fn promoted_wave32_fallbacks_use_lane_pairs() {
+        for h in [
+            0x2e92_491c_2ae5_472b,
+            0xda90_3250_b26c_2b55,
+            0x7709_5215_a4b3_60e5,
+            0xc9da_71da_40af_2e28,
+            0x89ed_0b98_1f99_573c,
+            0xc06a_a621_12ff_ba4c,
+        ] {
+            assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
+        }
+    }
 }
 
 #[cfg(test)]
