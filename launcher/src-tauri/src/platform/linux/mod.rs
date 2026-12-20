@@ -42,6 +42,10 @@ pub(crate) fn setup_apply(
 }
 
 use crate::config::Config;
+fn wayland_available() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
 pub(crate) fn host_facts(
     base: &Path,
     c: &Config,
@@ -60,6 +64,7 @@ pub(crate) fn host_facts(
     ];
     f.required_checks = vec!["gamefiles", "shaders", "setup"];
     f.runner_choices = vec!["proton", "wine"];
+    f.wayland_available = wayland_available();
     f.default_pins = Options::default().pins;
     f.pickers = vec![
         ("gameDir", "fileOrDirectory"),

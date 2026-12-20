@@ -390,6 +390,8 @@ export default {
   "Path to the VODKA core": "VODKA 核心路徑",
   "Pinned in Settings → Game & Launcher": "已在「設定 → 遊戲與啟動器」中固定",
   "Previous launcher settings": "先前的啟動器設定",
+  "Use Wayland directly, bypassing XWayland. Try this if the picture freezes while the game keeps running. Requires a Wayland session and a compatible Proton build.": "直接使用 Wayland，略過 XWayland。如果畫面凍結但遊戲仍在執行，請試試此選項。需要 Wayland 工作階段和相容的 Proton 版本。",
+  "Native Wayland": "原生 Wayland",
   "Proton folder": "Proton 資料夾",
   "Proton prefix": "Proton 前綴目錄",
   "RAM {0}, swap {1}, free cache space {2}": "記憶體 {0}，交換空間 {1}，快取可用空間 {2}",

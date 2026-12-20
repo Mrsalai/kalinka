@@ -81,6 +81,7 @@ export interface Theme {
 
 export interface LinuxOptions {
   runner: 'proton' | 'wine'
+  protonWayland: boolean
   proton: string
   wine: string
   protonPrefix: string
@@ -105,6 +106,7 @@ export interface PlatformFacts {
   dataDir: string
   cacheDir: string
   logs: string
+  waylandAvailable: boolean
   runnerChoices: LinuxOptions['runner'][]
   defaultPins: LinuxOptions['pins']
   pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]

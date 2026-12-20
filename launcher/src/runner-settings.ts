@@ -22,11 +22,13 @@ export function runnerBlocked(): boolean {
   return !!state.setupBusy || isBusyProcess() || state.stopping || state.runtimeBusy || state.updateInstalling || !!state.boot?.platform?.importPath
 }
 
-function selectField(id: string, label: string, value: string, choices: string[]): string {
+function selectField(id: string, label: string, value: string, choices: string[], hint?: string): string {
   return `<div class="setting-row" data-row-key="runner-${id}">
-    <div class="setting-info"><label class="setting-label" for="runner-${id}">${tx(label)}</label></div>
+    <div class="setting-info"><label class="setting-label" for="runner-${id}">${tx(label)}</label>
+      ${hint ? `<p class="setting-desc" id="runner-${id}-hint">${tx(hint)}</p>` : ''}
+    </div>
     <div class="setting-control-cell"><div class="select-wrap">
-      <select id="runner-${id}" class="select-native" data-runner-field="${id}"${runnerBlocked() ? ' disabled' : ''}>
+      <select id="runner-${id}" class="select-native" data-runner-field="${id}"${hint ? ` aria-describedby="runner-${id}-hint"` : ''}${runnerBlocked() ? ' disabled' : ''}>
         ${choices.map(option => `<option value="${esc(option)}"${option === value ? ' selected' : ''}>${esc(
           option === 'proton' ? 'Proton (umu)' : option === 'wine' ? 'Wine' : option ? formatChoiceLabel(option) : t('Inherit')
         )}</option>`).join('')}
@@ -116,6 +118,10 @@ export function renderRunnerSetup(): string {
   const paths: RunnerPath[] = [options.runner, options.runner === 'wine' ? 'winePrefix' : 'protonPrefix', 'fsr']
   return `<section class="runner-setup" aria-label="${tx('Linux setup')}">
     ${selectField('runner', 'Runner', options.runner, facts.runnerChoices)}
+    ${options.runner === 'proton' && facts.waylandAvailable ? selectField(
+      'protonWayland', 'Native Wayland', options.protonWayland ? 'on' : '', ['', 'on'],
+      'Use Wayland directly, bypassing XWayland. Try this if the picture freezes while the game keeps running. Requires a Wayland session and a compatible Proton build.'
+    ) : ''}
     <details id="runner-paths"${options.runner === 'wine' || requiredSetupFailure() ? ' open' : ''}>
       <summary>${tx('Runner paths')}</summary>
       ${paths.map(key => runnerPath(key, options)).join('')}

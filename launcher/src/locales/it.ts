@@ -389,6 +389,8 @@ export default {
   "Path to the VODKA core": "Percorso di VODKA Core",
   "Pinned in Settings → Game & Launcher": "Fissato in Impostazioni → Gioco e launcher",
   "Previous launcher settings": "Impostazioni precedenti del launcher",
+  "Use Wayland directly, bypassing XWayland. Try this if the picture freezes while the game keeps running. Requires a Wayland session and a compatible Proton build.": "Usa Wayland direttamente, senza passare per XWayland. Prova questa opzione se l’immagine si blocca mentre il gioco continua. Richiede una sessione Wayland e una versione compatibile di Proton.",
+  "Native Wayland": "Wayland nativo",
   "Proton folder": "Cartella di Proton",
   "Proton prefix": "Prefisso di Proton",
   "RAM {0}, swap {1}, free cache space {2}": "RAM {0}, swap {1}, spazio libero per la cache {2}",

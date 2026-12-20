@@ -26,6 +26,7 @@ function restoreRunnerField(key: string): void {
   const options = state.config.linux
   if (!field || !options) return
   field.value = pinKeys.includes(key as Pin) ? options.pins[key as Pin] ?? ''
+    : key === 'protonWayland' ? (options.protonWayland ? 'on' : '')
     : key === 'runner' ? options.runner : options[key as RunnerPath]
 }
 
@@ -60,6 +61,8 @@ async function commitRunner(key: string, value: string): Promise<void> {
     const next = structuredClone(state.config.linux!)
     if (key === 'runner' && state.boot.platform.runnerChoices.includes(value as LinuxOptions['runner'])) {
       next.runner = value as LinuxOptions['runner']
+    } else if (key === 'protonWayland' && next.runner === 'proton' && (value === '' || value === 'on')) {
+      next.protonWayland = value === 'on'
     } else if (path) {
       await invoke('check_path', { key, path: value })
       next[key as RunnerPath] = value
