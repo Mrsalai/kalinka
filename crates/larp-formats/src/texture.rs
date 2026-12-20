@@ -2530,4 +2530,248 @@ mod tests {
             t2.elapsed().as_secs_f64() * 1e9 / 100_000.0
         );
     }
+
+    /// Benchmark, not a test. Alone, on one core:
+    /// `taskset -c 3 cargo test --release --lib -p larp-formats -- --ignored
+    /// --nocapture --test-threads=1 texture_walk_benchmark`
+    ///
+    /// `hot` repeats one texture until it stays in cache. `cold` cycles
+    /// through enough copies to overflow a 96 MiB L3, each below the 16 MiB
+    /// at which detile takes helper threads, so one core does all the work.
+    /// Every case is checked against `offset` before it is timed.
+    #[test]
+    #[ignore = "benchmark"]
+    fn texture_walk_benchmark() {
+        texture_walk_bench(&[
+            ("bc1 64x64", Dimension::Tex2d, [64, 64, 1], 1, 0, 8, 4),
+            ("bc7 512x512", Dimension::Tex2d, [512, 512, 1], 1, 0, 16, 4),
+            (
+                "bc1 1024x1024",
+                Dimension::Tex2d,
+                [1024, 1024, 1],
+                1,
+                0,
+                8,
+                4,
+            ),
+            (
+                "rgba8 1024x1024",
+                Dimension::Tex2d,
+                [1024, 1024, 1],
+                1,
+                0,
+                4,
+                1,
+            ),
+            (
+                "bc7 512x1024",
+                Dimension::Tex2d,
+                [512, 1024, 1],
+                1,
+                0,
+                16,
+                4,
+            ),
+            (
+                "bc7 3d 512x512x4",
+                Dimension::Tex3d,
+                [512, 512, 4],
+                1,
+                0,
+                16,
+                4,
+            ),
+            (
+                "bc7 mip3 of 4096",
+                Dimension::Tex2d,
+                [4096, 4096, 1],
+                10,
+                3,
+                16,
+                4,
+            ),
+        ]);
+    }
+
+    /// The same for mips of 16 MiB and more, where detile takes up to three
+    /// helper threads and tile stays on one. Run it without `taskset`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn texture_walk_benchmark_large() {
+        texture_walk_bench(&[
+            (
+                "bc7 1024x1024",
+                Dimension::Tex2d,
+                [1024, 1024, 1],
+                1,
+                0,
+                16,
+                4,
+            ),
+            (
+                "rgba8 4096x4096",
+                Dimension::Tex2d,
+                [4096, 4096, 1],
+                1,
+                0,
+                4,
+                1,
+            ),
+            (
+                "bc7 2048x2048",
+                Dimension::Tex2d,
+                [2048, 2048, 1],
+                1,
+                0,
+                16,
+                4,
+            ),
+            (
+                "bc7 4096x4096",
+                Dimension::Tex2d,
+                [4096, 4096, 1],
+                1,
+                0,
+                16,
+                4,
+            ),
+        ]);
+    }
+
+    /// Name, dimension, size in texels, mips, the mip copied, bytes per
+    /// element, texels per element side.
+    type WalkCase = (&'static str, Dimension, [u32; 3], u32, u32, u32, u32);
+
+    fn texture_walk_bench(cases: &[WalkCase]) {
+        use std::hint::black_box;
+        use std::time::Instant;
+        /// Bytes one hot trial copies.
+        const HOT_BYTES: usize = 64 << 20;
+        /// Tiled bytes one cold trial cycles through.
+        const COLD_BYTES: usize = 192 << 20;
+        /// Below this a detile stays on the calling thread.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+
+        fn median(mut f: impl FnMut(), trials: usize) -> f64 {
+            let mut nanos = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let start = Instant::now();
+                f();
+                nanos.push(start.elapsed().as_secs_f64() * 1e9);
+            }
+            nanos.sort_by(f64::total_cmp);
+            nanos[trials / 2]
+        }
+        let gbs = |bytes: usize, call_ns: f64| bytes as f64 / call_ns;
+
+        println!(
+            "{:<19} | {:>5} | {:>6} | {:>9} | {:>9} | {:>9}",
+            "case", "MiB", "dir", "hot GB/s", "hot ns", "cold GB/s"
+        );
+        for &(name, dimension, [w, h, d], mips, mip, bpe, blk) in cases {
+            let d = desc(dimension, [w, h, d], mips, bpe, blk, Swizzle::SW_64KB_S);
+            verify_layout(d, 0);
+            let layout = Layout::new(&d).unwrap();
+            let m = &layout.mips[mip as usize];
+            let row_pitch = (m.width as usize * bpe as usize).next_multiple_of(256);
+            let depth_pitch = row_pitch * m.height as usize;
+            let linear_len = depth_pitch * m.depth as usize;
+            let held = layout.size as usize + linear_len;
+            let cold_copies = if held < PARALLEL_MIN_BYTES {
+                (COLD_BYTES / held).max(1)
+            } else {
+                0
+            };
+
+            let mut tiled = vec![0u8; layout.size as usize];
+            fill_pattern(&mut tiled, 7);
+            let mut tiled_back = vec![0u8; layout.size as usize];
+            let mut linear = vec![0u8; linear_len];
+            let iters = (HOT_BYTES / linear_len).max(1);
+            let detile = |tiled: &[u8], linear: &mut [u8]| {
+                layout
+                    .detile(
+                        black_box(tiled),
+                        mip,
+                        0,
+                        black_box(linear),
+                        row_pitch,
+                        depth_pitch,
+                    )
+                    .unwrap();
+            };
+            let tile = |tiled: &mut [u8], linear: &[u8]| {
+                layout
+                    .tile(
+                        black_box(tiled),
+                        mip,
+                        0,
+                        black_box(linear),
+                        row_pitch,
+                        depth_pitch,
+                    )
+                    .unwrap();
+            };
+            let mut hot = |detiling: bool| {
+                median(
+                    || {
+                        for _ in 0..iters {
+                            if detiling {
+                                detile(&tiled, &mut linear);
+                                black_box(&linear);
+                            } else {
+                                tile(&mut tiled_back, &linear);
+                                black_box(&tiled_back);
+                            }
+                        }
+                    },
+                    15,
+                ) / iters as f64
+            };
+            let cold = |detiling: bool| {
+                if cold_copies == 0 {
+                    return 0.0;
+                }
+                let mut copies: Vec<(Vec<u8>, Vec<u8>)> = (0..cold_copies)
+                    .map(|i| {
+                        let mut t = vec![0u8; layout.size as usize];
+                        fill_pattern(&mut t, 11 + i as u64);
+                        (t, vec![0u8; linear_len])
+                    })
+                    .collect();
+                let per_call = median(
+                    || {
+                        for (t, l) in &mut copies {
+                            if detiling {
+                                detile(t, black_box(l));
+                                black_box(l.as_slice());
+                            } else {
+                                tile(black_box(t), l);
+                                black_box(t.as_slice());
+                            }
+                        }
+                    },
+                    7,
+                ) / cold_copies as f64;
+                gbs(linear_len, per_call)
+            };
+            for detiling in [true, false] {
+                let hot_ns = hot(detiling);
+                println!(
+                    "{:<19} | {:>5.1} | {:>6} | {:>9.2} | {:>9.0} | {:>9.2}{}",
+                    name,
+                    linear_len as f64 / f64::from(1u32 << 20),
+                    if detiling { "detile" } else { "tile" },
+                    gbs(linear_len, hot_ns),
+                    hot_ns,
+                    cold(detiling),
+                    if cold_copies == 0 {
+                        "  (no cold: >= 16 MiB)"
+                    } else {
+                        ""
+                    },
+                );
+            }
+        }
+    }
 }
