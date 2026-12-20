@@ -1975,6 +1975,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
         let mut ran = false;
+        // The legacy state the title states a resource in, after its description.
+        let stated = |offset: usize| {
+            crate::ffx::legacy_state(read(desc, offset + std::mem::offset_of!(crate::ffx::Resource, state)))
+        };
         crate::list::with_state(title_list, |list, state| {
             ran = true;
             let asked = crate::xess::Dispatch {
@@ -1982,7 +1986,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 depth,
                 vectors,
                 exposure,
+                exposure_state: stated(0xA8),
                 output: out,
+                output_state: stated(0x138),
                 jitter,
                 vectors_scale: scale,
                 render,

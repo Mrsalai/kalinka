@@ -18,6 +18,12 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "nvngx_dlssnr.dll",
         ),
         (
+            "amd-nr",
+            "nr",
+            "pinned",
+            "vodka_nr.dll dlssnr_extract_model.exe licenses/DLSSNR-AMD.txt",
+        ),
+        (
             "dlss-int8",
             "dlss-int8",
             "pinned",
@@ -112,6 +118,17 @@ fn nr_packages_are_explicit_only_and_pin_distinct_members() {
         let fixture = NamedTempFile::new_in(&dir).unwrap();
         commit(&dir, vec![(&package.members[0], fixture)], None).unwrap();
     }
+    let amd = lookup("amd-nr").unwrap();
+    assert!(
+        !amd.is_nr() && amd.tree() == Some("nr/"),
+        "a folder of its own, installed whole"
+    );
+    assert!(!bulk_packages().any(|p| p.id == amd.id));
+    assert!(
+        amd.members
+            .iter()
+            .all(|member| member.in_archive == format!("nr/{}", member.name))
+    );
     let int8 = lookup("dlss-int8").unwrap();
     assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
     assert_eq!(int8.members[0].size_limit(), MAX_MEMBER);

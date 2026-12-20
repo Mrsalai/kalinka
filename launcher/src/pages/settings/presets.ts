@@ -30,6 +30,8 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
     { enabled: isNvidiaGpu() && !state.config.linux && settingValue('neural_rendering') === 'on',
       id: state.hardware?.arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat', label: t('Neural Rendering') },
+    { enabled: ['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '') && !state.config.linux && settingValue('neural_rendering') === 'on',
+      id: 'amd-nr', label: t('Neural Rendering') },
     { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },

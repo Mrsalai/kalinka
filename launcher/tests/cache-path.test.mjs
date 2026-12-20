@@ -36,7 +36,7 @@ function fixture() {
     drawSettingsTabContent() { button.isConnected = false },
     updateChrome() {}, setNotice(message) { state.notice = message },
     started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {},
-    setPlayWhenDone() {}, resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
+    setPlayWhenDone() {}, resetLiveMetrics() {}, confirmAmdNeuralRendering: async () => true, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
     cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },
     open: () => state.pick,

@@ -230,8 +230,8 @@ options! {
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
-            "DLSS 5 lighting for RTX GPUs. Needs Windows and an upscaler. Uses a lot of GPU power and VRAM. \
-             Download the runtimes on the launcher's System page first."),
+            "DLSS 5 lighting for RTX, and RX 7000/9000 after FSR or XeSS. Needs Windows and an upscaler. \
+             Uses a lot of GPU power and VRAM. Get the runtimes on the launcher's System page first."),
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),

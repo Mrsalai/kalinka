@@ -1,6 +1,7 @@
 import type { DiagnosticStatus } from './api/diagnostics'
 import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
+import type { AmdNrFiles } from './runtimePlan'
 import { ShaderStats } from './shaderStats'
 import {
   type Bindings,
@@ -58,6 +59,8 @@ class LauncherState {
   updateProgress: UpdateProgress | undefined
   dismissedVersion = ''
   packages: Package[] = []
+  /** The AMD neural rendering library and model (`amd_nr_status`), on AMD cards only. */
+  amdNrStatus: AmdNrFiles | undefined
   runtimesChecked = false
   runtimeRequest = 0
   settingsRequest = 0
