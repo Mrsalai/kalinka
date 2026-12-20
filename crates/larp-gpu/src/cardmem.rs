@@ -614,6 +614,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
+        heaps_held_by_kept = crate::texheap::kept_summary(),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,

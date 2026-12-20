@@ -59,6 +59,8 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, pools: *mut [u64; 2]);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
+    fn larp_d3d12ma_keep_heaps(on: i32, cap_bytes: u64, min_ms: u64);
+    fn larp_d3d12ma_kept(held: *mut u64, bytes: *mut u64, ever: *mut u64, given_back: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
@@ -117,6 +119,27 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     }
 }
 
+/// Whether the last texture of a heap is kept (`LARP_TEXHEAP_KEEP`, on
+/// unless `0`), and if so the kept bytes' cap in MiB (`LARP_TEXHEAP_KEEP_MB`,
+/// default 256) and the seconds a kept piece is held at least (120). The card
+/// faulted reading a released heap 5-9 s after its last texture went.
+fn keep_settings(keep: Option<&str>, cap_mb: Option<&str>) -> Option<(u64, u64)> {
+    if keep.is_some_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let cap = cap_mb.and_then(|v| v.trim().parse().ok()).unwrap_or(256);
+    Some((cap, 120))
+}
+
+/// The kept pieces (see [`keep_settings`]), for the card memory summary:
+/// held now and their MiB, ever kept, and given back.
+pub(crate) fn kept_summary() -> String {
+    let [mut held, mut bytes, mut ever, mut back] = [0u64; 4];
+    // SAFETY: four counters written under the shim's lock.
+    unsafe { larp_d3d12ma_kept(&mut held, &mut bytes, &mut ever, &mut back) };
+    format!("{held} ({} MiB), {ever} kept, {back} given back", bytes >> 20)
+}
+
 /// The heap size of the pools now: the allocator's base block
 /// (`Allocator::block`), or the default before the first texture.
 /// (`crate::mips` `compact` sizes the stranded space by it.)
@@ -158,6 +181,23 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
+            let keep = keep_settings(
+                std::env::var("LARP_TEXHEAP_KEEP").ok().as_deref(),
+                std::env::var("LARP_TEXHEAP_KEEP_MB").ok().as_deref(),
+            );
+            if let Some((cap_mb, min_s)) = keep {
+                // SAFETY: plain settings of the shim's, set before any texture is placed.
+                unsafe { larp_d3d12ma_keep_heaps(1, cap_mb << 20, min_s * 1000) };
+                tracing::info!(
+                    cap_mb,
+                    min_s,
+                    "placed textures: the last texture of a heap is kept, so the heap is not released while \
+                     the GPU may still read it; kept pieces past the cap are given back oldest first after \
+                     min_s (LARP_TEXHEAP_KEEP=0 turns this off)"
+                );
+            } else {
+                tracing::info!("placed textures: heaps are released with their last texture (LARP_TEXHEAP_KEEP=0)");
+            }
             match made {
                 Ok(allocator) => {
                     tracing::info!(
@@ -578,6 +618,14 @@ mod tests {
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
         assert!(!compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || false));
         assert!(compaction_wanted_with(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, || true));
+    }
+
+    #[test]
+    fn heaps_are_kept_unless_turned_off() {
+        assert_eq!(keep_settings(None, None), Some((256, 120)));
+        assert_eq!(keep_settings(Some("1"), Some("64")), Some((64, 120)));
+        assert_eq!(keep_settings(Some(" 0 "), None), None);
+        assert_eq!(keep_settings(None, Some("lots")), Some((256, 120)));
     }
 
     #[test]
