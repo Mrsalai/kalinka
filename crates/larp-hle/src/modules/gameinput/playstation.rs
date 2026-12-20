@@ -454,6 +454,44 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
     }
 }
 
+// A failed release needs one more report even if the title stays idle.
+// Keep this per pad and per side. Only fresh transitions can arm a retry.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ReleaseRetry {
+    left: bool,
+    right: bool,
+}
+
+#[cfg(any(windows, test))]
+impl ReleaseRetry {
+    fn pending(&self) -> bool {
+        self.left || self.right
+    }
+
+    fn prepare(&mut self, fresh: Triggers) -> Triggers {
+        let pending = std::mem::take(self);
+        let merge = |effect: Trigger, retry| {
+            if retry && effect[0] == 0 {
+                effect_off()
+            } else {
+                effect
+            }
+        };
+        Triggers {
+            left: merge(fresh.left, pending.left),
+            right: merge(fresh.right, pending.right),
+        }
+    }
+
+    fn failed(&mut self, previous: Triggers, fresh: Triggers) {
+        let released =
+            |prev: Trigger, next: Trigger| prev[0] != 0 && prev[0] != 0x05 && next[0] == 0x05;
+        self.left = released(previous.left, fresh.left);
+        self.right = released(previous.right, fresh.right);
+    }
+}
+
 /// The title's trigger levels from `SetRumble` (`params[2]`, `params[3]`).
 pub(super) fn set_levels(feedback: super::Feedback, left: f32, right: f32) {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) {
@@ -1757,6 +1795,7 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        let mut retry = super::ReleaseRetry::default();
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1771,13 +1810,16 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if (wanted != sent
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || retry.pending())
                 && reports.output > 0
                 && !wrote.is_null()
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let fresh = resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let outgoing_triggers = retry.prepare(fresh);
                 sent = wanted;
-                sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
@@ -1788,8 +1830,12 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                let ok = write(handle, wrote, &report);
+                if !ok && kind == Sony::DualSense {
+                    retry.failed(sent_triggers, fresh);
+                }
+                sent_triggers = wanted_triggers;
+                if !ok && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -2459,6 +2505,57 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn failed_release_retries_once_and_preserves_the_other_trigger() {
+        let mut retry = super::ReleaseRetry::default();
+        let active = Triggers {
+            left: [0x21; 11],
+            right: [0x26; 11],
+        };
+        let wanted = Triggers {
+            left: [0; 11],
+            ..active
+        };
+        let fresh = resolve_trigger_transition(active, wanted);
+        assert_eq!(retry.prepare(fresh).left, effect_off());
+        assert!(!retry.pending());
+        retry.failed(active, fresh);
+        assert!(retry.pending());
+        let unchanged = resolve_trigger_transition(wanted, wanted);
+        assert_eq!(unchanged.left, [0; 11]);
+        let resent = retry.prepare(unchanged);
+        assert_eq!(resent.left, effect_off());
+        assert_eq!(resent.right, active.right);
+        retry.failed(wanted, unchanged);
+        assert!(!retry.pending());
+    }
+
+    #[test]
+    fn new_trigger_effect_wins_over_pending_release() {
+        let mut retry = super::ReleaseRetry::default();
+        let active = Triggers {
+            left: [0x21; 11],
+            right: [0x26; 11],
+        };
+        retry.failed(
+            active,
+            resolve_trigger_transition(active, Triggers::default()),
+        );
+        assert_eq!(retry.prepare(active), active);
+        assert!(!retry.pending());
+        // An explicit off request can persist across reads. Never re-arm it.
+        let off = Triggers {
+            left: effect_off(),
+            right: effect_off(),
+        };
+        retry.failed(active, off);
+        assert_eq!(retry.prepare(off), off);
+        retry.failed(off, off);
+        assert!(!retry.pending());
+        retry.failed(Triggers::default(), active);
+        assert!(!retry.pending());
     }
 
     #[test]
