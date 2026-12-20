@@ -79,6 +79,144 @@ fn seqlock_rejects_a_sample_taken_before_a_landing_or_upload() {
     );
 }
 
+#[cfg(test)]
+fn upload_fixture(bytes: &[u8]) -> Arc<Readback> {
+    let start = bytes.as_ptr() as usize;
+    created(start, bytes.len(), true);
+    at(start).unwrap()
+}
+
+#[test]
+fn upload_retries_a_landing_and_publishes_only_the_settled_bytes() {
+    let bytes = [2; 16];
+    let rb = upload_fixture(&bytes);
+    let mut out = [0; 16];
+    let mut reads = 0;
+    assert!(rb.snapshot_upload(&mut out, |dst| {
+        reads += 1;
+        dst.fill(reads);
+        if reads == 1 {
+            // Model a landing between sampling and publishing the hash.
+            rb.begin_land();
+            rb.finish_land(None);
+        }
+    }));
+    assert_eq!(out, bytes);
+    let hash = *blake3::hash(&out).as_bytes();
+    assert_eq!(rb.compare_seqlocked(|| Some(hash)), Compared::Equal(hash, 4));
+    assert!(!rb.needs_upload(|| Some(hash)));
+    assert!(released(rb.start));
+}
+
+#[test]
+fn concurrent_landings_retry_uploads_and_publish_whole_generations() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const ROUNDS: u8 = 64;
+    const WAIT: Duration = Duration::from_secs(5);
+    let bytes = Arc::new(Mutex::new([0u8; 4096]));
+    let rb = upload_fixture(&*bytes.lock().unwrap());
+    let (start, round) = channel();
+    let (sampled, first_sample) = channel();
+    let (started, landing) = channel();
+    let (done, checked) = channel();
+
+    let writer = std::thread::spawn({
+        let (rb, bytes) = (rb.clone(), bytes.clone());
+        move || {
+            for generation in 1..=ROUNDS {
+                first_sample.recv_timeout(WAIT).unwrap();
+                let alive = rb.lock_alive();
+                assert!(*alive);
+                rb.begin_land();
+                // Lock the halves separately so the fixture itself cannot
+                // guarantee a coherent read across the two writes.
+                bytes.lock().unwrap()[..2048].fill(generation);
+                started.send(()).unwrap();
+                bytes.lock().unwrap()[2048..].fill(generation);
+                rb.finish_land(None);
+                drop(alive);
+            }
+        }
+    });
+    let reader = std::thread::spawn({
+        let (rb, bytes) = (rb.clone(), bytes.clone());
+        move || {
+            let mut out = [0; 4096];
+            for generation in 1..=ROUNDS {
+                round.recv_timeout(WAIT).unwrap();
+                for expected_reads in [2, 1] {
+                    let mut reads = 0;
+                    assert!(rb.snapshot_upload(&mut out, |dst| {
+                        dst.copy_from_slice(&*bytes.lock().unwrap());
+                        reads += 1;
+                        if reads == 1 && expected_reads == 2 {
+                            sampled.send(()).unwrap();
+                        }
+                    }));
+                    assert_eq!(reads, expected_reads);
+                    assert!(out.iter().all(|&b| b == generation));
+                    assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(&out).as_bytes()));
+                }
+                // One landing and two successful uploads, no stale publication.
+                assert_eq!(rb.seq.load(Relaxed), 6 * u64::from(generation));
+                done.send(()).unwrap();
+            }
+        }
+    });
+
+    for _ in 0..ROUNDS {
+        // Delay publication until the writer has invalidated the first
+        // sample. Neither worker needs to reverse the alive -> hash order.
+        let gate = rb.hash.lock().unwrap();
+        start.send(()).unwrap();
+        landing.recv_timeout(WAIT).unwrap();
+        drop(gate);
+        checked.recv_timeout(WAIT).unwrap();
+    }
+    writer.join().unwrap();
+    reader.join().unwrap();
+    assert!(released(rb.start));
+}
+
+#[test]
+fn exhausted_upload_retries_serialize_the_last_copy_and_force_one_resend() {
+    let bytes = [3; 16];
+    let rb = upload_fixture(&bytes);
+    let mut out = [0; 16];
+    let mut reads = 0;
+    assert!(rb.snapshot_upload(&mut out, |dst| {
+        reads += 1;
+        if reads <= Readback::TRIES {
+            dst.fill(1);
+            rb.begin_land();
+            rb.finish_land(None);
+        } else {
+            assert!(rb.alive.try_lock().is_err());
+            dst.copy_from_slice(&bytes);
+        }
+    }));
+    assert_eq!(reads, Readback::TRIES + 1);
+    assert_eq!(out, bytes);
+    let hash = *blake3::hash(&out).as_bytes();
+    assert!(rb.needs_upload(|| panic!("forced close must skip comparison")));
+    assert!(!rb.needs_upload(|| Some(hash)));
+    assert!(rb.needs_upload(|| Some([0; 32])));
+    assert!(released(rb.start));
+}
+
+#[test]
+fn released_readback_never_samples_a_reused_address() {
+    let bytes = [7; 16];
+    let rb = upload_fixture(&bytes);
+    assert!(released(rb.start));
+    let before = rb.seq.load(Relaxed);
+    assert!(!rb.snapshot_upload(&mut [0; 16], |_| panic!("read after release")));
+    assert_eq!(rb.seq.load(Relaxed), before);
+    assert!(!rb.resend.load(Relaxed));
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -112,6 +250,8 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// Retry exhaustion forces one refresh at the next close.
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -196,6 +336,60 @@ impl Readback {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(hash);
         self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    const TRIES: usize = 70;
+
+    /// Protect the source address against release and landing during the copy.
+    /// Hash the private bytes outside the lifetime lock on the common path.
+    /// Retry if a landing or upload intervened before publication.
+    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) -> bool {
+        for attempt in 0..Self::TRIES {
+            if let Ok(alive) = self.alive.try_lock() {
+                if !*alive {
+                    return false;
+                }
+                let seq = self.seq.load(Ordering::Acquire);
+                if seq.is_multiple_of(2) {
+                    read(out);
+                    drop(alive);
+                    let hash = *blake3::hash(out).as_bytes();
+                    let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.seq.load(Ordering::Acquire) == seq {
+                        *slot = Some(hash);
+                        self.seq.fetch_add(2, Ordering::Release);
+                        return true;
+                    }
+                }
+            }
+            if attempt < 4 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        // As in land(), take alive before hash. Never wait for alive with
+        // hash held. Keep release and new landings out through publication.
+        let alive = self.lock_alive();
+        if !*alive {
+            return false;
+        }
+        read(out);
+        self.finish_upload(*blake3::hash(out).as_bytes());
+        self.resend.store(true, Ordering::Release);
+        true
+    }
+
+    fn needs_upload(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> bool {
+        if self.resend.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        match self.compare_seqlocked(sample) {
+            Compared::NotJudged => add(CLOSE_NOT_JUDGED, 1),
+            Compared::Equal(_, _) => add(CLOSE_UNCHANGED, 1),
+            Compared::Different { .. } => return true,
+        }
+        false
     }
 
     /// Evaluates `sample()` under the `seq` seqlock and compares it against
@@ -341,6 +535,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -649,10 +844,13 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+/// Copy a live readback and publish the hash of exactly the bytes to send.
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) -> bool {
+    rb.snapshot_upload(out, |buf| {
+        if !crate::host::read_title(rb.start as *const u8, buf) {
+            buf.fill(0);
+        }
+    })
 }
 
 // ----- The title's locks -----
@@ -709,16 +907,8 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
-            add(CLOSE_NOT_JUDGED, 1);
-            return;
-        }
-        Compared::Equal(_, _) => {
-            add(CLOSE_UNCHANGED, 1);
-            return;
-        }
-        Compared::Different { .. } => {}
+    if !rb.needs_upload(|| title_hash(rb)) {
+        return;
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);

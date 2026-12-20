@@ -4966,11 +4966,13 @@ fn owned_upload_held(
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+                if !crate::copyback::readbacks::upload_snapshot(rb, &mut beside) {
+                    // Cancel the cut without assigning it a submission.
+                    sends.staging.taken(arena, 0);
+                    drop(sends);
+                    return;
                 }
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
