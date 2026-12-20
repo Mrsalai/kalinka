@@ -10673,7 +10673,9 @@ impl Host {
                 if send.own_buffer() {
                     retire(send.upload);
                 }
-                retire(send.copy);
+                if send.owns_piece {
+                    retire(send.copy);
+                }
             }
         }
         self.readback_up_send(number, owned, coalesce);
@@ -10750,7 +10752,9 @@ impl Host {
             if send.own_buffer() {
                 retire(send.upload);
             }
-            held.push(send.copy);
+            if send.owns_piece {
+                held.push(send.copy);
+            }
         }
         keep_small(number, (lease, list), held);
     }

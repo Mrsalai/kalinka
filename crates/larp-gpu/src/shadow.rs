@@ -4779,12 +4779,16 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// True on single-run sends and on the first sub-range send (`run 0`) of a
+    /// multi-run striped cut sharing one staging piece; guards `staging.taken`
+    /// and `copy` / dedicated `upload` retirement so each cut is accounted once.
+    pub(crate) owns_piece: bool,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.owns_piece && self.arena.is_none()
     }
 }
 
@@ -4869,7 +4873,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: striped 4 KiB dirty-tracked close/open-use upload
     // (skips unchanged stripes, writes free stripes in place, and queues only
     // busy dirty sub-ranges); falls back to whole-object direct/queued when
-    // `LARP_OBJECT_STRIPED=0`.
+    // `LARP_OBJECT_STRIPED` is disabled (default).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() {
         if objdirect::close_striped(&shadow) {
             return;
@@ -5003,7 +5007,7 @@ fn owned_upload_held(
     // A close transfers its lookup reference to the queue. Only first use
     // needs another reference because lookup also returns the copy.
     objdirect::queued(&shadow, 0, len);
-    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, at: 0, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, at: 0, len, arena, owns_piece: true });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5023,7 +5027,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
-        s.staging.taken(send.arena, number);
+        if send.owns_piece {
+            s.staging.taken(send.arena, number);
+        }
         objdirect::taken(&send.copy, send.at, send.len, number);
     }
     sends

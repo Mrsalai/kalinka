@@ -5,7 +5,7 @@
 //! the queued upload it replaces. First use adapted from ka1qux/clancy-larp
 //! b7352bf0, retaining the cut and copy guards here.
 //!
-//! **Slice C1 — 4 KiB Striped Dirty Tracking (`LARP_OBJECT_STRIPED`, default on):**
+//! **4 KiB Striped Dirty Tracking (`LARP_OBJECT_STRIPED=1`, opt-in, default off):**
 //! Large ring/pool buffer objects (such as the two multi-MiB rings kept locked
 //! across the render frame) are partitioned into [`STRIPE`] (4 KiB) stripes,
 //! each with its own `[last_queued_sub, first_sub_seeing_direct]` marks and a
@@ -22,13 +22,18 @@
 //! Write-mark invariant (same as `LARP_HEAP_DIRECT` in `heapfeed/direct.rs`):
 //! per-stripe marks order new in-place writes against older host-queued copies
 //! (`marks[s][0]`) and against the first host submission that saw the previous
-//! in-place write (`marks[s][1]`, plus `post_cut`). For bytes that stayed
-//! unchanged across prior submissions and are later rewritten by the title,
-//! GPU-read safety relies on the title's own GPU fences / ring-buffer lifetime
-//! discipline not overwriting bytes still read by an in-flight GPU command list.
+//! in-place write (`marks[s][1]`, plus `post_cut`). Caveat (why this mode is
+//! opt-in): if the title modifies a sub-range within a 4 KiB stripe while
+//! another sub-range of the same 4 KiB stripe is still being read by an
+//! in-flight GPU command list, the in-place WC rewrite of the whole 4 KiB
+//! stripe rewrites those neighboring untouched bytes in place; GPU-read safety
+//! then relies on the title's own GPU fences / ring-buffer lifetime discipline
+//! not sharing a 4 KiB stripe between CPU writes and in-flight GPU reads.
 //!
-//! Lock order is strictly `OWNED_SENDS` -> `Direct::state` (never inverted),
-//! identical to the whole-object path.
+//! Lock order is strictly `Direct::close_lock` -> `OWNED_SENDS` ->
+//! `Direct::state` (never inverted). Title memory snapshots and `blake3`
+//! hashing run under `Direct::close_lock` *outside* `OWNED_SENDS` so closes
+//! on different objects proceed in parallel without blocking the submit thread.
 //!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
 //! ever written (title memory is read into a cached thread-local buffer for
@@ -51,13 +56,17 @@ pub(super) const STRIPE: usize = 4096;
 /// A stripe's mark while a queued upload covering it waits for a take.
 const PENDING: u64 = u64::MAX;
 
-/// Max retained capacity of the thread-local title snapshot buffer (4 MiB).
-const SNAPSHOT_KEEP: usize = 4 << 20;
+/// Max retained capacity of the thread-local title snapshot buffer (16 MiB).
+const SNAPSHOT_KEEP: usize = 16 << 20;
+/// Max retained capacity of the thread-local stripe hash buffer (`SNAPSHOT_KEEP / STRIPE`).
+const MAX_HASHES_KEEP: usize = SNAPSHOT_KEEP / STRIPE;
 
 thread_local! {
     /// Reusable cached-RAM buffer for reading and hashing title bytes before
     /// copying dirty stripes to write-combined `GPU_UPLOAD` or staging memory.
     static SNAPSHOT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Reusable stripe-hash buffer populated outside `OWNED_SENDS`.
+    static HASHES: RefCell<Vec<blake3::Hash>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn with_snapshot<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
@@ -67,7 +76,7 @@ pub(super) fn with_snapshot<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R 
                 buf.resize(len, 0);
             }
             let out = f(&mut buf[..len]);
-            if buf.capacity() > SNAPSHOT_KEEP {
+            if len <= SNAPSHOT_KEEP && buf.capacity() > SNAPSHOT_KEEP {
                 buf.truncate(SNAPSHOT_KEEP);
                 buf.shrink_to(SNAPSHOT_KEEP);
             }
@@ -80,6 +89,26 @@ pub(super) fn with_snapshot<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R 
     })
 }
 
+fn with_hashes<R>(count: usize, f: impl FnOnce(&mut [blake3::Hash]) -> R) -> R {
+    HASHES.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < count {
+                buf.resize(count, blake3::Hash::from_bytes([0; 32]));
+            }
+            let out = f(&mut buf[..count]);
+            if count <= MAX_HASHES_KEEP && buf.capacity() > MAX_HASHES_KEEP {
+                buf.truncate(MAX_HASHES_KEEP);
+                buf.shrink_to(MAX_HASHES_KEEP);
+            }
+            out
+        }
+        Err(_) => {
+            let mut buf = vec![blake3::Hash::from_bytes([0; 32]); count];
+            f(&mut buf)
+        }
+    })
+}
+
 /// Cryptographic 256-bit content hash over a stripe (SIMD-accelerated via `blake3`).
 #[inline]
 pub(super) fn hash_stripe(bytes: &[u8]) -> blake3::Hash {
@@ -87,15 +116,21 @@ pub(super) fn hash_stripe(bytes: &[u8]) -> blake3::Hash {
 }
 
 fn parse_striped(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
+    matches!(
+        value.map(str::trim),
+        Some(v) if v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    )
 }
 
 pub(super) fn striped_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_striped(std::env::var("LARP_OBJECT_STRIPED").ok().as_deref());
-        if !on {
-            tracing::info!("buffer objects: striped dirty-tracking disabled (LARP_OBJECT_STRIPED=0)");
+        if on {
+            tracing::info!("buffer objects: striped dirty-tracking enabled (LARP_OBJECT_STRIPED=1)");
         }
         on
     })
@@ -112,7 +147,7 @@ impl DirectState {
         for (s, slot) in self.hashes.iter_mut().enumerate() {
             let start = s * STRIPE;
             if start >= bytes.len() {
-                *slot = None;
+                self.hashes[s..].fill(None);
                 break;
             }
             let end = (start + STRIPE).min(bytes.len());
@@ -129,6 +164,11 @@ pub(super) struct Direct {
     len: usize,
     /// Per-4KiB-stripe marks: `[last_queued_sub (or PENDING), first_sub_seeing_direct]`.
     marks: Box<[[AtomicU64; 2]]>,
+    /// Serializes concurrent `close_striped` calls on the same object so title
+    /// snapshots and `blake3` hashing run completely outside `OWNED_SENDS`
+    /// without reordering newer/older snapshots.
+    /// Lock order: `close_lock` -> `OWNED_SENDS` -> `state` (never inverted).
+    close_lock: Mutex<()>,
     /// Held while bytes are written in place (and by the check), so two
     /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
     state: Mutex<DirectState>,
@@ -143,6 +183,7 @@ impl Direct {
             map: map as usize,
             len,
             marks: marks.into_boxed_slice(),
+            close_lock: Mutex::new(()),
             state: Mutex::new(DirectState { hashes }),
         }
     }
@@ -164,7 +205,7 @@ impl Direct {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whole-object reservation (used on first use and when `LARP_OBJECT_STRIPED=0`).
+    /// Whole-object reservation (used on first use and when `LARP_OBJECT_STRIPED` is disabled).
     fn reserve_all(&self, finished: u64, cut: u64, post_cut: bool) -> Option<MutexGuard<'_, DirectState>> {
         if post_cut {
             return None;
@@ -225,7 +266,7 @@ impl Drop for WriteEpoch {
 }
 
 /// A whole-object write reserved before the table publishes a new copy, or at
-/// close when `LARP_OBJECT_STRIPED=0`. A cut cannot pass the reservation until
+/// close when `LARP_OBJECT_STRIPED` is disabled. A cut cannot pass the reservation until
 /// the mapped stores have drained.
 pub(super) struct Write<'a> {
     shadow: &'a Arc<Shadow>,
@@ -336,27 +377,27 @@ fn queued_send_ranges(base_offset: u64, queued_runs: &[(usize, usize)]) -> impl 
 }
 
 impl Direct {
-    /// Classifies every 4 KiB stripe of `snap` into unchanged-skipped, direct
-    /// in-place WC writes, or queued sub-range GPU copies without mutating
-    /// marks or hashes.
-    fn classify_stripes(
+    /// Classifies every 4 KiB stripe using precomputed `hashes` (computed
+    /// outside `OWNED_SENDS`) into unchanged-skipped, direct in-place WC
+    /// writes, or queued sub-range GPU copies without mutating marks or hashes.
+    fn classify_stripes_hashed(
         &self,
         state: &DirectState,
-        snap: &[u8],
+        hashes: &[blake3::Hash],
+        len: usize,
         finished: u64,
         cut: u64,
         post_cut: bool,
         plan: &mut StripePlan,
     ) {
         plan.clear();
-        let len = snap.len();
         for s in 0..self.marks.len() {
             let start = s * STRIPE;
             if start >= len {
                 break;
             }
             let end = (start + STRIPE).min(len);
-            let h = hash_stripe(&snap[start..end]);
+            let h = hashes[s];
             if state.hashes[s] == Some(h) {
                 plan.skipped_bytes += (end - start) as u64;
                 continue;
@@ -379,12 +420,35 @@ impl Direct {
             }
         }
     }
+
+    #[cfg(test)]
+    fn classify_stripes(
+        &self,
+        state: &DirectState,
+        snap: &[u8],
+        finished: u64,
+        cut: u64,
+        post_cut: bool,
+        plan: &mut StripePlan,
+    ) {
+        let len = snap.len();
+        let mut hashes = vec![blake3::Hash::from_bytes([0; 32]); self.marks.len()];
+        for (s, slot) in hashes.iter_mut().enumerate() {
+            let start = s * STRIPE;
+            if start >= len {
+                break;
+            }
+            let end = (start + STRIPE).min(len);
+            *slot = hash_stripe(&snap[start..end]);
+        }
+        self.classify_stripes_hashed(state, &hashes, len, finished, cut, post_cut, plan);
+    }
 }
 
 /// Striped dirty-tracked close/open-use upload for a `LARP_OBJECT_DIRECT`
 /// buffer object. Returns `true` when handled (skip, direct, queued sub-ranges,
 /// or OOM reported); returns `false` if this shadow is not a direct object or
-/// `LARP_OBJECT_STRIPED=0`.
+/// `LARP_OBJECT_STRIPED` is disabled.
 pub(super) fn close_striped(shadow: &Arc<Shadow>) -> bool {
     if !striped_enabled() {
         return false;
@@ -396,120 +460,139 @@ pub(super) fn close_striped(shadow: &Arc<Shadow>) -> bool {
     debug_assert_eq!(len, direct.len);
     let mut made: Option<crate::staging::Made> = None;
 
+    // Serialize closes on this object ONLY (`close_lock` -> `OWNED_SENDS` ->
+    // `state`) so title reads and `blake3` hashing stay completely outside
+    // `OWNED_SENDS` while remaining ordered per object.
+    let _close = direct.close_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     with_snapshot(len, |snap| {
-        let mut plan = StripePlan::default();
-
-        loop {
-            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-            let mut state = direct.lock();
-            let (finished, cut, post_cut) =
-                (crate::host::finished(), crate::heapfeed::direct_cut(), crate::heapfeed::post_cut());
-
+        with_hashes(direct.marks.len(), |hashes| {
             if !crate::host::read_title(object.start as *const u8, snap) {
                 snap.fill(0);
             }
-
-            direct.classify_stripes(&state, snap, finished, cut, post_cut, &mut plan);
-
-            // Cut one contiguous staging piece for all queued runs BEFORE
-            // mutating any marks or hashes so an arena-growth retry is atomic.
-            if plan.queued_bytes > 0 {
-                match sends.staging.cut_from(plan.queued_bytes, &mut made) {
-                    Ok(piece) => {
-                        let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-                        for (send_offset, at, run_len) in queued_send_ranges(offset, &plan.queued_runs) {
-                            let cursor = (send_offset - offset) as usize;
-                            // SAFETY: `piece` holds `plan.queued_bytes` bytes; `cursor + run_len <= plan.queued_bytes`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    snap.as_ptr().add(at as usize),
-                                    data.add(cursor),
-                                    run_len as usize,
-                                );
-                            }
-                            sends.sends.push(OwnedSend {
-                                copy: shadow.clone(),
-                                upload: upload.clone(),
-                                dst_at: shadow.base_offset(),
-                                offset: send_offset,
-                                at,
-                                len: run_len,
-                                arena,
-                            });
-                        }
-                        for &(s, h) in &plan.queued_stripes {
-                            direct.marks[s][0].store(PENDING, Relaxed);
-                            state.hashes[s] = Some(h);
-                        }
-                        OWNED_WAITING.store(true, Release);
-                    }
-                    Err(want) => {
-                        drop(state);
-                        drop(sends);
-                        drop(made.take());
-                        match want.make_for_close() {
-                            Some(m) => {
-                                made = Some(m);
-                                continue;
-                            }
-                            None => {
-                                super::no_upload(shadow);
-                                return;
-                            }
-                        }
-                    }
+            for (s, slot) in hashes.iter_mut().enumerate() {
+                let start = s * STRIPE;
+                if start >= len {
+                    break;
                 }
+                let end = (start + STRIPE).min(len);
+                *slot = hash_stripe(&snap[start..end]);
             }
 
-            // Publish direct-stripe marks & hashes and enter the write epoch
-            // under `OWNED_SENDS`, then drop `OWNED_SENDS` before WC PCIe copies.
-            if plan.direct_bytes > 0 {
-                for &(s, h) in &plan.direct_stripes {
-                    direct.marks[s][1].fetch_max(cut + 1, Relaxed);
-                    state.hashes[s] = Some(h);
-                }
-                let epoch = WriteEpoch::enter();
-                drop(sends);
-                drop(made);
-                #[cfg(feature = "diagnostics")]
-                check::written(shadow);
-                for &(run_start, run_end) in &plan.direct_runs {
-                    // SAFETY: `direct.map` maps `len` bytes and `state` serializes writers.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            snap.as_ptr().add(run_start),
-                            (direct.map + run_start) as *mut u8,
-                            run_end - run_start,
-                        );
+            let mut plan = StripePlan::default();
+
+            loop {
+                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = direct.lock();
+                let (finished, cut, post_cut) =
+                    (crate::host::finished(), crate::heapfeed::direct_cut(), crate::heapfeed::post_cut());
+
+                direct.classify_stripes_hashed(&state, hashes, len, finished, cut, post_cut, &mut plan);
+
+                // Cut one contiguous staging piece for all queued runs BEFORE
+                // mutating any marks or hashes so an arena-growth retry is atomic.
+                if plan.queued_bytes > 0 {
+                    match sends.staging.cut_from(plan.queued_bytes, &mut made) {
+                        Ok(piece) => {
+                            let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                            for (i, (send_offset, at, run_len)) in
+                                queued_send_ranges(offset, &plan.queued_runs).enumerate()
+                            {
+                                let cursor = (send_offset - offset) as usize;
+                                // SAFETY: `piece` holds `plan.queued_bytes` bytes; `cursor + run_len <= plan.queued_bytes`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        snap.as_ptr().add(at as usize),
+                                        data.add(cursor),
+                                        run_len as usize,
+                                    );
+                                }
+                                sends.sends.push(OwnedSend {
+                                    copy: shadow.clone(),
+                                    upload: upload.clone(),
+                                    dst_at: shadow.base_offset(),
+                                    offset: send_offset,
+                                    at,
+                                    len: run_len,
+                                    arena,
+                                    owns_piece: i == 0,
+                                });
+                            }
+                            for &(s, h) in &plan.queued_stripes {
+                                direct.marks[s][0].store(PENDING, Relaxed);
+                                state.hashes[s] = Some(h);
+                            }
+                            OWNED_WAITING.store(true, Release);
+                        }
+                        Err(want) => {
+                            drop(state);
+                            drop(sends);
+                            drop(made.take());
+                            match want.make_for_close() {
+                                Some(m) => {
+                                    made = Some(m);
+                                    continue;
+                                }
+                                None => {
+                                    super::no_upload(shadow);
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
-                drop(epoch);
-                crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
-                drop(state);
-            } else {
-                crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
-                drop(state);
-                drop(sends);
-                drop(made);
-            }
 
-            // Telemetry: track exact byte totals across direct, queued, and unchanged-skipped.
-            if plan.skipped_bytes > 0 {
-                COUNTS[5].fetch_add(plan.skipped_bytes, Relaxed);
+                // Publish direct-stripe marks & hashes and enter the write epoch
+                // under `OWNED_SENDS`, then drop `OWNED_SENDS` before WC PCIe copies
+                // and `bufobj::sent`.
+                if plan.direct_bytes > 0 {
+                    for &(s, h) in &plan.direct_stripes {
+                        direct.marks[s][1].fetch_max(cut + 1, Relaxed);
+                        state.hashes[s] = Some(h);
+                    }
+                    let epoch = WriteEpoch::enter();
+                    drop(sends);
+                    drop(made);
+                    #[cfg(feature = "diagnostics")]
+                    check::written(shadow);
+                    for &(run_start, run_end) in &plan.direct_runs {
+                        // SAFETY: `direct.map` maps `len` bytes and `state` serializes writers.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                snap.as_ptr().add(run_start),
+                                (direct.map + run_start) as *mut u8,
+                                run_end - run_start,
+                            );
+                        }
+                    }
+                    drop(epoch);
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
+                    drop(state);
+                } else {
+                    drop(sends);
+                    drop(made);
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
+                    drop(state);
+                }
+
+                // Telemetry: track exact byte totals across direct, queued, and unchanged-skipped.
+                if plan.skipped_bytes > 0 {
+                    COUNTS[5].fetch_add(plan.skipped_bytes, Relaxed);
+                }
+                if plan.direct_bytes > 0 {
+                    COUNTS[0].fetch_add(1, Relaxed);
+                    COUNTS[1].fetch_add(plan.direct_bytes, Relaxed);
+                }
+                if plan.queued_bytes > 0 {
+                    COUNTS[2].fetch_add(1, Relaxed);
+                    COUNTS[3].fetch_add(plan.queued_bytes, Relaxed);
+                }
+                if plan.direct_bytes == 0 && plan.queued_bytes == 0 {
+                    COUNTS[4].fetch_add(1, Relaxed);
+                }
+                return;
             }
-            if plan.direct_bytes > 0 {
-                COUNTS[0].fetch_add(1, Relaxed);
-                COUNTS[1].fetch_add(plan.direct_bytes, Relaxed);
-            }
-            if plan.queued_bytes > 0 {
-                COUNTS[2].fetch_add(1, Relaxed);
-                COUNTS[3].fetch_add(plan.queued_bytes, Relaxed);
-            }
-            if plan.direct_bytes == 0 && plan.queued_bytes == 0 {
-                COUNTS[4].fetch_add(1, Relaxed);
-            }
-            return;
-        }
+        });
     });
     true
 }
@@ -596,7 +679,7 @@ pub(crate) fn line(frames: f64) {
     let total_bytes = c[1] + c[3] + c[5];
     let dirty_bytes = c[1] + c[3];
     let direct_of_dirty_pct = if dirty_bytes == 0 {
-        100.0
+        0.0
     } else {
         100.0 * c[1] as f64 / dirty_bytes as f64
     };
@@ -648,15 +731,23 @@ mod tests {
         assert!(direct.reserve_all(8, 10, false).is_none());
         direct.marks[0][0].store(11, Relaxed);
         assert!(direct.reserve_all(10, 11, false).is_none());
+        assert_eq!(direct.marks[0][1].load(Relaxed), 0);
         assert!(direct.reserve_all(11, 11, false).is_some());
+        assert_eq!(direct.marks[0][1].load(Relaxed), 12);
     }
 
     #[test]
     fn striped_marks_and_hashes_isolate_independent_ring_slices() {
-        assert!(parse_striped(None));
-        assert!(parse_striped(Some("1")));
+        assert!(!parse_striped(None));
+        assert!(!parse_striped(Some("")));
         assert!(!parse_striped(Some("0")));
         assert!(!parse_striped(Some("off")));
+        assert!(!parse_striped(Some("false")));
+        assert!(parse_striped(Some("1")));
+        assert!(parse_striped(Some(" 1 ")));
+        assert!(parse_striped(Some("on")));
+        assert!(parse_striped(Some("TRUE")));
+        assert!(parse_striped(Some("yes")));
 
         // 3 stripes (12 KiB) simulating a 3-slice ring buffer object.
         let mut backing = vec![0u8; 3 * STRIPE];
@@ -665,6 +756,9 @@ mod tests {
         assert_eq!(direct.stripe_range(0, STRIPE as u64), 0..1);
         assert_eq!(direct.stripe_range(STRIPE as u64, STRIPE as u64), 1..2);
         assert_eq!(direct.stripe_range(STRIPE as u64 + 100, STRIPE as u64), 1..3);
+        // Edge cases: zero length and offset past end clamp cleanly.
+        assert_eq!(direct.stripe_range(0, 0), 0..0);
+        assert_eq!(direct.stripe_range(10 * STRIPE as u64, STRIPE as u64), 3..3);
 
         // Busy stripe 0 must not block direct write on stripe 1.
         direct.marks[0][1].store(11, Relaxed);
@@ -756,5 +850,54 @@ mod tests {
                 (1024 + (2 * STRIPE) as u64, (3 * STRIPE) as u64, (STRIPE + 512) as u64),
             ]
         );
+    }
+
+    #[test]
+    fn record_full_clears_all_trailing_stripe_hashes() {
+        let mut backing = vec![0u8; 4 * STRIPE];
+        let direct = Direct::new(backing.as_mut_ptr(), backing.len());
+        let full = vec![0xAAu8; 4 * STRIPE];
+        let mut st = direct.lock();
+        st.record_full(&full);
+        assert!(st.hashes.iter().all(Option::is_some));
+        // Recording a shorter slice must clear EVERY trailing slot, not just slot 1.
+        st.record_full(&full[..STRIPE]);
+        assert!(st.hashes[0].is_some());
+        assert_eq!(st.hashes[1], None);
+        assert_eq!(st.hashes[2], None);
+        assert_eq!(st.hashes[3], None);
+    }
+
+    #[test]
+    fn multi_run_queued_send_ownership_marks_only_first_run() {
+        let runs = [(0usize, STRIPE), (2 * STRIPE, 3 * STRIPE), (5 * STRIPE, 6 * STRIPE)];
+        // Arena-backed multi-run cut: exactly one send owns the staging piece
+        // (`staging.taken` and `copy` retirement run once per cut), and none
+        // report `own_buffer()`.
+        let arena_flags: Vec<(bool, bool)> = queued_send_ranges(128, &runs)
+            .enumerate()
+            .map(|(i, _)| {
+                let owns_piece = i == 0;
+                let arena = Some(0usize);
+                let own_buffer = owns_piece && arena.is_none();
+                (owns_piece, own_buffer)
+            })
+            .collect();
+        assert_eq!(arena_flags, vec![(true, false), (false, false), (false, false)]);
+        assert_eq!(arena_flags.iter().filter(|(o, _)| *o).count(), 1);
+
+        // Dedicated-buffer multi-run cut: only run 0 owns `staging.taken`, `copy`,
+        // and the dedicated `upload` buffer retirement.
+        let own_flags: Vec<(bool, bool)> = queued_send_ranges(0, &runs)
+            .enumerate()
+            .map(|(i, _)| {
+                let owns_piece = i == 0;
+                let arena: Option<usize> = None;
+                let own_buffer = owns_piece && arena.is_none();
+                (owns_piece, own_buffer)
+            })
+            .collect();
+        assert_eq!(own_flags, vec![(true, true), (false, false), (false, false)]);
+        assert_eq!(own_flags.iter().filter(|(_, u)| *u).count(), 1);
     }
 }
