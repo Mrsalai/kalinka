@@ -873,6 +873,7 @@ export default {
   "Default": "Predeterminado",
   "Default (Auto)": "Predeterminado (Auto)",
   "Default (K)": "Predeterminado (K)",
+  "Default (F)": "Predeterminado (F)",
   "Default ({0} · {1})": "Predeterminado ({0} · {1})",
   "Default settings": "Ajustes predeterminados",
   "Depth of field": "Profundidad de campo",

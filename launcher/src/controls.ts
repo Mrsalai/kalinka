@@ -274,7 +274,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Ray Reconstruction preset',
     description: 'Selects the Ray Reconstruction model independently of DLSS upscaling and INT8.',
     control: 'select',
-    choices: [['default', 'Auto'], ...pairChoices('A', 'B', 'C', 'D', 'E', 'F', 'G', 'J', 'K', 'L', 'M')],
+    choices: [['default', 'Default (F)'], ...pairChoices('A', 'B', 'C', 'D', 'E', 'F', 'G', 'J', 'K', 'L', 'M')],
   },
   {
     key: 'dlssInt8',

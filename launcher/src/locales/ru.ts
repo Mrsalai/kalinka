@@ -872,6 +872,7 @@ export default {
   "Default": "По умолчанию",
   "Default (Auto)": "По умолчанию (авто)",
   "Default (K)": "По умолчанию (K)",
+  "Default (F)": "По умолчанию (F)",
   "Default ({0} · {1})": "Авто · {0} · {1}",
   "Default settings": "Настройки по умолчанию",
   "Depth of field": "Глубина резкости",

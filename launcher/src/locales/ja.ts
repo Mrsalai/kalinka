@@ -796,6 +796,7 @@ export default {
   "Deep surface quality": "深部サーフェスの品質",
   "Default": "デフォルト",
   "Default (K)": "デフォルト (K)",
+  "Default (F)": "デフォルト (F)",
   "Default ({0} · {1})": "デフォルト ({0} · {1})",
   "Depth of field": "被写界深度",
   "Desired frame rate": "目標フレームレート",

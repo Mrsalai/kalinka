@@ -842,6 +842,7 @@ export default {
   "Default": "Varsayılan",
   "Default (Auto)": "Varsayılan (otomatik)",
   "Default (K)": "Varsayılan (K)",
+  "Default (F)": "Varsayılan (F)",
   "Default ({0} · {1})": "Varsayılan ({0} · {1})",
   "Default settings": "Varsayılan ayarlar",
   "Depth of field": "Alan derinliği",

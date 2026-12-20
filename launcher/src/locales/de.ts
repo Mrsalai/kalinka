@@ -873,6 +873,7 @@ export default {
   "Default": "Standard",
   "Default (Auto)": "Standard (Automatisch)",
   "Default (K)": "Standard (K)",
+  "Default (F)": "Standard (F)",
   "Default ({0} · {1})": "Standard ({0} · {1})",
   "Default settings": "Standardeinstellungen",
   "Depth of field": "Tiefenschärfe",

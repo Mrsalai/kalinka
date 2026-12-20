@@ -859,6 +859,7 @@ export default {
   "Default": "默认",
   "Default (Auto)": "默认（自动）",
   "Default (K)": "默认（K）",
+  "Default (F)": "默认（K）",
   "Default ({0} · {1})": "默认（{0} · {1}）",
   "Default settings": "默认设置",
   "Depth of field": "景深",

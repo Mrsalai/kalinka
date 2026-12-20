@@ -842,6 +842,7 @@ export default {
   "Default": "افتراضي",
   "Default (Auto)": "افتراضي (تلقائي)",
   "Default (K)": "افتراضي (K)",
+  "Default (F)": "افتراضي (F)",
   "Default ({0} · {1})": "افتراضي ({0} · {1})",
   "Default settings": "الإعدادات الافتراضية",
   "Depth of field": "عمق المجال",

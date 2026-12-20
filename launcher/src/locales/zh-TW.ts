@@ -869,6 +869,7 @@ export default {
   "Default": "預設",
   "Default (Auto)": "預設（自動）",
   "Default (K)": "預設（K）",
+  "Default (F)": "預設（K）",
   "Default ({0} · {1})": "預設（{0} · {1}）",
   "Default settings": "預設設定",
   "Depth of field": "景深",

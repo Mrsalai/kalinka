@@ -873,6 +873,7 @@ export default {
   "Default": "Domyślne",
   "Default (Auto)": "Domyślne (automatycznie)",
   "Default (K)": "Domyślne (K)",
+  "Default (F)": "Domyślne (F)",
   "Default ({0} · {1})": "Domyślne ({0} · {1})",
   "Default settings": "Ustawienia domyślne",
   "Depth of field": "Głębia ostrości",

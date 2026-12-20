@@ -543,6 +543,11 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
         env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
         Some(runtime.as_os_str())
     );
+
+    config.launch.rr_preset = "default".into();
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    // No explicit assignment or removal, so an inherited override still works.
+    assert!(child.get_envs().all(|(key, _)| key != "LARP_RR_PRESET"));
 }
 
 #[test]

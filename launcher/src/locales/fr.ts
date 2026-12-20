@@ -900,6 +900,7 @@ export default {
   "Default": "Par défaut",
   "Default (Auto)": "Par défaut (Auto)",
   "Default (K)": "Par défaut (K)",
+  "Default (F)": "Par défaut (F)",
   "Default ({0} · {1})": "Par défaut ({0} · {1})",
   "Default settings": "Paramètres par défaut",
   "Depth of field": "Profondeur de champ",

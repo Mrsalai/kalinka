@@ -862,6 +862,7 @@ export default {
   "Default": "기본값",
   "Default (Auto)": "기본값(자동)",
   "Default (K)": "기본값 (K)",
+  "Default (F)": "기본값 (F)",
   "Default ({0} · {1})": "기본값 ({0} · {1})",
   "Default settings": "기본 설정",
   "Depth of field": "피사계 심도",
