@@ -75,6 +75,8 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
+        "gpu_temp" => Some("on"),
+        "gpu_watts" => Some("on"),
         "overlay_opacity" => Some("80%"),
         _ => def.target.layer_default(),
     }
@@ -1925,6 +1927,8 @@ mod tests {
         press(UP);
         press(UP); // Overlay opacity
         press(UP); // Settings menu size
+        press(UP); // GPU power
+        press(UP); // GPU temperature
         press(UP); // Performance overlay position
         press(UP); // Performance overlay size
         if case == "50" {
