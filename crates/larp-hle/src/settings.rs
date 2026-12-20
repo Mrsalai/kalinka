@@ -347,7 +347,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => match s.key {
-            "language" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
             "perf_overlay" => match text.trim().to_ascii_lowercase().as_str() {
                 "" | "0" | "off" => Some(0.0),
                 "mini" | "small" | "simple" => Some(1.0),

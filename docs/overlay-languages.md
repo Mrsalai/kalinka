@@ -1,6 +1,6 @@
 # Overlay languages for VODKA 0.8.1
 
-Open F10, choose Interface, then Language. Use the left and right arrows to change the language. Auto uses the Windows UI language. A saved choice goes in the picture section of settings.ini. LARP_LANGUAGE overrides the choice. LARP_GAME_LANGUAGE remains independent.
+Open F10, choose Interface, then Language. Use the left and right arrows to change the language. A manual choice saved in the picture section of settings.ini takes priority. Following [CUWF's proposal](https://github.com/skuza-oss/vodka/pull/4336), Auto tries LARP_LANGUAGE, the launcher UI language (LARP_LAUNCHER_LANGUAGE), the system UI languages in order, then English. Unsupported values are skipped. Older launchers may omit the launcher hint. LARP_GAME_LANGUAGE remains independent.
 
 ## Community review
 

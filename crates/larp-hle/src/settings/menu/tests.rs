@@ -1095,3 +1095,22 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
         }
     }
 }
+
+#[test]
+fn manual_language_and_auto_preview_respect_priority() {
+    if !isolated(&[("LARP_LANGUAGE", "de"), ("LARP_LAUNCHER_LANGUAGE", "fr"), ("LARP_GAME_LANGUAGE", "it")]) {
+        return;
+    }
+    use larp_core::i18n::{language, language_name, set_language};
+    for (tag, _) in larp_core::i18n::languages() {
+        let file = file::File::parse(&format!("[picture]\nlanguage = {tag}\n"));
+        let opts = crate::settings::options(std::path::Path::new(""), &file);
+        let option = opts.iter().find(|o| o.def.key == "language").unwrap();
+        assert!(option.env.is_none());
+        crate::settings::ours(option.def, option.written());
+        assert_eq!(language(), tag);
+        assert!(catalog::display_choice("language", "auto").contains(language_name("de").unwrap()));
+        set_language(None);
+        assert_eq!(language(), "de");
+    }
+}

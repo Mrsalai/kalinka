@@ -492,10 +492,10 @@ pub(super) fn words(key: &str) -> Words {
 }
 
 pub(super) fn display_choice(key: &str, text: &'static str) -> Cow<'static, str> {
-    use larp_core::i18n::{language_name, lookup, system_language_name, text as tr};
+    use larp_core::i18n::{language_name, lookup, auto_language_name, text as tr};
     let prefix = match key {
         "language" => return language_name(text).map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(format!("{} ({})", tr("menu.choice.auto"), system_language_name()))),
+            .unwrap_or_else(|| Cow::Owned(format!("{} ({})", tr("menu.choice.auto"), auto_language_name()))),
         "perf_overlay" if text != "off" => "vmenu.perf",
         "panel_position" | "hud_colour" => "vmenu.hud",
         "perf_alerts" if text == "always" => "vmenu.choice",

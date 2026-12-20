@@ -51,7 +51,7 @@ pub(super) const EXTRA: &[Setting] = &[
         key: "language", page: Page::Picture, label: "Language",
         about: "Display language for F10 and overlay panels.", target: Target::PanelScale,
         choices: &[Choice { text: "auto", value: 0.0 }, Choice { text: "en", value: 1.0 }, Choice { text: "de", value: 2.0 }, Choice { text: "fr", value: 3.0 }, Choice { text: "pl", value: 4.0 }, Choice { text: "tr", value: 5.0 }, Choice { text: "zh-CN", value: 6.0 }, Choice { text: "zh-TW", value: 7.0 }, Choice { text: "es", value: 8.0 }, Choice { text: "pt-BR", value: 9.0 }, Choice { text: "ru", value: 10.0 }, Choice { text: "it", value: 11.0 }, Choice { text: "ko", value: 12.0 }, Choice { text: "ja", value: 13.0 }, Choice { text: "ar", value: 14.0 }],
-        when: When::Now, env: Some("LARP_LANGUAGE"),
+        when: When::Now, env: None,
     },
     Setting {
         key: "panel_opacity", page: Page::Picture, label: "F9 background opacity",

@@ -91,6 +91,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_LAUNCHER_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
@@ -264,6 +265,10 @@ fn build_for_adapter(
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    // A hint for Auto only. Preserve an inherited LARP_LANGUAGE override.
+    if !config.language.is_empty() && config.language != "auto" {
+        child.env("LARP_LAUNCHER_LANGUAGE", &config.language);
+    }
     let launch = &config.launch;
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.

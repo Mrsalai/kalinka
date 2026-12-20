@@ -6,6 +6,12 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
+## F9 and F10 in 14 languages
+
+**English · Русский · Deutsch · Español · Français · Italiano · Polski · Português (Brasil) · Türkçe · 简体中文 · 繁體中文 · 日本語 · 한국어 · العربية**
+
+Choose **F10 → Interface → Language** to switch the overlay without changing the game language. [Automatic selection and translator credits](docs/overlay-languages.md).
+
 ## Community & support
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)

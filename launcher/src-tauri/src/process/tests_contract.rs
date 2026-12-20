@@ -497,7 +497,7 @@ const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
-    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
+    HIDE_PIPELINE_BANNER GAME_LANGUAGE LAUNCHER_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
@@ -642,4 +642,19 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[test]
+fn launcher_language_hint_is_independent_of_game_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    config.language = "fr".into();
+    config.launch.game_language = "it".into();
+    for kind in [Kind::Play, Kind::Shaders] {
+        let child = prepare_command(&config, root, kind).unwrap();
+        let vars: BTreeMap<_, _> = child.get_envs().collect();
+        assert_eq!(vars[std::ffi::OsStr::new("LARP_LAUNCHER_LANGUAGE")], Some(std::ffi::OsStr::new("fr")));
+        assert!(!vars.contains_key(std::ffi::OsStr::new("LARP_LANGUAGE")));
+    }
 }
