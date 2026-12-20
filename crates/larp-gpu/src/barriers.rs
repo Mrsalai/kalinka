@@ -1392,6 +1392,10 @@ pub(crate) enum Wait {
     StructureCopyBefore,
     /// After a copy of a ray-tracing structure.
     StructureCopyAfter,
+    /// Before `PS_DistantWindowEmissivesDeferred` (`a09dcf112c9345a7`) indirect
+    /// draws (`LARP_WINDOW_FENCE`), making `CS_DistanceWindowEmissivesCulling`
+    /// UAV writes visible to indirect-argument fetch and shaders.
+    WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1410,6 +1414,8 @@ impl Wait {
     ///   wrote its source before; the copy's read after.
     /// - After a structure copy: its write, and earlier builds, before;
     ///   anything after.
+    /// - Before distant window mask indirect draws: compute UAV writes before;
+    ///   indirect-argument fetch and shader reads after.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// The two structure waits name the copy's own sync. vkd3d-proton turns
@@ -1432,6 +1438,10 @@ impl Wait {
                 sync: [SYNC_COPY_RTAS | SYNC_BUILD_RTAS, SYNC_ALL],
                 access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1445,6 +1455,7 @@ impl Wait {
             Wait::CopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+            Wait::WindowMask => "before distant window mask indirect draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1457,6 +1468,7 @@ impl Wait {
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_SYNC,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -3934,5 +3946,14 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
         }
+    }
+
+    #[test]
+    fn window_mask_wait_orders_indirect_and_passes_global_rules() {
+        let g = Wait::WindowMask.global();
+        assert!(g.orders_indirect());
+        assert!(g.global_takes());
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
     }
 }
