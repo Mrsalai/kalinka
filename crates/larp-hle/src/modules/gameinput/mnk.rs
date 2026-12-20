@@ -2159,7 +2159,10 @@ struct Mouse {
     /// (`RightStickMouse`), and locked-camera minigames (hotwiring/lockpicking):
     /// stays rock-steady at its exact angle when the mouse stops moving.
     pos_stick: [f32; 2],
-    /// 0 = inactive, 1 = radial wheel, 2 = Alt right-stick, 3 = locked-camera minigame.
+    /// The fishing reel's stick, which follows the mouse's motion instead.
+    reel: ReelStick,
+    /// 0 = inactive, 1 = radial wheel, 2 = Alt right-stick, 3 = locked-camera minigame,
+    /// 4 = fishing reel (with or without Alt).
     pos_mode: u8,
     last: Option<Instant>,
     last_motion: Option<Instant>,
@@ -2169,6 +2172,48 @@ struct Mouse {
 fn mouse() -> MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
     STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Seconds over which the reel stick's record of recent motion fades.
+const REEL_TRAIL_SECS: f32 = 0.03;
+/// Recent motion, in positional-stick units, below which the reel stick keeps
+/// its heading and eases back to centre: about 7 counts at `Sensitivity = 0.135`,
+/// 22 at 0.045. Jitter cannot turn it.
+const REEL_MIN_TRAIL: f32 = 0.06;
+
+/// The fishing reel counts the Right Stick's turns. The positional stick turns
+/// with a mouse circle only when the circle is wider than its full-deflection
+/// travel (123 counts at `Sensitivity = 0.135`, 370 at 0.045): a smaller circle
+/// rolls along the rim and the stick's angle rocks back and forth. This stick
+/// points along the mouse's recent motion at full deflection, so every circle,
+/// of any size, turns it once. It eases back to centre when the mouse stops.
+#[derive(Clone, Copy, Default)]
+struct ReelStick {
+    /// Recent motion in positional-stick units, fading over [`REEL_TRAIL_SECS`].
+    trail: [f32; 2],
+    /// The last clear direction of motion: unit length, or zero before any.
+    heading: [f32; 2],
+    last: Option<Instant>,
+}
+
+impl ReelStick {
+    fn update(&mut self, delta: [i32; 2], now: Instant, sensitivity: f32) -> [f32; 2] {
+        let seconds = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        self.last = Some(now);
+        let keep = (-seconds / REEL_TRAIL_SECS).exp();
+        let scale = sensitivity * 0.06;
+        self.trail = [
+            self.trail[0] * keep + delta[0] as f32 * scale,
+            self.trail[1] * keep - delta[1] as f32 * scale,
+        ];
+        let length = self.trail[0].hypot(self.trail[1]);
+        if length >= REEL_MIN_TRAIL {
+            self.heading = self.trail.map(|v| v / length);
+            self.heading
+        } else {
+            self.heading.map(|v| v * length / REEL_MIN_TRAIL)
+        }
+    }
 }
 
 /// The cursor's displacement from the client area's centre, and the cursor
@@ -2263,6 +2308,10 @@ impl Mouse {
         }
         self.pos_stick = [x, y];
         self.stick = [x, y];
+    }
+
+    fn update_reel_stick(&mut self, delta: [i32; 2], now: Instant, sensitivity: f32) {
+        self.stick = self.reel.update(delta, now, sensitivity);
     }
 }
 
@@ -2544,9 +2593,11 @@ fn eval_pad(
     }
 }
 
-fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool) -> u8 {
+fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool, reel: bool) -> u8 {
     if wheel && !radio {
         1
+    } else if reel && (manual || locked) {
+        4
     } else if manual {
         2
     } else if locked && !radio {
@@ -2645,8 +2696,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
     // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
-    // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
-    // virtual right stick that holds its exact angle steady when you stop moving.
+    // (hotwiring / lockpicking), the mouse drives a positional 360° virtual
+    // right stick that holds its exact angle steady when you stop moving. The
+    // fishing reel counts stick turns instead: there it follows the mouse's motion.
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
@@ -2668,6 +2720,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         rs_mouse || (!crate::mouselook::installed() && !unlocked && rs_mouse_held),
         camera_locked,
         context == StickContext::Radio,
+        context == StickContext::Minigame && crate::native_actions::reel_minigame(),
     );
     let positional_stick = pos_mode != 0;
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
@@ -2683,6 +2736,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     } else if positional_stick {
         if m.pos_mode != pos_mode {
             m.pos_stick = [0.0; 2];
+            m.reel = ReelStick::default();
             m.stick = [0.0; 2];
             m.pos_mode = pos_mode;
             if crate::mouselook::installed() {
@@ -2700,7 +2754,11 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         } else {
             [0, 0]
         };
-        m.update_positional_stick(delta, b.sensitivity);
+        if pos_mode == 4 {
+            m.update_reel_stick(delta, now, b.sensitivity);
+        } else {
+            m.update_positional_stick(delta, b.sensitivity);
+        }
     } else if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
         // A menu or F6 unlock: the cursor is the title's and the player's, not the look's.
         *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), ..Default::default() };
@@ -3678,11 +3736,154 @@ mod tests {
     #[test]
     fn radio_skips_automatic_stick_routes_but_keeps_manual_control() {
         for wheel in [false, true] {
-            assert_eq!(positional_mode(wheel, false, true, true), 0);
-            assert_eq!(positional_mode(wheel, true, false, true), 2);
+            assert_eq!(positional_mode(wheel, false, true, true, false), 0);
+            assert_eq!(positional_mode(wheel, true, false, true, false), 2);
         }
-        assert_eq!(positional_mode(true, false, false, false), 1);
-        assert_eq!(positional_mode(false, false, true, false), 3);
+        assert_eq!(positional_mode(true, false, false, false, false), 1);
+        assert_eq!(positional_mode(false, false, true, false, false), 3);
+    }
+
+    #[test]
+    fn fishing_reel_follows_the_mouse_and_other_minigames_stay_positional() {
+        // The detected reel, with or without Alt.
+        assert_eq!(positional_mode(false, false, true, false, true), 4);
+        assert_eq!(positional_mode(false, true, false, false, true), 4);
+        assert_eq!(positional_mode(false, true, true, false, true), 4);
+        // The weapon wheel keeps its positional selection, and the reel needs the stick routed.
+        assert_eq!(positional_mode(true, false, true, false, true), 1);
+        assert_eq!(positional_mode(false, false, false, false, true), 0);
+        // Lockpicking, hotwiring and Alt elsewhere are unchanged.
+        assert_eq!(positional_mode(false, false, true, false, false), 3);
+        assert_eq!(positional_mode(false, true, false, false, false), 2);
+    }
+
+    /// Mouse counts per 8 ms poll along `circles` turns of a circle `radius`
+    /// counts wide, `period` seconds a turn, clockwise or not on screen.
+    fn mouse_circle(radius: f32, period: f32, circles: f32, clockwise: bool) -> Vec<[i32; 2]> {
+        let polls = (circles * period / 0.008).round() as usize;
+        let mut at = [0; 2];
+        (1..=polls)
+            .map(|poll| {
+                let angle = std::f32::consts::TAU * poll as f32 * 0.008 / period;
+                let down = radius * angle.sin();
+                let next = [
+                    (radius * angle.cos() - radius).round() as i32,
+                    (if clockwise { down } else { -down }).round() as i32,
+                ];
+                let delta = [next[0] - at[0], next[1] - at[1]];
+                at = next;
+                delta
+            })
+            .collect()
+    }
+
+    /// The stick's net turns, anticlockwise positive, while it is pushed past half way.
+    fn turns(sticks: &[[f32; 2]]) -> f32 {
+        use std::f32::consts::{PI, TAU};
+        let mut total = 0.0;
+        let mut last: Option<f32> = None;
+        for stick in sticks.iter().filter(|s| s[0].hypot(s[1]) >= 0.5) {
+            let angle = stick[1].atan2(stick[0]);
+            if let Some(previous) = last {
+                total += (angle - previous + PI).rem_euclid(TAU) - PI;
+            }
+            last = Some(angle);
+        }
+        total / TAU
+    }
+
+    /// One count of sensor or hand jitter on each axis.
+    fn jitter(seed: &mut u32) -> [i32; 2] {
+        let mut next = || {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (*seed >> 16) as i32 % 3 - 1
+        };
+        [next(), next()]
+    }
+
+    #[test]
+    fn reel_stick_turns_once_per_mouse_circle_where_the_positional_stick_rocks() {
+        let start = Instant::now();
+        let at = |poll: usize| start + Duration::from_millis(8 * poll as u64);
+        for sensitivity in [0.045, 0.135] {
+            // 120 counts is about 4 mm at 800 DPI.
+            for radius in [120.0, 400.0, 1500.0] {
+                for period in [0.25, 0.6] {
+                    for clockwise in [true, false] {
+                        let mut reel = ReelStick::default();
+                        let sticks: Vec<_> = mouse_circle(radius, period, 5.0, clockwise)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(poll, delta)| reel.update(delta, at(poll + 1), sensitivity))
+                            .collect();
+                        let expected = if clockwise { -5.0 } else { 5.0 };
+                        let got = turns(&sticks);
+                        assert!(
+                            (got - expected).abs() < 0.25,
+                            "sensitivity {sensitivity} radius {radius} period {period}: {got} turns"
+                        );
+                        assert!(sticks[10..].iter().all(|s| (s[0].hypot(s[1]) - 1.0).abs() < 1e-3));
+                    }
+                }
+            }
+        }
+        // At 0.045 that small circle's radius is a third of the positional
+        // stick's travel. Once drift parks the stick at the rim, it only rocks there.
+        let mut ms = Mouse { pos_stick: [1.0, 0.0], ..Default::default() };
+        let sticks: Vec<_> = mouse_circle(120.0, 0.6, 5.0, true)
+            .into_iter()
+            .map(|delta| {
+                ms.update_positional_stick(delta, 0.045);
+                ms.stick
+            })
+            .collect();
+        assert!(turns(&sticks).abs() < 0.5, "{}", turns(&sticks));
+    }
+
+    #[test]
+    fn reel_stick_ignores_jitter_and_recentres_when_the_mouse_stops() {
+        let start = Instant::now();
+        let at = |poll: usize| start + Duration::from_millis(8 * poll as u64);
+        let mut seed = 0x1234_5678;
+        for sensitivity in [0.045, 0.135] {
+            let mut reel = ReelStick::default();
+            for poll in 1..=250 {
+                assert_eq!(reel.update(jitter(&mut seed), at(poll), sensitivity), [0.0; 2]);
+            }
+        }
+
+        let mut reel = ReelStick::default();
+        let circle = mouse_circle(400.0, 0.5, 2.25, true);
+        let mut poll = 0;
+        let mut heading = [0.0; 2];
+        for delta in circle {
+            poll += 1;
+            heading = reel.update(delta, at(poll), 0.135);
+        }
+        assert!((heading[0].hypot(heading[1]) - 1.0).abs() < 1e-3);
+        let along = |s: [f32; 2]| {
+            let cross = s[0] * heading[1] - s[1] * heading[0];
+            cross.abs() < 1e-4 && s[0] * heading[0] + s[1] * heading[1] >= 0.0
+        };
+        // Stopped: it keeps pointing the same way while it eases back to centre.
+        let mut previous = 1.0;
+        for _ in 0..38 {
+            poll += 1;
+            let stick = reel.update([0, 0], at(poll), 0.135);
+            let push = stick[0].hypot(stick[1]);
+            assert!(along(stick) && push <= previous + 1e-6);
+            previous = push;
+        }
+        assert!(previous < 0.01, "{previous}");
+        // Jitter afterwards cannot turn it.
+        let mut sticks = Vec::new();
+        for _ in 0..250 {
+            poll += 1;
+            let stick = reel.update(jitter(&mut seed), at(poll), 0.135);
+            assert!(along(stick));
+            sticks.push(stick);
+        }
+        assert!(turns(&sticks).abs() < 1e-3);
     }
 
     #[test]
