@@ -352,9 +352,44 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Fixed-capacity subscriber list so low-RAM notification never allocates
+// while the host is already under memory pressure.
+const MAX_LOW_RAM_CALLBACKS: usize = 8;
+static ON_LOW_RAM: Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]> =
+    Mutex::new([None; MAX_LOW_RAM_CALLBACKS]);
 
-pub(crate) fn low_ram() -> bool {
-    LOW_RAM.load(Ordering::Relaxed)
+/// Whether the last RAM headroom sample put the host under memory pressure.
+pub fn low_ram() -> bool {
+    LOW_RAM.load(Ordering::Acquire)
+}
+
+/// Registers a callback invoked on the host's per-second housekeeping tick
+/// while [`low_ram`] is `true`. Callbacks run on the present thread, so they
+/// must stay non-blocking and defer heavy deallocation.
+pub fn on_low_ram(callback: fn()) {
+    register_low_ram_callback(&ON_LOW_RAM, callback);
+}
+
+fn register_low_ram_callback(table: &Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]>, callback: fn()) {
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = guard.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(callback);
+    } else {
+        debug_assert!(false, "ON_LOW_RAM callback table full");
+    }
+}
+
+fn notify_low_ram_from(table: &Mutex<[Option<fn()>; MAX_LOW_RAM_CALLBACKS]>) {
+    let callbacks = *table.lock().unwrap_or_else(|e| e.into_inner());
+    for callback in callbacks.into_iter().flatten() {
+        callback();
+    }
+}
+
+fn step_ram_pressure(state: &std::sync::atomic::AtomicBool, headroom: Option<(u64, u64)>) -> bool {
+    let ram = ram_pressure(state.load(Ordering::Acquire), headroom);
+    state.store(ram, Ordering::Release);
+    ram
 }
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
@@ -438,10 +473,10 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
-    let ram = ram_pressure(low_ram(), headroom);
-    LOW_RAM.store(ram, Ordering::Relaxed);
+    let ram = step_ram_pressure(&LOW_RAM, headroom);
     if ram {
         crate::pager::reclaim_kept();
+        notify_low_ram_from(&ON_LOW_RAM);
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
@@ -993,6 +1028,35 @@ mod tests {
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 76]), 1), 0);
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 75]), 1), UPLOAD_LIMIT);
         assert_eq!(upload_spares(false, None, Some([0, 0, 0, 76]), 1), UPLOAD_LIMIT);
+    }
+
+    #[test]
+    fn low_ram_subscribers_fire_when_pressure_state_is_active() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        fn first() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        fn second_cb() {
+            HITS.fetch_add(10, Ordering::Relaxed);
+        }
+
+        let gib = 1 << 30;
+        let state = std::sync::atomic::AtomicBool::new(false);
+        let table = Mutex::new([None; MAX_LOW_RAM_CALLBACKS]);
+        register_low_ram_callback(&table, first);
+        register_low_ram_callback(&table, second_cb);
+
+        assert!(!step_ram_pressure(&state, Some((2 * gib, 2 * gib))));
+        assert_eq!(HITS.load(Ordering::Relaxed), 0);
+
+        assert!(step_ram_pressure(&state, Some((gib, 8 * gib))));
+        notify_low_ram_from(&table);
+        assert_eq!(HITS.load(Ordering::Relaxed), 11);
+
+        // Hysteresis keeps pressure active below 3 GiB and clears at 3 GiB.
+        assert!(step_ram_pressure(&state, Some((3 * gib - 1, 8 * gib))));
+        assert!(!step_ram_pressure(&state, Some((3 * gib, 3 * gib))));
+        assert!(!state.load(Ordering::Acquire));
     }
 
     #[test]

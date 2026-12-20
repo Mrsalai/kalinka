@@ -710,10 +710,30 @@ fn spawn_workers(
     (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
 }
 
+static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+
+/// Signals a dstorage worker to drop the decoded zlib working set off the
+/// present thread while the host is under RAM pressure.
+fn reclaim_on_low_ram() {
+    if !inflate_cache::has_cached_bytes() {
+        return;
+    }
+    inflate_cache::request_release();
+    if let Some(scheduler) = SCHEDULER.get() {
+        if let Ok(lanes) = scheduler.lanes.try_lock() {
+            drop(lanes);
+            scheduler.work.notify_one();
+        } else {
+            // A worker or submitter currently holds `lanes`; wake any sleeping
+            // worker too, and the host's next 1 s tick retries if needed.
+            scheduler.work.notify_all();
+        }
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
     *STARTED.get_or_init(|| {
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
@@ -780,6 +800,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             burst = burst_started,
             "dstorage: workers"
         );
+        larp_gpu::on_low_ram(reclaim_on_low_ram);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
         Some(scheduler)
@@ -913,6 +934,12 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
     loop {
+        if inflate_cache::take_release_request() {
+            drop(lanes);
+            inflate_cache::release_under_pressure();
+            lanes = scheduler.lock();
+            continue;
+        }
         let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
             Some(job) => job,
             None => {
@@ -922,8 +949,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     drop(lanes);
                     let restored = set_worker_priority(base, burst);
                     lanes = scheduler.lock();
-                    if restored {
-                        current = base;
+                    if restored || inflate_cache::release_requested() {
+                        if restored {
+                            current = base;
+                        }
                         continue;
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the

@@ -4,7 +4,7 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
@@ -86,10 +86,37 @@ fn insert_and_collect(
     decoded: &Arc<Vec<u8>>,
     limit: usize,
     retired: &mut Vec<Arc<Vec<u8>>>,
-) {
+) -> (usize, usize) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.used;
+    if is_low_ram() {
+        return (before, before);
+    }
+    guard.insert(key, decoded.clone(), limit, retired);
+    (before, guard.used)
+}
+
+fn record_cached_delta(before: usize, after: usize) {
+    if after > before {
+        CACHED_BYTES.fetch_add(after - before, Relaxed);
+    } else if before > after {
+        let diff = before - after;
+        let _ = CACHED_BYTES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(diff)));
+    }
+}
+
+fn is_low_ram() -> bool {
+    #[cfg(test)]
+    if let Some(low) = tests::LOW_RAM.get() {
+        return low;
+    }
+    larp_gpu::low_ram()
+}
+
+fn effective_limit(configured: usize, low_ram: bool) -> usize {
+    if low_ram { 0 } else { configured }
 }
 
 fn allocate_output(
@@ -161,18 +188,61 @@ fn budget() -> usize {
 }
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn has_cached_bytes() -> bool {
+    CACHED_BYTES.load(Relaxed) > 0
+}
+
+pub(super) fn request_release() {
+    RELEASE_PENDING.store(true, Release);
+}
+
+pub(super) fn release_requested() -> bool {
+    RELEASE_PENDING.load(Acquire)
+}
+
+pub(super) fn take_release_request() -> bool {
+    RELEASE_PENDING.swap(false, AcqRel)
+}
+
+#[cold]
+fn release_decoded_bytes() -> usize {
+    let Some(shards) = CACHE.get() else {
+        return 0;
+    };
+    let mut released = 0usize;
+    for shard in shards {
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *guard);
+        drop(guard);
+        released += old.used;
+        drop(old);
+    }
+    if released > 0 {
+        let _ = CACHED_BYTES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(released)));
+    }
+    released
+}
 
 /// Give back disposable decoded blocks under resource pressure. In-flight
 /// copies own their Arcs. Drop each shard outside its lock, before the next.
 #[cold]
 pub(super) fn release_decoded() {
-    if let Some(shards) = CACHE.get() {
-        for shard in shards {
-            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            let old = std::mem::take(&mut *guard);
-            drop(guard);
-            drop(old);
-        }
+    let _ = release_decoded_bytes();
+}
+
+/// Proactively drops cached decoded blocks on a worker thread when the GPU
+/// host reports system RAM pressure, before allocations fail with OOM.
+#[cold]
+pub(super) fn release_under_pressure() {
+    let released = release_decoded_bytes();
+    if released > 0 {
+        tracing::info!(
+            released_mb = released >> 20,
+            "dstorage: released decoded zlib working set under RAM pressure"
+        );
     }
 }
 
@@ -255,7 +325,7 @@ pub(super) struct Miss(Option<(Key, usize)>);
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn lookup(request: &Request) -> Lookup {
-    lookup_with_limit(request, budget())
+    lookup_with_limit(request, effective_limit(budget(), is_low_ram()))
 }
 
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
@@ -299,6 +369,9 @@ impl Miss {
     /// Promote a verified disk hit using the same key, admission limits and
     /// retirement path as a fresh inflate. A failed copy is just a cache miss.
     pub(super) fn remember_stored(self, bytes: &[u8]) {
+        if is_low_ram() {
+            return;
+        }
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
         let mut data = Vec::new();
@@ -338,8 +411,12 @@ impl Miss {
 
     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
         let decoded = Arc::new(data);
+        if is_low_ram() {
+            return decoded;
+        }
         RETIRED.with_borrow_mut(|retired| {
-            insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            let (before, after) = insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            record_cached_delta(before, after);
             retired.clear();
         });
         decoded
@@ -546,6 +623,7 @@ pub(super) mod tests {
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
         pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(in super::super) static LOW_RAM: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     fn compressed(len: usize) -> Vec<u8> {
@@ -1251,5 +1329,89 @@ pub(super) mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+    }
+
+    #[test]
+    fn low_ram_bypasses_lookup_and_blocks_cache_population_until_recovery() {
+        assert_eq!(effective_limit(MIB, false), MIB);
+        assert_eq!(effective_limit(MIB, true), 0);
+        assert_eq!(effective_limit(0, false), 0);
+
+        // Use a unique payload so parallel tests never share this memory key.
+        let payload = vec![0x7au8; 4096];
+        let mut buf = vec![0u8; zlib_rs::compress_bound(payload.len())];
+        let (stream, code) = zlib_rs::compress_slice(&mut buf, &payload, Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        let src = stream.to_vec();
+        let (request, key) = memory_request(&src, 4096);
+        let cached = || shard(&key).lock().unwrap().data.contains_key(&key);
+
+        LIMIT.set(Some(MIB));
+        LOW_RAM.set(Some(true));
+        let mut out = vec![0xa5u8; 4096];
+        let req = Request { destination: out.as_mut_ptr().cast(), ..request };
+        assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
+        execute(&req, Some(&Destination::Title)).unwrap();
+        assert_eq!(out, payload);
+        assert!(!cached(), "low RAM must not populate the decoded working set");
+
+        // A Miss created right before RAM pressure started must also skip insertion.
+        let racing_key = Key { size: 4096, ..self::key(u64::MAX - 1) };
+        Miss(Some((racing_key, MIB))).remember_stored(&[0x55; 4096]);
+        assert!(!shard(&racing_key).lock().unwrap().data.contains_key(&racing_key));
+        let _ = Miss::remember(racing_key, MIB, vec![0x55; 4096]);
+        assert!(!shard(&racing_key).lock().unwrap().data.contains_key(&racing_key));
+
+        // Once RAM pressure clears, caching resumes normally.
+        LOW_RAM.set(Some(false));
+        execute(&req, Some(&Destination::Title)).unwrap();
+        assert!(cached());
+        assert!(matches!(lookup(&req), Lookup::Hit(_)));
+
+        // Re-entering low RAM bypasses even existing hits until reclaimed.
+        LOW_RAM.set(Some(true));
+        assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
+
+        LOW_RAM.set(None);
+        LIMIT.set(None);
+    }
+
+    #[test]
+    fn low_ram_release_request_reclaims_cached_bytes_and_preserves_in_flight_arcs() {
+        const CHILD: &str = "LARP_TEST_DSTORAGE_LOW_RAM_RECLAIM";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        assert!(!has_cached_bytes());
+        let first = Key { size: 4096, ..key(10) };
+        let second = Key { size: 4096, ..key(11) };
+        let active = Miss::remember(first, MIB, vec![0x11; 4096]);
+        let idle = Arc::downgrade(&Miss::remember(second, MIB, vec![0x22; 4096]));
+        assert!(has_cached_bytes());
+        assert!(CACHED_BYTES.load(Relaxed) >= 8192);
+
+        request_release();
+        assert!(release_requested());
+        assert!(take_release_request());
+        assert!(!take_release_request());
+
+        release_under_pressure();
+        assert!(!has_cached_bytes());
+        assert_eq!(CACHED_BYTES.load(Relaxed), 0);
+        assert!(idle.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[0x11; 4096]);
     }
 }
