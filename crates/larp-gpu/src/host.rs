@@ -968,20 +968,44 @@ mod host_ram_tests {
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
+/// With the memory saver on (`crate::memory_saver`: 24 GiB of RAM or less)
+/// the normal and moderate timeouts are shorter.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    ram_idle_ms_for(avail_phys, crate::memory_saver::enabled())
+}
+
+fn ram_idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    let (normal_ms, moderate_ms) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
+    }
+}
+
+#[cfg(test)]
+mod ram_idle_tests {
+    use super::ram_idle_ms_for;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_memory_saver_shortens_the_normal_and_moderate_timeouts() {
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), false), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), false), 2_000);
+        assert_eq!(ram_idle_ms_for(None, false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), true), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), true), 3_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), true), 2_000);
+        assert_eq!(ram_idle_ms_for(None, true), 5_000);
     }
 }
 
