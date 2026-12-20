@@ -1298,7 +1298,8 @@ fn natural_loop_nodes(p: &Program, rpo: &[usize], header: usize) -> Option<HashS
 }
 
 /// Aintor (vodka-rdna #159) and cool_fox. A limit exit through the
-/// other arm continues with partial state, so this remains opt-in.
+/// other arm continues with partial state, so this remains opt-in for
+/// every stage but mesh, where it always runs (see its call).
 fn plan_latches(
     p: &Program,
     exits: &[LaneExit],
@@ -4969,7 +4970,15 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
-        if super::translator_facts().loop_exit && !self.counters.is_empty() {
+        // A mesh lane must not leave at the loop limit through `abort_block`, which is a
+        // `ret`. With exact mesh counts (`LARP_MESH_EXACT`, the default) SetMeshOutputCounts
+        // comes after the program's loops, so that lane skips a call that has to run in
+        // group-uniform flow. Mesh programs therefore always fold the limit into the loop's
+        // own exit, as LARP_LOOP_EXIT=1 does for every stage. Partial state past the exit is
+        // bounded: later loops have limits too and the counts are clamped. A second
+        // SetMeshOutputCounts on the abort path would be no better: a divergent call is as
+        // invalid as a skipped one.
+        if (super::translator_facts().loop_exit || self.s.mesh.is_some()) && !self.counters.is_empty() {
             self.latch_guards = plan_latches(p, &self.x.st.exits, &self.rpo, |h| self.counters.contains_key(&h));
         }
         if !self.left.is_empty() {
