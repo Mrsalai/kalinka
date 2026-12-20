@@ -36,6 +36,17 @@
     // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // Compute 64x1x1 shaders that failed exact Wave32 with "a lane mask exchanged where not
+    // every lane runs" and fell back to local_waves_any; verified offline to emit exact Wave32
+    // via LanePairs (no extra group barriers).
+    (0x2e92491c2ae5472b, Rule::LanePairs),
+    (0xda903250b26c2b55, Rule::LanePairs),
+    // Four additional 64-thread (64x1x1 / 8x8x1) compute shaders that fell back to
+    // local_waves_approx; verified offline to emit exact Wave32 via LanePairs.
+    (0x77095215a4b360e5, Rule::LanePairs),
+    (0xc9da71da40af2e28, Rule::LanePairs),
+    (0x89ed0b981f99573c, Rule::LanePairs),
+    (0xc06aa62112ffba4c, Rule::LanePairs),
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
