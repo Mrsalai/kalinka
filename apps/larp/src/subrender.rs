@@ -1781,6 +1781,33 @@ mod tests {
         TLS_P78_ROLE.with(|c| c.set(0));
         LPT_BASE.store(saved_base, Ordering::Release);
     }
+
+    #[test]
+    fn p78_body_entry_skips_part_b_when_stage1_did_not_capture_current_epoch() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        let saved_base = LPT_BASE.load(Ordering::Acquire);
+        // Zero base ensures any accidental jump into retail code or `larp_p78_part_b_run` would fault.
+        LPT_BASE.store(0, Ordering::Release);
+
+        {
+            let mut handoff = P78_VECS.lock().unwrap_or_else(|e| e.into_inner());
+            handoff.captured_epoch = 41;
+            handoff.pt_len[0] = P78VecPtLen { ptr: 0xDEAD_BEEF, len: 7, _pad: 0 };
+        }
+
+        // Stale epoch (Part A exited early before Stage 1 captured epoch 42): must return without running Part B.
+        TLS_P78_ROLE.with(|c| c.set(2));
+        TLS_P78_EPOCH.with(|c| c.set(42));
+        p78_body_entry(1);
+
+        // Zero epoch must also skip Part B safely.
+        TLS_P78_EPOCH.with(|c| c.set(0));
+        p78_body_entry(1);
+
+        TLS_P78_ROLE.with(|c| c.set(0));
+        TLS_P78_EPOCH.with(|c| c.set(0));
+        LPT_BASE.store(saved_base, Ordering::Release);
+    }
 }
 
 unsafe extern "C" {
@@ -4334,6 +4361,11 @@ struct P78VecHandoff {
     v3: Vec<u8>,
     v4: Vec<[u64; 3]>,
     pt_len: [P78VecPtLen; 4],
+    /// Split epoch (`P78_EPOCH`) for which `v1..v4` were captured; `0` if none.
+    /// Prevents Part B from running on stale vectors if Part A exits early
+    /// before Stage 1 completes and `lpt_exec_task` unblocks Part B via the
+    /// `p78_signal_all_done` safety net.
+    captured_epoch: u64,
 }
 
 impl P78VecHandoff {
@@ -4344,6 +4376,7 @@ impl P78VecHandoff {
             v3: Vec::new(),
             v4: Vec::new(),
             pt_len: [P78VecPtLen { ptr: 0, len: 0, _pad: 0 }; 4],
+            captured_epoch: 0,
         }
     }
 
@@ -4827,7 +4860,16 @@ extern "system" fn p78_body_entry(flag: u8) {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let role = TLS_P78_ROLE.with(Cell::get);
     if flag != 0 && role == 2 {
-        let pt_len = P78_VECS.lock().unwrap_or_else(|e| e.into_inner()).pt_len;
+        let my_epoch = TLS_P78_EPOCH.with(Cell::get);
+        let pt_len = {
+            let handoff = P78_VECS.lock().unwrap_or_else(|e| e.into_inner());
+            if my_epoch == 0 || handoff.captured_epoch != my_epoch {
+                // Part A exited early before Stage 1 captured vectors for this
+                // epoch; skip Stage 3B + Stage 4 instead of reading stale data.
+                return;
+            }
+            handoff.pt_len
+        };
         // SAFETY: `P78_B_PHASE` runs on a subrender worker with live TLS;
         // `P78_IN_FLIGHT` guarantees `P78_VECS`'s backing buffers stay immutable
         // until Part B finishes; `P78_STAGE3B_JNE_RVA` and `P78_EPILOG_RVA`
@@ -4861,6 +4903,7 @@ extern "C" fn on_p78_after_stage1(frame_rsp: usize) {
         // SAFETY: `frame_rsp` is Part A's live `0x828` frame at `0x16f085f`,
         // immediately after Stage 1 finished populating `vec1..vec4`.
         unsafe { handoff.capture_from_frame(frame_rsp) };
+        handoff.captured_epoch = TLS_P78_EPOCH.with(Cell::get);
     }
     if lighting_prof_enabled() {
         TLS_P78_A_S1.with(|c| c.set(light_prof_now_us()));
