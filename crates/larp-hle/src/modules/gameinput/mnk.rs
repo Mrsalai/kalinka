@@ -3630,6 +3630,22 @@ mod tests {
         assert_eq!(load_bindings().unwrap().horn, b'N');
         assert!(!auto_pad_layout_enabled());
         assert!(!parse(&std::fs::read_to_string(path).unwrap()).unwrap().auto_pad_layout);
+
+        // A custom map stays custom. Leave an absent setting absent and an
+        // explicit alias intact, even when it overrides the inferred mode.
+        for (setting, auto) in [("", false), ("auto_pad_layout = 1\r\n", true)] {
+            save_atomic(path, &format!("{setting}MoveUp = W\r\n")).unwrap();
+            set_binding("MoveUp", Some(b'Z')).unwrap();
+            assert_eq!(auto_pad_layout_enabled(), auto);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{setting}MoveUp = Z\r\n"));
+        }
+
+        // Replacing a malformed assignment must not hide an incomplete external edit.
+        let invalid = "MoveUp = bogus\n";
+        save_atomic(path, invalid).unwrap();
+        assert!(set_binding("MoveUp", Some(b'W')).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
+        assert_eq!(load_bindings().unwrap().axes[5], [b'Z']);
     }
 
     fn ks(vk: u8) -> KeyState {
