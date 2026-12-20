@@ -1,4 +1,7 @@
 export default {
+  "Uncapped": "بلا حد",
+  "Pre-rendered frames": "الإطارات المرسومة مسبقًا",
+  "Drop extra frames": "تخطّي الإطارات الزائدة",
   "Launcher and core builds differ. Shader preparation may fail.": "إصدار المشغّل مختلف عن إصدار النواة. قد يفشل إعداد المظللات.",
   "No matching bundled vodka.exe found.": "لم يُعثر على ملف vodka.exe مرفق مطابق.",
   "Use bundled vodka.exe": "استخدام vodka.exe المرفق",

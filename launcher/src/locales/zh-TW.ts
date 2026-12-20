@@ -1,4 +1,7 @@
 // Traditional Chinese launcher translations.
+  "Uncapped": "不限制",
+  "Pre-rendered frames": "預先算繪影格數",
+  "Drop extra frames": "捨棄多餘影格",
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "啟動器與核心的組建版本不同，著色器準備可能失敗。",

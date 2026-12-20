@@ -1,4 +1,7 @@
 export default {
+  "Uncapped": "Bez limitu",
+  "Pre-rendered frames": "Klatki renderowane z wyprzedzeniem",
+  "Drop extra frames": "Odrzucaj nadmiarowe klatki",
   "Launcher and core builds differ. Shader preparation may fail.": "Launcher i rdzeń pochodzą z różnych kompilacji. Przygotowanie shaderów może się nie powieść.",
   "No matching bundled vodka.exe found.": "Nie znaleziono pasującego pliku vodka.exe w pakiecie.",
   "Use bundled vodka.exe": "Użyj dołączonego vodka.exe",

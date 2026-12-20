@@ -253,6 +253,10 @@ fn parse_frame_rate_env(text: &str) -> Option<f64> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
+    // A choice's own text first: `LARP_FRAME_RATE=uncapped` and the like.
+    if let Some(c) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())) {
+        return Some((c.text.to_owned(), c.value));
+    }
     let value = match s.target {
         Target::UpscalerScale => text
             .trim()
@@ -330,6 +334,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts => None,
+        // `off` or 0, and 1 to 4 by their choice text (above).
+        Target::PrerenderFrames => text.trim().eq_ignore_ascii_case("0").then_some(0.0),
+        // `off`/`on` above; 0 and 1 here.
+        Target::DropExtraFrames => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            _ => None,
+        },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => match s.key {
@@ -359,7 +371,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// The frame cap the title runs at, for the performance advisor's
 /// `FPS cap` limiter (`frame_rate`: ours, else the title's own; 0 none).
 fn note_frame_cap(fps: Option<f64>) {
-    larp_gpu::overlay::advisor::note_frame_cap(fps.map(|v| v.round() as u32));
+    let cap = fps
+        .map(|v| v.round() as u32)
+        .filter(|&f| f < larp_game::settings::UNCAPPED_FRAME_RATE);
+    larp_gpu::overlay::advisor::note_frame_cap(cap);
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -417,6 +432,8 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::PrerenderFrames => larp_gpu::present_queue::set_prerender(value.map(|v| v as u32)),
+        Target::DropExtraFrames => larp_gpu::present_queue::set_drop_extra(value == Some(1.0)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -465,6 +482,8 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PrerenderFrames
+        | Target::DropExtraFrames
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -882,6 +901,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::PrerenderFrames
+            | Target::DropExtraFrames
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -928,6 +949,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::PrerenderFrames
+            | Target::DropExtraFrames
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -1817,8 +1840,38 @@ mod tests {
     #[test]
     fn the_advisor_knows_the_highest_frame_rate_cap_f10_offers() {
         let def = SETTINGS.iter().find(|d| d.key == "frame_rate").unwrap();
-        let highest = def.choices.iter().map(|c| c.value).fold(f64::MIN, f64::max);
+        // Uncapped is the sentinel above every real cap.
+        let highest = def
+            .choices
+            .iter()
+            .map(|c| c.value)
+            .filter(|v| *v < f64::from(larp_game::settings::UNCAPPED_FRAME_RATE))
+            .fold(f64::MIN, f64::max);
         assert_eq!(highest, f64::from(larp_gpu::overlay::advisor::HIGHEST_CAP));
+        assert!(
+            def.choices
+                .iter()
+                .any(|c| c.text == "uncapped" && c.value == f64::from(larp_game::settings::UNCAPPED_FRAME_RATE))
+        );
+    }
+
+    #[test]
+    fn prerender_frames_and_drop_extra_frames_round_trip_the_file() {
+        let pre = SETTINGS.iter().find(|d| d.target == Target::PrerenderFrames).unwrap();
+        assert_eq!(pre.key, "prerender_frames");
+        assert_eq!(pre.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "1", "2", "3", "4"]);
+        assert_eq!(parse(pre, "default"), Some(None));
+        assert_eq!(parse(pre, "off"), Some(Some(0)));
+        assert_eq!(parse(pre, "2"), Some(Some(2)));
+        assert_eq!(parse(pre, "0"), Some(Some(0)));
+        assert_eq!(parse(pre, "5"), None);
+        let drop = SETTINGS.iter().find(|d| d.target == Target::DropExtraFrames).unwrap();
+        assert_eq!(parse(drop, "on"), Some(Some(1)));
+        assert_eq!(parse(drop, "off"), Some(Some(0)));
+        assert_eq!(parse(drop, "default"), Some(None));
+        assert_eq!(parse(drop, "maybe"), None);
+        assert!(file::default_text().contains("prerender_frames = default\n"));
+        assert!(file::default_text().contains("drop_extra_frames = default\n"));
     }
 
     #[test]

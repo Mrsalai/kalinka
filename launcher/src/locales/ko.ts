@@ -1,4 +1,7 @@
 // Full Korean (ko) launcher translations for VODKA.
+  "Uncapped": "제한 없음",
+  "Pre-rendered frames": "사전 렌더링 프레임",
+  "Drop extra frames": "초과 프레임 버리기",
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",

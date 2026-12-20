@@ -483,6 +483,8 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
+  'prerender_frames',
+  'drop_extra_frames',
   'gamma',
   'perfOverlay',
   'panel_scale',
@@ -667,6 +669,18 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+    { value: 'uncapped', label: 'Uncapped' },
+  ],
+  prerender_frames: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '3', label: '3' },
+    { value: '4', label: '4' },
+  ],
+  drop_extra_frames: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },

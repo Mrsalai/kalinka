@@ -8053,6 +8053,8 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+/// A present held for the pre-rendered frames limit (`crate::present_queue`).
+const WHY_PRERENDER: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -18887,9 +18889,29 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let drop_extra = crate::present_queue::drop_extra();
             let slot = if late() && !read_now {
                 let mut finished = FINISHED.load(Ordering::Acquire);
-                let limit = present_max_inflight();
+                let env_limit = present_max_inflight();
+                let pre = crate::present_queue::prerender();
+                let limit = if pre != 0 { pre as usize } else { env_limit };
+                if pre != 0 {
+                    let in_air = |f: u64| p.ahead.iter().filter(|(_, flown)| *flown > f).count();
+                    if drop_extra && in_air(finished) >= pre as usize {
+                        // Over the limit: this frame is not shown at all.
+                        p.meter.frame(p.hwnd);
+                        return Some(false);
+                    }
+                    // A live limit reduction can require more than one flight to land.
+                    if let Some(until) = crate::present_queue::wait_fence(
+                        p.ahead.iter().map(|(_, flown)| *flown),
+                        finished,
+                        pre,
+                    ) {
+                        relay_wait(WHY_PRERENDER, |_| FINISHED.load(Ordering::Acquire) >= until);
+                        finished = FINISHED.load(Ordering::Acquire);
+                    }
+                }
                 while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
                     // The relay publishes FINISHED before waking us. relay_wait
                     // accounts the GPU wait without draining unrelated flights.
