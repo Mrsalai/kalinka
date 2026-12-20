@@ -160,7 +160,7 @@ function renderSettings(): string {
 
 export function syncSettingsCounts(): void {
   if (!el('settings-content')) return
-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined)
   const changed = changedSettings(sections)
   const filtering = !!state.search.trim() || state.changedOnly
   el('changed-count')!.textContent = `(${changed.size})`
@@ -216,7 +216,7 @@ export function toggleVramDetails(): void {
 /** Open the setting behind a VRAM contributor, even from another tab or a filtered list. */
 export function revealSetting(key: string): void {
   if (!el('row-' + key)) {
-    const section = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : []).find(item => item.keys.includes(key))
+    const section = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined).find(item => item.keys.includes(key))
     if (!section) return
     state.search = ''
     state.changedOnly = false
@@ -308,7 +308,7 @@ function drawSettingsTabContent(): void {
   if (input && input.value !== state.search) input.value = state.search
   const terms = searchTerms(state.search)
   const filtering = terms.length > 0 || state.changedOnly
-  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
+  const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : undefined)
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const parent = parents[state.settingsTab]
   const breadcrumb = el('breadcrumb')!

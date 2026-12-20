@@ -1,4 +1,12 @@
 export default {
+  "Manual": "Manuale",
+  "Dual GPU (Experimental)": "Due GPU (sperimentale)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "Puoi usare due GPU NVIDIA di modelli diversi. Per generare fotogrammi con DLSS INT8, usa le impostazioni esistenti di INT8 e generazione fotogrammi.",
+  "Render GPU": "GPU di rendering",
+  "Display GPU": "GPU di visualizzazione",
+  "No active display": "Nessuno schermo attivo",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "Verrà usata una GPU. La modalità automatica richiede esattamente due GPU NVIDIA, di cui una sola con schermi attivi.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "Impossibile avviare. Scegli due GPU diverse e uno schermo attivo sulla GPU di visualizzazione.",
   "Launcher and core builds differ. Shader preparation may fail.": "Il launcher e il core sono di build diverse. La preparazione degli shader potrebbe non riuscire.",
   "No matching bundled vodka.exe found.": "Nessun vodka.exe incluso corrisponde al launcher.",
   "Use bundled vodka.exe": "Usa vodka.exe incluso",

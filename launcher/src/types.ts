@@ -37,6 +37,9 @@ export interface Paths {
 
 export interface LaunchOptions {
   console: string
+  dualGpuMode: 'off' | 'auto' | 'manual'
+  renderGpuPci: string
+  displayGpuPci: string
   resolution: string
   skipIntro: boolean
   streamBudget: number | null
@@ -135,6 +138,12 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface DualGpuAdapter {
+  pci: string
+  name: string
+  outputs: string[]
+}
+
 export interface CoreMismatch {
   launcherBuild: string
   selectedBuild: string
@@ -148,6 +157,7 @@ export interface RuntimeStatus {
 }
 
 export interface Bootstrap {
+  dualGpuAdapters?: DualGpuAdapter[]
   platform: PlatformFacts
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean

@@ -1,6 +1,14 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Manual": "手動",
+  "Dual GPU (Experimental)": "雙 GPU（實驗性）",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "可使用兩款不同型號的 NVIDIA GPU。如需使用 DLSS INT8 畫格生成，請使用現有的 INT8 和畫格生成設定。",
+  "Render GPU": "算繪 GPU",
+  "Display GPU": "顯示 GPU",
+  "No active display": "無啟用中的顯示器",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "將使用單一 GPU。自動模式需要剛好兩個 NVIDIA GPU，且只能有一個連接啟用中的顯示器。",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "無法啟動。請選擇兩個不同的 GPU，並確保顯示 GPU 已連接啟用中的顯示器。",
   "Launcher and core builds differ. Shader preparation may fail.": "啟動器與核心的組建版本不同，著色器準備可能失敗。",
   "No matching bundled vodka.exe found.": "找不到相符的隨附 vodka.exe。",
   "Use bundled vodka.exe": "使用隨附的 vodka.exe",

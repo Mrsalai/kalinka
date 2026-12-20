@@ -52,3 +52,15 @@ node_modules/
 /warm-manifest-v2-*.bin
 /blobs/
 /blobs-*/
+
+# Portable launcher state and optional runtimes kept beside local builds.
+/launcher-config.json
+/launcher-window.json
+/vodka-portable.txt
+/.vodka-install.lock
+/bindings.ini
+/webview/
+/dlss-int8/
+/dlss-nr-compat/
+/ultrawide/
+/shader-replace/

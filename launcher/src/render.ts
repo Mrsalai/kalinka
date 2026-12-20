@@ -24,7 +24,7 @@ import {
 import { getLanguage, t } from './i18n'
 import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
-import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
+import { type Definition, type DualGpuAdapter, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
 
 const TITLE_CASE: Values = {
@@ -585,13 +585,52 @@ function launchChoiceLabel(label: string): string {
   return label === 'Native input' && getLanguage() === 'en' ? 'Native' : t(label)
 }
 
+function gpuLabel(adapter: DualGpuAdapter): string {
+  return `${adapter.pci} · ${adapter.name} · ${adapter.outputs.join(', ') || t('No active display')}`
+}
+
+function dualGpuStatus(): string {
+  const { dualGpuMode, renderGpuPci, displayGpuPci } = state.config.launch
+  const adapters = state.boot.dualGpuAdapters ?? []
+  if (dualGpuMode === 'auto') {
+    const render = adapters.find(adapter => !adapter.outputs.length)
+    const display = adapters.find(adapter => adapter.outputs.length)
+    if (adapters.length !== 2 || !render || !display || render.pci === display.pci) {
+      return tx('Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.')
+    }
+    return `${tx('Render GPU')}: ${esc(gpuLabel(render))}<br>${tx('Display GPU')}: ${esc(gpuLabel(display))}`
+  }
+  if (dualGpuMode === 'manual' && (renderGpuPci === displayGpuPci ||
+      !adapters.some(adapter => adapter.pci === renderGpuPci) ||
+      !adapters.some(adapter => adapter.pci === displayGpuPci && adapter.outputs.length))) {
+    return `<strong role="alert">${tx('Cannot launch. Choose two different GPUs and an active display on the display GPU.')}</strong>`
+  }
+  return ''
+}
+
 function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): string {
+  if (state.config.linux && ['dualGpuMode', 'renderGpuPci', 'displayGpuPci'].includes(field.key)) return ''
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  const status = field.key === 'dualGpuMode' ? dualGpuStatus() : ''
+  if (field.key === 'renderGpuPci' || field.key === 'displayGpuPci') {
+    const manual = state.config.launch.dualGpuMode === 'manual'
+    if (!manual && !modified) return ''
+    dim.disabled = !manual
+    const adapters = (state.boot.dualGpuAdapters ?? [])
+      .filter(adapter => field.key === 'renderGpuPci' || adapter.outputs.length)
+    const choices: [string, string][] = [['', '—']]
+    for (const adapter of adapters) choices.push([adapter.pci, gpuLabel(adapter)])
+    if (val && !adapters.some(adapter => adapter.pci === val)) {
+      choices.push([String(val), t('Missing: {0}', String(val))])
+    }
+    desc = choices.find(([pci]) => pci === val)?.[1] ?? ''
+    field = { ...field, choices }
+  }
 
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
@@ -678,6 +717,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
+        ${status ? `<p class="setting-desc" role="status">${status}</p>` : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"

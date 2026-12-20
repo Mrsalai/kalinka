@@ -1,6 +1,14 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Manual": "手動",
+  "Dual GPU (Experimental)": "デュアル GPU（試験機能）",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "異なるモデルの NVIDIA GPU を 2 基使用できます。DLSS INT8 フレーム生成には、既存の INT8 とフレーム生成の設定を使用してください。",
+  "Render GPU": "レンダリング用 GPU",
+  "Display GPU": "表示用 GPU",
+  "No active display": "有効なディスプレイなし",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "GPU を 1 基使用します。自動選択には NVIDIA GPU がちょうど 2 基必要で、有効なディスプレイは片方だけに接続してください。",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "起動できません。異なる GPU を 2 基選び、表示用 GPU に有効なディスプレイを接続してください。",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

@@ -143,9 +143,11 @@ pub(super) fn prepare_command_for_gpu(
     warp: Option<&std::ffi::OsStr>,
     nvidia_arch: fn() -> Option<String>,
 ) -> Result<Command> {
+    let mut config = config.clone();
+    let ctx = LaunchContext::new(&mut config, kind)?;
     build_for_adapter(
-        &LaunchContext,
-        config,
+        &ctx,
+        &config,
         root,
         kind,
         true,
@@ -380,7 +382,18 @@ fn build_for_adapter(
     {
         child.env("LARP_XESS_FG", rate.to_string());
     }
-    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
+    // The Windows dual-GPU child already chose the display GPU's INT8 path
+    // and disabled frame generation for shader preparation. A probe of the
+    // primary adapter must not override that decision.
+    #[cfg(windows)]
+    let use_single_gpu_plugins = !ctx.uses_dual_gpu();
+    #[cfg(not(windows))]
+    let use_single_gpu_plugins = true;
+    let runtime = if use_single_gpu_plugins {
+        dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch)
+    } else {
+        DlssFg::NoPlugin
+    };
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
         // A stale optional DLL path must not block offline preparation, or

@@ -163,6 +163,7 @@ impl Live {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Xess {
+    DualGpu,
     /// With the highest rate Intel's library offers on this GPU.
     Presents(u32),
     Failed,
@@ -182,6 +183,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         )
     };
     let xess = match xess {
+        Xess::DualGpu => Err(Blocked::Unsupported("XeSS frame generation requires single-GPU mode.")),
         Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
         Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
@@ -238,7 +240,9 @@ fn offered(generator: Generator) -> Result<u32, Blocked> {
 
 /// How every generator stands now.
 pub fn live() -> Live {
-    let xess = if crate::xefg::presents() {
+    let xess = if crate::host::dual_gpu() {
+        Xess::DualGpu
+    } else if crate::xefg::presents() {
         Xess::Presents(crate::xefg::most())
     } else if crate::xefg::failed() {
         Xess::Failed
@@ -265,6 +269,20 @@ mod tests {
     use super::*;
 
     const IDLE: Xess = Xess::Idle { installed: true };
+
+    #[test]
+    fn dual_gpu_only_offers_the_active_display_backend() {
+        let blocked = Blocked::Unsupported("other display backend");
+        for (dlss, fsr, expected) in [
+            (Ok((3, true)), Err(blocked), Backend::Dlss),
+            (Err(blocked), Ok(1), Backend::Fsr),
+        ] {
+            let live = Live { upscaling: true, ..assess(dlss, fsr, Xess::DualGpu) };
+            assert_eq!(live.auto, Some(expected));
+            assert_eq!(live.ready().collect::<Vec<_>>(), vec![expected]);
+            assert!(matches!(live.of(Backend::Xess), Err(Blocked::Unsupported(_))));
+        }
+    }
 
     #[test]
     fn auto_resolves_only_to_a_generator_that_can_run() {

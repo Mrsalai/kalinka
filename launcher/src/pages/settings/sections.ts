@@ -16,7 +16,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Input delay', ['reflex', 'frame_warp']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
     ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
-    ['Experimental', ['neural_rendering', 'neural_rendering_scale']],
+    ['Experimental', ['dualGpuMode', 'renderGpuPci', 'displayGpuPci', 'neural_rendering', 'neural_rendering_scale']],
   ],
   display: [
     ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
@@ -48,10 +48,11 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   ],
 }
 
-export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = []): Section[] {
+export function settingsSections(definitions: Iterable<Definition>, overrides?: readonly string[]): Section[] {
   const sections = settingsTabs.map(tab => {
     const keys = groups[tab.id]!.flatMap(([, keys]) => keys)
-    if (tab.id === 'launcher') keys.push(...overrides.map(id => 'runner-' + id))
+    if (tab.id === 'launcher') keys.push(...(overrides ?? []).map(id => 'runner-' + id))
+    if (overrides && tab.id === 'graphics') return { ...tab, keys: keys.filter(key => !['dualGpuMode', 'renderGpuPci', 'displayGpuPci'].includes(key)) }
     return { ...tab, keys }
   })
   return [...sections,

@@ -1,4 +1,12 @@
 export default {
+  "Manual": "يدوي",
+  "Dual GPU (Experimental)": "بطاقتا رسوميات (تجريبي)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "يمكن استخدام بطاقتي NVIDIA من طرازين مختلفين. لتوليد الإطارات باستخدام DLSS INT8، استخدم إعدادات INT8 وتوليد الإطارات الحالية.",
+  "Render GPU": "بطاقة التصيير",
+  "Display GPU": "بطاقة العرض",
+  "No active display": "لا توجد شاشة نشطة",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "سيتم استخدام بطاقة واحدة. يتطلب الوضع التلقائي بطاقتي NVIDIA فقط، مع شاشات نشطة على إحداهما فقط.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "تعذر التشغيل. اختر بطاقتين مختلفتين وشاشة نشطة متصلة ببطاقة العرض.",
   "Launcher and core builds differ. Shader preparation may fail.": "إصدار المشغّل مختلف عن إصدار النواة. قد يفشل إعداد المظللات.",
   "No matching bundled vodka.exe found.": "لم يُعثر على ملف vodka.exe مرفق مطابق.",
   "Use bundled vodka.exe": "استخدام vodka.exe المرفق",

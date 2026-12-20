@@ -1,5 +1,13 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Manual": "Вручную",
+  "Dual GPU (Experimental)": "Две видеокарты (экспериментально)",
+  "Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.": "Можно использовать две разные модели NVIDIA. Для генерации кадров DLSS INT8 используйте существующие настройки INT8 и генерации кадров.",
+  "Render GPU": "Видеокарта рендеринга",
+  "Display GPU": "Видеокарта вывода",
+  "No active display": "Нет активного дисплея",
+  "Using one GPU. Auto requires exactly two NVIDIA GPUs, only one with active displays.": "Используется одна видеокарта. Для автовыбора нужны ровно две видеокарты NVIDIA, причём активные дисплеи должны быть только у одной из них.",
+  "Cannot launch. Choose two different GPUs and an active display on the display GPU.": "Запуск невозможен. Выберите две разные видеокарты и активный дисплей на видеокарте вывода.",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

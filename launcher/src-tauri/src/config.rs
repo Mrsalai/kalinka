@@ -89,6 +89,9 @@ pub struct LaunchOptions {
     pub vice_city_pack: bool,
     pub dlss_preset: String,
     pub dlss_int8: String,
+    pub dual_gpu_mode: String,
+    pub render_gpu_pci: String,
+    pub display_gpu_pci: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
     /// Zero lets the runtime choose based on the available CPU threads.
@@ -128,6 +131,9 @@ impl LaunchOptions {
         let defaults = Self::default();
         Self {
             mfg_unlocker: defaults.mfg_unlocker,
+            dual_gpu_mode: defaults.dual_gpu_mode,
+            render_gpu_pci: defaults.render_gpu_pci,
+            display_gpu_pci: defaults.display_gpu_pci,
             ultimate_edition: defaults.ultimate_edition,
             vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
@@ -145,6 +151,9 @@ impl LaunchOptions {
     pub(crate) fn with_local_from(&self, local: &Self) -> Self {
         Self {
             mfg_unlocker: local.mfg_unlocker.clone(),
+            dual_gpu_mode: local.dual_gpu_mode.clone(),
+            render_gpu_pci: local.render_gpu_pci.clone(),
+            display_gpu_pci: local.display_gpu_pci.clone(),
             ultimate_edition: local.ultimate_edition,
             vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
@@ -170,6 +179,9 @@ impl Default for LaunchOptions {
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
+            dual_gpu_mode: "off".into(),
+            render_gpu_pci: String::new(),
+            display_gpu_pci: String::new(),
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 0,
@@ -396,6 +408,10 @@ impl Config {
         ensure!(
             DLSS_INT8_MODES.contains(&options.dlss_int8.as_str()),
             "Choose a supported DLSS INT8 mode"
+        );
+        ensure!(
+            matches!(options.dual_gpu_mode.as_str(), "off" | "auto" | "manual"),
+            "Choose a supported dual GPU mode"
         );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -729,6 +745,22 @@ mod tests {
             assert_eq!(loaded.active_profile, expected);
             assert_eq!(Config::load(base).unwrap(), loaded);
         }
+    }
+
+    #[test]
+    fn dual_gpu_selection_stays_local_when_switching_profiles() {
+        let mut config: Config = serde_json::from_str(
+            r#"{"launch":{"dualGpuMode":"manual","renderGpuPci":"01:00.0","displayGpuPci":"03:00.0"}}"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let portable = config.launch.portable();
+        assert_eq!(portable, LaunchOptions::default());
+        assert_eq!(portable.with_local_from(&config.launch), config.launch);
+        config.launch.dual_gpu_mode = "auto".into();
+        config.validate().unwrap();
+        config.launch.dual_gpu_mode = "unsupported".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

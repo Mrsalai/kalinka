@@ -82,6 +82,15 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 
 export const launchFields: LaunchFieldMeta[] = [
   {
+    key: 'dualGpuMode',
+    label: 'Dual GPU (Experimental)',
+    description: 'Two NVIDIA GPUs can be different models. For DLSS INT8 Frame Generation, use the existing INT8 and Frame Generation settings.',
+    control: 'select',
+    choices: [['off', 'Off'], ['auto', 'Auto'], ['manual', 'Manual']],
+  },
+  { key: 'renderGpuPci', label: 'Render GPU', description: '', control: 'select' },
+  { key: 'displayGpuPci', label: 'Display GPU', description: '', control: 'select' },
+  {
     key: 'console',
     label: 'Console profile',
     description: 'Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).',

@@ -25,6 +25,10 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod dual;
+mod dual_detect;
+
+pub(crate) fn dual_gpu() -> bool { dual::requested() }
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -2269,6 +2273,14 @@ pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
+    if status.is_ok() && let Some(display) = dual::OUTPUT.get() {
+        // SAFETY: the display device is published for the lifetime of the process.
+        let display_status = unsafe { display.device.GetDeviceRemovedReason() };
+        if display_status.is_err() {
+            let details = generic_failure_details(format_args!("display GPU: {what}"), display_status, code);
+            finish_failure(Some(host), details)
+        }
+    }
     let details = generic_failure_details(what, status, code);
     finish_failure(Some(host), details)
 }
@@ -2726,6 +2738,10 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    if dual::requested() {
+        let (render, _) = dual::pair()?;
+        adapters = vec![render];
+    }
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
@@ -2778,7 +2794,7 @@ fn checked_device(
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
             if usage == HostUse::Gameplay {
-                crate::streamline::load_mfg_unlocker();
+                if !dual::requested() { crate::streamline::load_mfg_unlocker(); }
                 crate::streamline::load_dlss_int8();
             }
             #[cfg(feature = "aftermath")]
@@ -3097,7 +3113,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
-                crate::streamline::init(&device);
+                let presentation_device = if crate::streamline::display_int8_fg() {
+                    &dual::Output::get(&device)?.device
+                } else {
+                    &device
+                };
+                crate::streamline::init(presentation_device);
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
@@ -13533,8 +13554,36 @@ impl Host {
         Ok(())
     }
 
-    /// The adapter selected for this device, never the title's emulated adapter.
+    pub(crate) fn nr_memory(&self, refresh: bool) -> (u32, Option<crate::cardmem::Figures>) {
+        if let Some(o) = dual::OUTPUT.get() {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: the display adapter owns this local video memory segment.
+            let figures = unsafe { o.adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+                .ok().map(|_| crate::cardmem::Figures { budget: info.Budget, system: info.Budget, used: info.CurrentUsage });
+            return (0, figures);
+        }
+        let memory = if refresh { crate::cardmem::fresh_figures() } else { crate::cardmem::figures() };
+        (crate::cardmem::pressure_level(), memory)
+    }
+
+    pub(crate) fn nr_device(&self) -> &ID3D12Device {
+        dual::OUTPUT.get().map_or(&self.device, |o| &o.device)
+    }
+
+    pub(crate) fn run_nr(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        if let Some(o) = dual::OUTPUT.get() {
+            // SAFETY: all NR resources, the closed list and fence are from nr_device().
+            unsafe {
+                o.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                return o.queue.Signal(fence, value);
+            }
+        }
+        self.run_own_over_picture(list, fence, value)
+    }
+
+    /// The adapter on which neural rendering runs.
     pub(crate) fn nr_adapter(&self) -> Option<DXGI_ADAPTER_DESC1> {
+        if let Some(o) = dual::OUTPUT.get() { return Some(o.desc); }
         // SAFETY: a live DXGI adapter, queried once when NR is requested.
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()
     }
@@ -18043,6 +18092,7 @@ fn present_max_inflight_waits_for_oldest_unfinished_flight_in_reused_slots() {
 }
 
 struct Presenter {
+    bridge: Option<dual::Bridge>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -18814,6 +18864,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(b) = &p.bridge {
+                b.drain().unwrap_or_else(|e| fail(format_args!("dual GPU resize fence: {e}")));
+            }
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
@@ -18826,6 +18879,9 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
+                    if let Some(b) = &mut p.bridge {
+                        b.resize(self, width, height, format).unwrap_or_else(|e| fail(format_args!("dual GPU resize: {e}")));
+                    }
                     (p.width, p.height, p.format) = (width, height, format);
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
@@ -18858,7 +18914,11 @@ impl Host {
         }
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
-        let enhanced = crate::dlss::nr::present(self, shown, size, format);
+        let enhanced = if p.bridge.is_some() {
+            None // NR runs on the display device after the cross-adapter copy.
+        } else {
+            crate::dlss::nr::present(self, shown, size, format, None)
+        };
         let shown = enhanced.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
@@ -18867,11 +18927,11 @@ impl Host {
         let diagnostic_capture = crate::capture::wanted(frame);
         let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        let xefg = crate::xefg::presents();
+        let xefg = p.bridge.is_none() && crate::xefg::presents();
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = p.bridge.is_none() && !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, None);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -18879,9 +18939,9 @@ impl Host {
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            let back = match &mut p.bridge {
+                Some(b) => b.target().unwrap_or_else(|e| fail(format_args!("dual GPU target: {e}"))),
+                None => p.swap_chain.GetBuffer::<ID3D12Resource>(p.swap_chain.GetCurrentBackBufferIndex()).ok()?,
             };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -19018,6 +19078,10 @@ impl Host {
                     0
                 }
             };
+            let handled = p.bridge.as_mut().is_some_and(|b| {
+                b.forward(self, &p.swap_chain, size, format, read_now)
+                    .unwrap_or_else(|e| fail(format_args!("dual GPU transfer: {e}")))
+            });
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -19032,7 +19096,7 @@ impl Host {
                 let hdr_paper_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
                 let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white });
             }
-            {
+            if !handled {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 #[cfg(windows)]
@@ -19089,9 +19153,14 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
-            if !crate::xefg::on() {
+            let bridge = if dual::requested() {
+                Some(dual::Bridge::new(self, width, height, format)?)
+            } else { None };
+            if !crate::xefg::on() && (bridge.is_none() || crate::streamline::display_int8_fg()) {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
+                } else if bridge.is_some() && crate::streamline::active() {
+                    crate::dlssfg::display_proxy_failed();
                 }
             }
             // Presents that the screen's refresh does not hold, where the
@@ -19143,7 +19212,9 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = if let Some(intel) =
+            let swap_chain = if let Some(b) = &bridge {
+                factory.CreateSwapChainForHwnd(&b.output.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+            } else if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
@@ -19211,6 +19282,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                bridge,
                 swap_chain,
                 width,
                 height,

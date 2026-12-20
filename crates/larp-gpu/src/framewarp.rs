@@ -332,7 +332,7 @@ pub fn mode() -> Mode {
 /// Fast-path check: true when Reflex 2 Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+    !crate::host::dual_gpu() && MODE.load(Ordering::Relaxed) != Mode::Off as u8
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.

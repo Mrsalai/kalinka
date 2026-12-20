@@ -401,7 +401,9 @@ pub(crate) fn refused() -> Option<Cause> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    load_mfg_unlocker();
+    if !crate::host::dual_gpu() {
+        load_mfg_unlocker();
+    }
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
@@ -505,6 +507,12 @@ fn dlss_int8_fg() -> bool {
         Ok("0") => false,
         _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
     }
+
+}
+
+pub(crate) fn display_int8_fg() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::host::dual_gpu() && dlss_int8_wanted() && dlss_int8_fg())
 }
 
 /// Whether `LARP_DLSS_INT8` asks for a mode (the proxy will be loaded).

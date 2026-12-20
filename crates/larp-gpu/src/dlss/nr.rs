@@ -991,7 +991,7 @@ impl State {
     fn new(host: &Host) -> Option<State> {
         // SAFETY: plain object creation.
         let fence = unsafe {
-            host.device
+            host.nr_device()
                 .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
         }
         .ok()?;
@@ -1008,7 +1008,7 @@ impl State {
             last_serial: 0,
             epoch: epoch(),
             resolution: Resolution::new(scale()),
-            timer: timing::Timer::new(host),
+            timer: if crate::host::dual_gpu() { None } else { timing::Timer::new(host) },
             gap: true,
             failures: 0,
         })
@@ -1061,9 +1061,9 @@ impl State {
                 let made = unsafe {
                     (|| -> windows::core::Result<OwnList> {
                         let allocator: ID3D12CommandAllocator = host
-                            .device
+                            .nr_device()
                             .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                        let list: ID3D12GraphicsCommandList = host.nr_device().CreateCommandList(
                             0,
                             D3D12_COMMAND_LIST_TYPE_DIRECT,
                             &allocator,
@@ -1106,7 +1106,7 @@ impl State {
         }
         // The queue may have accepted the list before signalling failed:
         // what it names cannot be let go without the fence.
-        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
+        if let Err(error) = host.run_nr(&own.list, &self.fence, self.sent + 1) {
             crate::host::fail_hr(error.code(), format_args!(
                 "DLSS neural rendering: a submitted list could not be tracked ({error})"
             ));
@@ -1146,7 +1146,7 @@ fn texture(
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     unsafe {
-        host.device.CreateCommittedResource(
+        host.nr_device().CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             &desc,
@@ -1301,6 +1301,7 @@ pub(crate) fn present(
     shown: &HostTexture,
     size: [u32; 2],
     format: DXGI_FORMAT,
+    transferred: Option<(u64, Option<crate::dlssfg::NrInputs>)>,
 ) -> Option<Arc<HostTexture>> {
     if !asked() || CLOSED.load(Relaxed) || GIVEN_UP.get().is_some() || !crate::dlss::on() {
         if NEEDS_CLEANUP.load(Relaxed) || PAUSE.load(Relaxed) != 0 {
@@ -1314,10 +1315,11 @@ pub(crate) fn present(
     }
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
+    let (pressure, memory) = host.nr_memory(false);
     if presenter.memory_blocked(
         frame,
-        crate::cardmem::pressure_level(),
-        crate::cardmem::figures(),
+        pressure,
+        memory,
         size,
         work_size(size, scale()),
     ) {
@@ -1356,6 +1358,7 @@ pub(crate) fn present(
         format,
         &mut presenter.state,
         evidence,
+        transferred,
         &mut enhanced,
     );
     let blocked = PAUSE.load(Relaxed);
@@ -1405,13 +1408,18 @@ fn evaluate(
     format: DXGI_FORMAT,
     guard: &mut Option<State>,
     evidence: &runtime::Evidence,
+    transferred: Option<(u64, Option<crate::dlssfg::NrInputs>)>,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
     let current = epoch();
     if current == 0 {
         return;
     }
-    let inputs = crate::dlssfg::peek_for_nr(current);
+    let inputs = match transferred {
+        Some((token, inputs)) if token == current => inputs,
+        Some(_) => None,
+        None => crate::dlssfg::peek_for_nr(current),
+    };
     if guard.is_none() && inputs.is_none() {
         NO_INPUTS.fetch_add(1, Relaxed);
         return;
@@ -1443,9 +1451,9 @@ fn evaluate(
     let kind = picture(desc.Format, hdr).filter(|p| valid_surface(&desc, size, format, *p));
     let Some(kind) = kind.filter(|p| {
         s.made_for.is_some_and(|m| m.picture == *p)
-            || (usable(&host.device, p.view, false, false)
-                && usable(&host.device, p.store, true, false)
-                && usable(&host.device, PROXY_FORMAT, true, true))
+            || (usable(host.nr_device(), p.view, false, false)
+                && usable(host.nr_device(), p.store, true, false)
+                && usable(host.nr_device(), PROXY_FORMAT, true, true))
     }) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1461,7 +1469,7 @@ fn evaluate(
         return aside(s, &NOT_THIS_PICTURE);
     };
     if s.pass.is_none() {
-        match Pass::new(&host.device) {
+        match Pass::new(host.nr_device()) {
             Ok(pass) => s.pass = Some(pass),
             Err(why) => return give_up(why),
         }
@@ -1478,7 +1486,7 @@ fn evaluate(
         // are made again.
         s.retire_made();
         s.reap();
-        if !fits_budget(crate::cardmem::fresh_figures(), size, work) {
+        if !fits_budget(host.nr_memory(true).1, size, work) {
             return pause(MEMORY);
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;

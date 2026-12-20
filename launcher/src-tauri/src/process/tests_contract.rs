@@ -517,6 +517,10 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 child.env(key, "stale");
             }
             child.env("larp_hdr", "mixed case");
+            child
+                .env("vodka_dual_gpu", "1")
+                .env("VODKA_GPU_SUBSYSTEMS", "stale")
+                .env("VODKA_GPU_PCI", "stale");
             for key in [
                 "PIPELINE_WORKERS",
                 "RT_FAST_TRACE",
@@ -552,6 +556,11 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                if kind != Kind::Profile {
+                    for key in ["VODKA_DUAL_GPU", "VODKA_GPU_SUBSYSTEMS", "VODKA_GPU_PCI"] {
+                        expected.insert(key.into(), None);
+                    }
+                }
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),
