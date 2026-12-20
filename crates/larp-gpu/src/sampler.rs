@@ -55,7 +55,10 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised(
+                    self.anisotropy.clamp(1, 16),
+                    crate::vendor::policy().anisotropy_floor,
+                )
             } else {
                 1
             },
@@ -92,6 +95,16 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
     };
     let sum = if secondary == 0.0 { primary } else { primary + secondary };
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+/// The level an anisotropic sampler filters at on the host: the title's
+/// `level`, raised to `floor` (`LARP_ANISOTROPY`, `crate::vendor`). Never
+/// lowered, and a sampler the title left at 1x stays at 1x.
+pub(crate) fn raised(level: u32, floor: Option<u32>) -> u32 {
+    match floor {
+        Some(floor) if level > 1 => level.max(floor).min(16),
+        _ => level,
+    }
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -148,6 +161,16 @@ mod tests {
         assert_eq!(level_bias(-0.0, -1.5, false).to_bits(), (-0.0f32).to_bits());
         assert_eq!(level_bias(-0.25, -2.0, false).to_bits(), (-0.25f32).to_bits());
         assert_eq!(level_bias(f32::NAN, -2.0, false).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn anisotropic_levels_are_raised_to_the_floor_and_never_lowered() {
+        assert_eq!(raised(4, None), 4);
+        assert_eq!(raised(4, Some(16)), 16);
+        assert_eq!(raised(2, Some(8)), 8);
+        assert_eq!(raised(16, Some(8)), 16);
+        assert_eq!(raised(1, Some(16)), 1);
+        assert_eq!(raised(32, Some(8)), 16);
     }
 
     #[test]
