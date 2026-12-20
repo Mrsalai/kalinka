@@ -1628,7 +1628,8 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, &[], 256).map(|(gpu, range, _)| (gpu, range))).is_none());
+        let mut cached = None;
+        assert!(prepare(super::title_scratch(0, &[], 256, &mut cached).map(|(gpu, range, _)| (gpu, range))).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -1638,6 +1639,80 @@ mod generation_tests {
         assert_eq!(v.pending.len(), 1);
         assert!(v.publish(&standing, submission));
         assert_eq!(super::checked_title_scratch(0x1000, 1024, 1024), Some((0x1000, 1024)));
+    }
+
+    #[test]
+    fn batch_standings_and_cached_scratch_match_interleaved_semantics() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, StandingQuery, resolve_batch_standings,
+            resolve_cached_scratch, standing_after_discards,
+        };
+
+        // Full builds only: MAP lookup closure is never invoked.
+        let mut map_calls = 0usize;
+        let full_only = [StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 }];
+        let standings = resolve_batch_standings(full_only, full_only.len(), false, false, |_| {
+            map_calls += 1;
+        });
+        assert_eq!(map_calls, 0);
+        assert_eq!(standings.as_slice(), &[None]);
+
+        // Mixed batch: one full build, one compatible refit, one incompatible refit,
+        // and a repeated dest whose first placement is refused (discarded).
+        let mixed = [
+            StandingQuery { dest: 0x1000, flags: ALLOW_UPDATE, top: false, geom_sig: 7 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+            StandingQuery { dest: 0x3000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 99 },
+            StandingQuery { dest: 0x2000, flags: ALLOW_UPDATE | PERFORM_UPDATE, top: false, geom_sig: 42 },
+        ];
+        let standings = resolve_batch_standings(mixed, mixed.len(), true, true, |visit| {
+            map_calls += 1;
+            visit(&|dest| match dest {
+                0x2000 => Some(((false, true, ALLOW_UPDATE, 42), 8192)),
+                // Compaction mismatch under keep_compaction=true promotes refit to full build.
+                0x3000 => Some(((false, true, ALLOW_UPDATE | ALLOW_COMPACTION, 99), 4096)),
+                _ => None,
+            });
+        });
+        assert_eq!(map_calls, 1);
+        assert_eq!(standings.as_slice(), &[None, Some(8192), None, Some(8192)]);
+
+        // If job 1's `placed()` refuses 0x2000 and calls `discard(0x2000)`, job 3
+        // sees `None` instead of the pre-discard standing size.
+        let discarded = [0x2000u64];
+        assert_eq!(standing_after_discards(standings[1], 0x2000, &[]), Some(8192));
+        assert_eq!(standing_after_discards(standings[3], 0x2000, &discarded), None);
+        assert_eq!(standing_after_discards(Some(1024), 0x4000, &discarded), Some(1024));
+
+        // Cached scratch skips `pieces::holds` when outside range, rejects when
+        // pieces hold the address, and reuses when inside range and unheld.
+        let cached = Some(77u32);
+        let mut pieces_checked = 0usize;
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| false, || {
+                pieces_checked += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 0);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                true
+            }),
+            None
+        );
+        assert_eq!(pieces_checked, 1);
+        assert_eq!(
+            resolve_cached_scratch(&cached, |_| true, || {
+                pieces_checked += 1;
+                false
+            }),
+            Some(77)
+        );
+        assert_eq!(pieces_checked, 2);
+        assert_eq!(resolve_cached_scratch::<u32>(&None, |_| true, || false), None);
     }
 
     #[test]
@@ -3769,7 +3844,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let keep_compaction = crate::vendor::policy().keep_blas_compaction;
-    let mut jobs = Vec::new();
+    let mut candidates: smallvec::SmallVec<[(usize, Job); 16]> = smallvec::SmallVec::new();
+    let mut has_updates = false;
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -3777,39 +3853,115 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            // In particular a Radeon compaction-flag mismatch promotes the
-            // refit to a full build. Place an oversized BLAS in a slab now,
-            // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
-                let m = map_read();
-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(
-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, keep_compaction,
-                    );
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
-                })
-            } else {
-                None
-            };
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
-            let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            job.placement = placement;
-            job.scratch = Some(scratch);
-            jobs.push(job);
+            has_updates |= job.flags & PERFORM_UPDATE != 0;
+            candidates.push((i as usize, job));
         }
     }
+    // Resolve standing update sizes under a single MAP read lock per batch
+    // instead of re-acquiring MAP on every refit job.
+    let standings = resolve_batch_standings(
+        candidates.iter().map(|(_, job)| StandingQuery {
+            dest: job.dest,
+            flags: job.flags,
+            top: job.top,
+            geom_sig: job.geom_sig,
+        }),
+        candidates.len(),
+        has_updates,
+        keep_compaction,
+        |visit| {
+            let m = map_read();
+            if let Some(m) = m.as_ref() {
+                visit(&|d| m.get(&d).map(|s| (s.update_source(), s.size)));
+            }
+        },
+    );
+    let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut discarded: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::new();
+    let mut jobs = Vec::with_capacity(candidates.len());
+    for ((i, mut job), standing) in candidates.into_iter().zip(standings) {
+        // A refused `placed()` calls `discard(dest)`, removing that entry from
+        // `MAP`. Mirror that for any later job targeting the same `dest` in
+        // this batch so the batched lookup stays equivalent to interleaved reads.
+        let standing = standing_after_discards(standing, job.dest, &discarded);
+        // An update writes where its source stands and needs the source's bytes (D3D12: "the
+        // memory requirement for the output acceleration structure is the same as in the
+        // input"), not a full build's: the title updates a compacted structure in the range
+        // it allocated at the compacted size. An update with no structure to update is made
+        // a full build ([`record_jobs`]) and needs a full build's.
+        // In particular a Radeon compaction-flag mismatch promotes the
+        // refit to a full build. Place an oversized BLAS in a slab now,
+        // while it is safe to consult the title's allocation table.
+        let (need, what) = match standing {
+            Some(size) => (size, "an update"),
+            None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
+            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+        };
+        let scratch_need = job.scratch_size(standing.is_some());
+        let Some(scratch) = title_scratch(scratches[i], &ordered_scratches, scratch_need, &mut last_scratch) else { continue };
+        let Some(placement) = placed(job.dest, need, job.top, what) else {
+            discarded.push(job.dest);
+            continue;
+        };
+        job.placement = placement;
+        job.scratch = Some(scratch);
+        jobs.push(job);
+    }
     record(list, jobs, false);
+}
+
+#[derive(Clone, Copy)]
+struct StandingQuery {
+    dest: u64,
+    flags: u32,
+    top: bool,
+    geom_sig: u64,
+}
+
+fn resolve_batch_standings(
+    queries: impl IntoIterator<Item = StandingQuery>,
+    len: usize,
+    has_updates: bool,
+    keep_compaction: bool,
+    with_map: impl FnOnce(&mut dyn FnMut(&dyn Fn(u64) -> Option<((bool, bool, u32, u64), u64)>)),
+) -> smallvec::SmallVec<[Option<u64>; 16]> {
+    let mut standings: smallvec::SmallVec<[Option<u64>; 16]> = smallvec::smallvec![None; len];
+    if !has_updates {
+        return standings;
+    }
+    let mut queries = Some(queries);
+    with_map(&mut |lookup| {
+        if let Some(iter) = queries.take() {
+            for (slot, q) in standings.iter_mut().zip(iter) {
+                if q.flags & PERFORM_UPDATE != 0 {
+                    *slot = lookup(q.dest).and_then(|(source, size)| {
+                        let flags = resolved_build_flags(q.flags, Some(source), q.top, q.geom_sig, keep_compaction);
+                        (flags & PERFORM_UPDATE != 0).then_some(size)
+                    });
+                }
+            }
+        }
+    });
+    standings
+}
+
+#[inline]
+fn standing_after_discards(standing: Option<u64>, dest: u64, discarded: &[u64]) -> Option<u64> {
+    if !discarded.is_empty() && discarded.contains(&dest) {
+        None
+    } else {
+        standing
+    }
+}
+
+#[inline]
+fn resolve_cached_scratch<T: Clone>(
+    cached: &Option<T>,
+    offset_in: impl FnOnce(&T) -> bool,
+    pieces_held: impl FnOnce() -> bool,
+) -> Option<T> {
+    let hit = cached.as_ref()?;
+    (offset_in(hit) && !pieces_held()).then(|| hit.clone())
 }
 
 impl Job {
@@ -3844,21 +3996,34 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
+fn title_scratch(
+    at: u64,
+    all: &[u64],
+    need: u64,
+    cached: &mut Option<Arc<crate::shadow::Shadow>>,
+) -> Option<(u64, u64, ID3D12Resource)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                "host ray tracing: a build's scratch is not in memory the card owns; refused"
-            );
-        });
-        C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
-        return None;
+    let copy = if let Some(hit) =
+        resolve_cached_scratch(cached, |c| c.offset_in(at).is_some(), || crate::pieces::holds(at, 1))
+    {
+        hit
+    } else {
+        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "host ray tracing: a build's scratch is not in memory the card owns; refused"
+                );
+            });
+            C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        *cached = Some(found.clone());
+        found
     };
     let left = copy.left(at);
     let range = scratch_range(all, at, left);

@@ -121,9 +121,42 @@ fn address(desc: &[u32; 16]) -> u64 {
     u64::from(desc[10]) | u64::from(desc[11]) << 32
 }
 
+#[inline]
+fn left_counter(found: crate::resource::ObjectAt) -> usize {
+    match found {
+        crate::resource::ObjectAt::HostWritten => LEFT_HOST_WRITTEN,
+        crate::resource::ObjectAt::Created => LEFT_CREATED,
+    }
+}
+
+/// Single-lookup classification of a placed shader view for `create_placed_srv`:
+/// skips buffer views immediately, returns `true` if `crate::texevents` takes
+/// the texture view, or counts why it left the registry on the same lookup
+/// without acquiring `crate::resource::object_at` twice.
+pub(crate) fn take_or_leave_placed(view: &View) -> bool {
+    let View::Placed(false, resource, desc) = view else {
+        return false;
+    };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let addr = address(desc);
+    if crate::mips::is_handle(addr) {
+        return true;
+    }
+    match crate::resource::object_at(addr) {
+        None => true,
+        Some(found) => {
+            add(left_counter(found), 1);
+            false
+        }
+    }
+}
+
 /// Whether `view` is the registry's: a shader view of a texture placed in
 /// memory where no texture object lies, or of a mip handle
 /// (`crate::mips`).
+#[allow(dead_code)]
 pub(crate) fn takes(view: &View) -> bool {
     matches!(view, View::Placed(false, r, d) if r[0] != BUFFER
         && (crate::mips::is_handle(address(d)) || crate::resource::object_at(address(d)).is_none()))
@@ -2738,6 +2771,7 @@ pub(crate) fn take_test_mirror(handle: u64) -> bool {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+#[allow(dead_code)]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -8080,6 +8114,30 @@ mod filled_tests {
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+
+    #[test]
+    fn take_or_leave_placed_matches_takes_and_skips_buffers_and_uavs() {
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = super::BUFFER;
+        let mut tex_res = [0u32; 14];
+        tex_res[0] = 3; // Texture2D
+        let mut desc = [0u32; 16];
+        // Distinct unbacked test address (no host texture object registered).
+        let unbacked = 0x7FFF_EE00_1000u64;
+        desc[10] = unbacked as u32;
+        desc[11] = (unbacked >> 32) as u32;
+
+        let buf_srv = crate::descriptor::View::Placed(false, buf_res, desc);
+        let tex_uav = crate::descriptor::View::Placed(true, tex_res, desc);
+        let tex_srv = crate::descriptor::View::Placed(false, tex_res, desc);
+
+        assert!(!super::take_or_leave_placed(&buf_srv));
+        assert!(!super::take_or_leave_placed(&tex_uav));
+        assert!(super::take_or_leave_placed(&tex_srv));
+        assert_eq!(super::take_or_leave_placed(&tex_srv), super::takes(&tex_srv));
+        assert_eq!(super::left_counter(crate::resource::ObjectAt::HostWritten), super::LEFT_HOST_WRITTEN);
+        assert_eq!(super::left_counter(crate::resource::ObjectAt::Created), super::LEFT_CREATED);
     }
 }
 
