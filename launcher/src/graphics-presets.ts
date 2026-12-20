@@ -1,3 +1,4 @@
+import { advancedShadowFields } from './controls'
 import { t } from './i18n'
 import { flushSettingWrites, forkDefaultProfile, saveConfig } from './persistence'
 import { dlssFgStackState, isNvidiaGpu, settingValue } from './render'
@@ -34,7 +35,7 @@ const proDetail: Values = {
   directional_shadow_quality: 'high',
   local_shadow_quality: 'high',
   shadow_soft_shadows: 'high',
-  directional_screen_space_shadow_quality: '2',
+  directional_screen_space_shadow_quality: 'high',
   lighting_quality: 'high',
   particle_quality: 'high',
   subsurface_scatter_quality: 'high',
@@ -229,7 +230,7 @@ export function experimentalOverrides(): string[] {
   // A Pro profile can have extra overrides. Keep its curated detail intact.
   const pro = activeConsoleProfile() === 'ps5-pro'
   return [...state.definitions.values()]
-    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && !(pro && settingValue(key) === proDetail[key]))
+    .filter(({ advanced, key }) => advanced && !advancedShadowFields.includes(key) && settingValue(key) !== 'default' && !(pro && settingValue(key) === proDetail[key]))
     .map(def => def.key)
 }
 

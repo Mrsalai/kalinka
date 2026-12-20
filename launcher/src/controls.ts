@@ -562,6 +562,14 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
+/** The title's own sun-shadow levels (Console keeps the console profile's). */
+export const advancedShadowFields: string[] = [
+  'directional_shadow_quality',
+  'directional_screen_space_shadow_quality',
+  'shadow_soft_shadows',
+  'shadow_grass_shadows',
+]
+
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
@@ -591,6 +599,10 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
+  directional_shadow_quality: "Detail of the sun's shadows. Higher levels give sharper, steadier shadows but cost GPU time and video memory. Console keeps the console profile's level.",
+  directional_screen_space_shadow_quality: "Fine contact shadows added on screen where the sun's shadows lack detail. Higher levels cost GPU time. Console keeps the console profile's level.",
+  shadow_soft_shadows: "Smooths the edges of shadows. Higher levels cost GPU time. Console keeps the console profile's level.",
+  shadow_grass_shadows: "Shadows cast by grass and small plants. Higher levels cost GPU time. Console keeps the console profile's level.",
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',

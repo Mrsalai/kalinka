@@ -1,4 +1,4 @@
-import { keybindGroups, settingsTabs } from '../../controls'
+import { advancedShadowFields, keybindGroups, settingsTabs } from '../../controls'
 import type { Definition, SettingsTab } from '../../types'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
@@ -42,6 +42,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
   advanced: [
     ['Rendering', ['dlssPreset', 'dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'motion_blur_scale', 'motion_blur_limit']],
     ['Performance', ['asyncCompute', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'gpuCrashDiagnostics']],
+    ['Shadows', advancedShadowFields],
     ['Memory', ['cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
     ['Presentation', ['allowTearing', 'sync_interval']],
     ['Overrides', ['experimental', 'mfgUnlocker', 'shaderReplace', 'driverProfile']],
@@ -56,7 +57,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
   })
   return [...sections,
     { id: 'keybinds', label: 'Key bindings', keys: keybindGroups.flatMap(group => group.actions.map(action => action.key)) },
-    { id: 'experimental', label: 'Engine overrides', keys: [...definitions].filter(def => def.advanced).map(def => def.key) },
+    { id: 'experimental', label: 'Engine overrides', keys: [...definitions].filter(def => def.advanced && !advancedShadowFields.includes(def.key)).map(def => def.key) },
     { id: 'version', label: 'Version', keys: [] },
   ]
 }

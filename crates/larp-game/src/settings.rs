@@ -1028,7 +1028,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, QUALITY, When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
@@ -1121,6 +1121,20 @@ mod tests {
         for c in def.choices {
             assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
             assert_eq!(c.value.fract(), 0.0);
+        }
+    }
+
+    #[test]
+    fn shadow_levels_name_the_titles_numbers() {
+        for key in [
+            "directional_shadow_quality",
+            "directional_screen_space_shadow_quality",
+            "shadow_soft_shadows",
+            "shadow_grass_shadows",
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let levels: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(levels, [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)], "{key}");
         }
     }
 

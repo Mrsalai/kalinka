@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
+  advancedShadowFields, autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -62,7 +62,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
   const sections = settingsSections(definitions)
   assert.equal(sections.length, 9)
   assert.equal(raw.length, 81)
-  assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
+  assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]).filter(key => !advancedShadowFields.includes(key)))
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
@@ -713,4 +713,21 @@ test('index.html avoids inline <style> tags and Tauri CSP explicitly allows styl
   assert.doesNotMatch(html, /<style[\s>]/i)
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
   assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
+})
+
+test('Advanced offers the sun-shadow levels with Console as the profile value, explained in every language', async () => {
+  const advanced = settingsSections(definitions).find(s => s.id === 'advanced').keys
+  const shadows = ['directional_shadow_quality', 'directional_screen_space_shadow_quality', 'shadow_soft_shadows', 'shadow_grass_shadows']
+  assert.deepEqual(advancedShadowFields, shadows)
+  for (const key of shadows) {
+    assert.ok(advanced.includes(key) && raw.some(m => m[1] === key), key)
+    assert.match(friendlyDescriptions[key], /GPU time.*Console keeps the console profile's level\.$/)
+  }
+  const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
+  assert.equal(locales.length, 13)
+  for (const code of locales) {
+    await setLanguage(code, null)
+    for (const key of shadows) assert.notEqual(t(friendlyDescriptions[key]), friendlyDescriptions[key], code + ' ' + key)
+  }
+  await setLanguage('en', null)
 })
