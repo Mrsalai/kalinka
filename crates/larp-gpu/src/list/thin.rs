@@ -569,6 +569,8 @@ static WORK: Condvar = Condvar::new();
 // draining a non-required background list yields at the very next chunk boundary
 // (1 chunk) so required work never waits behind multi-chunk future-frame lists.
 const WORKER_QUANTUM: usize = 1;
+/// Rate-limited breakdown logging above this submission wall time.
+const SLOW_SUBMIT_US: u64 = 25_000;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -845,14 +847,16 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
-///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
+/// - `Demand` (default / `demand` / `auto`): steady-state `ABOVE_NORMAL` (+1),
+///   matching the layer's capped title threads so background translation drains
+///   lists while the title still records instead of piling up for submission,
+///   with instant priority inheritance to `HIGHEST` (+2) while translating a
+///   `required` recording for a blocked submission (or a recording a waiter is
+///   actively blocked on), so a translator carrying the submission critical path
+///   outranks every non-realtime title thread.
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `HIGHEST` (+2) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -889,8 +893,8 @@ impl PriorityMode {
         match self {
             Self::Normal => "normal",
             Self::NormalUnthrottled => "normal-unthrottled",
-            Self::Demand => "demand_above_normal",
-            Self::AboveNormal => "above_normal",
+            Self::Demand => "demand_high",
+            Self::AboveNormal => "high",
         }
     }
 }
@@ -950,10 +954,10 @@ fn duplicate_current_thread_handle() -> usize {
 }
 
 #[cfg(windows)]
-fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+fn set_thread_priority_os(handle: usize, is_self: bool, boosted: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
@@ -963,14 +967,62 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if boosted { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
 
 #[cfg(not(windows))]
-fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+fn set_thread_priority_os(_handle: usize, _is_self: bool, _boosted: bool) -> bool {
     false
+}
+
+/// Raises the submitting thread to `HIGHEST` while it drains list translation
+/// (inline work and waits) so other title threads cannot delay the submission
+/// critical path. Restores the exact prior priority; never lowers a thread
+/// that was already at or above `HIGHEST`.
+struct SubmitPriority {
+    #[cfg(windows)]
+    previous: i32,
+}
+
+impl SubmitPriority {
+    fn raise() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // SAFETY: synchronous calls on the calling thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                let previous = GetThreadPriority(thread);
+                if previous != i32::MAX && previous < THREAD_PRIORITY_HIGHEST
+                    && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0
+                {
+                    return Self { previous };
+                }
+            }
+            Self { previous: i32::MAX }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for SubmitPriority {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.previous != i32::MAX {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: same thread that raised it; restore only what we changed.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), self.previous);
+            }
+        }
+    }
 }
 
 pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
@@ -1838,6 +1890,11 @@ fn start() {
             }
             let _registration = (prio_mode.peak_priority() > 0)
                 .then(|| WORKER_SLOTS[slot].register_current_thread());
+            if prio_mode.peak_priority() > 0 {
+                // Start at the steady-state baseline so unboosted background
+                // chunks run on par with the capped title threads.
+                let _ = set_thread_priority_os(0, true, false);
+            }
             loop {
                 let (mut recording, mut active) = {
                     let mut ready = held(&READY);
@@ -2188,9 +2245,14 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let closed_us = thin_t0.elapsed().as_micros() as u64;
     let incomplete = pending.len();
+    let mut largest_remaining = 0u64;
     if !pending.is_empty() {
+        largest_remaining = pending.iter().map(|r| r.remaining_work()).max().unwrap_or(0);
+        // The submission drain is on the frame's critical path; outrank other
+        // title threads for its duration and restore the exact priority after.
+        let _submit_priority = (priority_mode().peak_priority() > 0).then(SubmitPriority::raise);
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
@@ -2199,12 +2261,10 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = std::time::Instant::now();
             rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
+            inline_us += start.elapsed().as_micros() as u64;
+            inline_lists += 1;
         };
         // Wake the pool with the entire promoted batch before considering
         // an inline claim. Rollback retains the original eager first claim.
@@ -2262,15 +2322,13 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             let target = gap.unwrap_or(&pending[0]);
             let inner = held(&target.inner);
             if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = std::time::Instant::now();
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
                 }
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
-                }
+                sleep_us += start.elapsed().as_micros() as u64;
+                waits += 1;
             }
         }
     }
@@ -2293,6 +2351,21 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         );
         if let Some(t) = last_done {
             t.report(thin_t0);
+        }
+    }
+    if total_us >= SLOW_SUBMIT_US {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let last = LAST.load(Relaxed);
+        if now_ms.saturating_sub(last) >= 2000 && LAST.compare_exchange(last, now_ms, Relaxed, Relaxed).is_ok() {
+            tracing::info!(
+                total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
+                lists = lists.len(),
+                largest_remaining_words = largest_remaining,
+                other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+                "deferred lists: slow submission breakdown"
+            );
         }
     }
     out
