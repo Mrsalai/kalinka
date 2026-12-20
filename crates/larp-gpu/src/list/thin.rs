@@ -1771,14 +1771,96 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn fast_cores_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-            Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-        )
-    })
+/// Worker core placement (`LARP_THIN_CORES`):
+/// - `All` (default; `all`, anything unrecognized): every worker stays
+///   unpinned, exactly as before this knob existed.
+/// - `Fast` (`1` / `fast` / `pcores`, plus the historical uppercase spellings):
+///   each worker asks for the frame (P) cores like the title's threads.
+/// - `Background(unpinned_tail)` (`ecores`, `ecores+N`, case-insensitive):
+///   the leading workers that fit onto the available non-frame (E) threads ask
+///   for an E-core bind; the last `N` workers (and every worker beyond the E
+///   threads) stay unpinned. `N` larger than the pool leaves it all unpinned.
+/// - `Auto` (`auto`): resolve to `All` or `Background(0)` based on topology
+///   at startup (>= 6P && >= 4E → Background(0), else All).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoresMode {
+    All,
+    Fast,
+    Background(usize),
+    Auto,
+}
+
+impl CoresMode {
+    fn parse(asked: Option<&str>) -> Self {
+        let s = match asked.map(str::trim) {
+            None | Some("") => return Self::Auto,
+            Some(s) => s,
+        };
+        match s {
+            "1" | "fast" | "pcores" | "FAST" | "PCORES" => return Self::Fast,
+            _ => {}
+        }
+        // auto (case-insensitive)
+        if s.eq_ignore_ascii_case("auto") {
+            return Self::Auto;
+        }
+        // ecores or ecores+N (case-insensitive; multibyte garbage cannot panic here)
+        if s.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("ecores")) {
+            let tail = &s[6..];
+            if tail.is_empty() {
+                // ecores — all eligible workers try E-core bind, none left unpinned
+                return Self::Background(0);
+            }
+            if let Some(digits) = tail.strip_prefix('+') {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    // ecores+N: overflow or huge N both fold to usize::MAX (clamp later)
+                    let n: usize = digits.parse().unwrap_or(usize::MAX);
+                    return Self::Background(n);
+                }
+            }
+        }
+        Self::All
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Fast => "fast",
+            Self::Background(_) => "ecores",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Value reported in the startup info log for `LARP_THIN_CORES`.
+    /// For Auto: `auto` is always reported regardless of resolved mode.
+    /// Plain `ecores` and `ecores+0` parse to the same mode (`Background(0)`),
+    /// so both report `ecores`; a nonzero tail reports `ecores+N`.
+    fn requested(self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::All => Cow::Borrowed("all"),
+            Self::Fast => Cow::Borrowed("fast"),
+            Self::Background(0) => Cow::Borrowed("ecores"),
+            Self::Background(n) => Cow::Owned(format!("ecores+{n}")),
+            Self::Auto => Cow::Borrowed("auto"),
+        }
+    }
+}
+
+fn cores_mode() -> CoresMode {
+    static MODE: OnceLock<CoresMode> = OnceLock::new();
+    *MODE.get_or_init(|| CoresMode::parse(std::env::var("LARP_THIN_CORES").ok().as_deref()))
+}
+
+/// Resolves `Auto` from the reported topology: hybrid desktops with at least
+/// 6 P-cores and 4 E-threads use `ecores`; everything else keeps `all`.
+/// Explicit modes are returned unchanged.
+fn resolve_mode(mode: CoresMode, physical: usize, e_threads: usize) -> CoresMode {
+    match mode {
+        CoresMode::Auto if physical >= 6 && e_threads >= 4 => CoresMode::Background(0),
+        CoresMode::Auto => CoresMode::All,
+        other => other,
+    }
 }
 
 static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
@@ -1813,6 +1895,16 @@ fn priority_for(asked: Option<&str>) -> i32 {
     PriorityMode::parse(asked).peak_priority()
 }
 
+/// Returns how many leading workers (out of `pool_size`) will attempt an
+/// E-core bind given `e_threads` available and `unpinned_tail` requested to
+/// stay unpinned. Used by production code and tests.
+fn ecore_bind_plan(pool_size: usize, e_threads: usize, unpinned_tail: usize) -> usize {
+    if e_threads == 0 {
+        return 0;
+    }
+    pool_size.saturating_sub(unpinned_tail).min(e_threads)
+}
+
 pub(super) fn priority() -> i32 {
     priority_mode().peak_priority()
 }
@@ -1820,8 +1912,37 @@ pub(super) fn priority() -> i32 {
 fn start() {
     let n = threads();
     let prio_mode = priority_mode();
-    let fast_cores = fast_cores_enabled();
+    let requested_mode = cores_mode();
     let by_size = largest_first();
+
+    // For Background (ecores) mode: determine how many leading workers will
+    // attempt an E-core bind. The host callback returns () and the OS affinity
+    // result is not propagated back to this caller, so a refused bind cannot be
+    // observed here; the HLE placement layer (placement.rs:328-350) logs
+    // SetThreadAffinityMask failures at debug level. If no background-thread
+    // callback is registered, background_thread() is a no-op and nothing is
+    // reported from here.
+    let (physical, e_threads) = TOPOLOGY.get().copied().unwrap_or((0, 0));
+    let mode = resolve_mode(requested_mode, physical, e_threads);
+    let (bind_count, ecores_available) = if let CoresMode::Background(unpinned_tail) = mode {
+        if e_threads == 0 {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, AcqRel) {
+                tracing::warn!(
+                    "deferred lists: ecores requested but no E threads reported \
+                     (TOPOLOGY not set or LARP_BG_ECORES=0); workers will be unpinned"
+                );
+            }
+            (0usize, 0usize)
+        } else {
+            let pinned = ecore_bind_plan(n, e_threads, unpinned_tail);
+            (pinned, e_threads)
+        }
+    } else {
+        (0, 0)
+    };
+
     for i in 0..n {
         LIVE_WORKERS.fetch_add(1, AcqRel);
         let lifetime = WorkerLifetime;
@@ -1830,8 +1951,22 @@ fn start() {
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
-            if fast_cores {
-                crate::host::frame_thread();
+            // Core placement — called once before throttle/priority/loop.
+            match mode {
+                CoresMode::Fast => {
+                    crate::host::frame_thread();
+                }
+                CoresMode::Background(_) => {
+                    if i < bind_count {
+                        // Ask the host to bind this worker to E-cores. The
+                        // callback returns () and does not report whether the OS
+                        // accepted the affinity request, so this does not confirm
+                        // the worker ended up pinned.
+                        crate::host::background_thread(true);
+                    }
+                    // Workers at index >= bind_count remain unpinned.
+                }
+                CoresMode::All | CoresMode::Auto => {}
             }
             if prio_mode.disable_throttling() {
                 crate::host::disable_thread_power_throttling();
@@ -1897,7 +2032,10 @@ fn start() {
         largest_first = by_size,
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = mode.label(),
+        requested = %requested_mode.requested(),
+        ecores_available = ecores_available,
+        ecores_attempted = bind_count,
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -3560,6 +3698,131 @@ mod scheduler_tests {
         assert!(!can_shed(16, 8, 0));
         assert!(!can_shed(12, 6, 2));
         assert!(!can_shed(12, 6, 4));
+    }
+
+    // ── CoresMode parsing ────────────────────────────────────────────────────
+
+    #[test]
+    fn cores_mode_absent_and_all_and_garbage_resolve_to_all() {
+        assert_eq!(CoresMode::parse(None), CoresMode::Auto);
+        assert_eq!(CoresMode::parse(Some("")), CoresMode::Auto);
+        assert_eq!(CoresMode::parse(Some("auto")), CoresMode::Auto);
+        assert_eq!(CoresMode::parse(Some("AUTO")), CoresMode::Auto);
+        assert_eq!(CoresMode::parse(Some(" all ")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("all")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("ALL")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("garbage")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("123abc")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("ecores+")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("ecores+abc")), CoresMode::All);
+        assert_eq!(CoresMode::parse(Some("ecores+-1")), CoresMode::All);
+    }
+
+    #[test]
+    fn cores_mode_fast_values_and_historic_case_variants() {
+        for s in ["1", "fast", "pcores", "FAST", "PCORES"] {
+            assert_eq!(CoresMode::parse(Some(s)), CoresMode::Fast, "input: {s}");
+        }
+    }
+
+    #[test]
+    fn cores_mode_ecores_plain_means_zero_unpinned_tail() {
+        assert_eq!(CoresMode::parse(Some("ecores")), CoresMode::Background(0));
+        assert_eq!(CoresMode::parse(Some("ECORES")), CoresMode::Background(0));
+        assert_eq!(CoresMode::parse(Some("Ecores")), CoresMode::Background(0));
+        // Leading/trailing whitespace is trimmed, consistent with other LARP_ vars.
+        assert_eq!(CoresMode::parse(Some(" ecores")), CoresMode::Background(0), "leading space trimmed");
+        assert_eq!(CoresMode::parse(Some("ecores ")), CoresMode::Background(0), "trailing space trimmed");
+    }
+
+    #[test]
+    fn cores_mode_ecores_plus_n_parses_the_tail() {
+        assert_eq!(CoresMode::parse(Some("ecores+0")), CoresMode::Background(0));
+        assert_eq!(CoresMode::parse(Some("ecores+2")), CoresMode::Background(2));
+        assert_eq!(CoresMode::parse(Some("ECORES+2")), CoresMode::Background(2));
+        assert_eq!(CoresMode::parse(Some("ecores+999")), CoresMode::Background(999));
+        // Overflow on 64-bit: a number that overflows usize gets mapped to usize::MAX
+        // which clamps cleanly to 0 bind slots; must not panic.
+        let huge = "ecores+99999999999999999999999999999";
+        let mode = CoresMode::parse(Some(huge));
+        assert_eq!(mode, CoresMode::Background(usize::MAX));
+    }
+
+    #[test]
+    fn cores_mode_requested_names_all_modes() {
+        assert_eq!(CoresMode::Auto.requested().as_ref(), "auto");
+        assert_eq!(CoresMode::All.requested().as_ref(), "all");
+        assert_eq!(CoresMode::Fast.requested().as_ref(), "fast");
+        assert_eq!(CoresMode::parse(Some("ecores")).requested().as_ref(), "ecores");
+        assert_eq!(CoresMode::parse(Some("ecores+2")).requested().as_ref(), "ecores+2");
+        // ecores+0 canonicalizes to the same mode and requested name as plain ecores.
+        assert_eq!(CoresMode::parse(Some("ecores+0")).requested().as_ref(), "ecores");
+    }
+
+    #[test]
+    fn auto_mode_resolves_only_on_hybrid_desktops() {
+        assert_eq!(resolve_mode(CoresMode::Auto, 8, 4), CoresMode::Background(0));
+        assert_eq!(resolve_mode(CoresMode::Auto, 6, 8), CoresMode::Background(0));
+        assert_eq!(resolve_mode(CoresMode::Auto, 4, 8), CoresMode::All);
+        assert_eq!(resolve_mode(CoresMode::Auto, 8, 0), CoresMode::All);
+        assert_eq!(resolve_mode(CoresMode::Auto, 0, 0), CoresMode::All);
+        assert_eq!(resolve_mode(CoresMode::All, 8, 4), CoresMode::All);
+        assert_eq!(resolve_mode(CoresMode::Fast, 8, 4), CoresMode::Fast);
+        assert_eq!(resolve_mode(CoresMode::Background(2), 8, 4), CoresMode::Background(2));
+    }
+
+    // ── ecore_bind_plan distribution ─────────────────────────────────────────
+
+    #[test]
+    fn ecore_plan_n8_e4_no_tail() {
+        // 8 workers, 4 E-threads, 0 unpinned_tail → first 4 get bind
+        assert_eq!(ecore_bind_plan(8, 4, 0), 4);
+    }
+
+    #[test]
+    fn ecore_plan_n8_e8_no_tail() {
+        // 8 workers, 8 E-threads → all 8 get bind
+        assert_eq!(ecore_bind_plan(8, 8, 0), 8);
+    }
+
+    #[test]
+    fn ecore_plan_n4_e8_pool_smaller_than_e_threads() {
+        // Pool smaller than E-threads: bind count capped to pool size
+        assert_eq!(ecore_bind_plan(4, 8, 0), 4);
+    }
+
+    #[test]
+    fn ecore_plan_n8_e4_tail_2() {
+        // 8 workers, 4 E-threads, 2 unpinned_tail → 6 wanted, 4 available → 4
+        assert_eq!(ecore_bind_plan(8, 4, 2), 4);
+    }
+
+    #[test]
+    fn ecore_plan_n8_e8_tail_2() {
+        // 8 workers, 8 E-threads, 2 unpinned_tail → 6 wanted, 8 available → 6
+        assert_eq!(ecore_bind_plan(8, 8, 2), 6);
+    }
+
+    #[test]
+    fn ecore_plan_tail_larger_than_pool_all_unpinned() {
+        // tail >= pool → 0 bind slots, no wrap
+        assert_eq!(ecore_bind_plan(8, 8, 8), 0);
+        assert_eq!(ecore_bind_plan(8, 8, 10), 0);
+        assert_eq!(ecore_bind_plan(8, 4, usize::MAX), 0);
+    }
+
+    #[test]
+    fn ecore_plan_e_threads_zero_always_zero() {
+        // E=0 → fallback, bind_count=0 regardless of pool or tail
+        assert_eq!(ecore_bind_plan(8, 0, 0), 0);
+        assert_eq!(ecore_bind_plan(8, 0, 2), 0);
+    }
+
+    #[test]
+    fn ecore_plan_plus_zero_tail_same_as_plain_ecores() {
+        // ecores+0 (unpinned_tail=0) gives same result as plain ecores
+        assert_eq!(ecore_bind_plan(8, 4, 0), 4);
+        assert_eq!(ecore_bind_plan(5, 4, 0), 4);
     }
 
     #[test]
