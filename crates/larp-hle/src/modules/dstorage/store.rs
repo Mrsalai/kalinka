@@ -532,8 +532,19 @@ fn append_batch(
 ) -> std::io::Result<()> {
     append_batch_with(
         store, files, batch, write_buf, index_buf,
-        super::super::storage::disk_free, write_all_at,
+        writer_disk_free, write_all_at,
     )
+}
+
+#[cfg(not(test))]
+use super::super::storage::disk_free as writer_disk_free;
+
+// Fixtures test the writer, not the volume the tests run on. Report ample
+// space so they pass below the floor too. The floor and unknown-space cases
+// inject their own values through append_batch_with.
+#[cfg(test)]
+fn writer_disk_free(_: &Path) -> u64 {
+    1 << 40
 }
 
 fn append_batch_with(
