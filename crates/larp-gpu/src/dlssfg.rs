@@ -578,6 +578,8 @@ struct Inputs {
     // An NR activation and its dispatch. Zero means NR was inactive.
     serial: u64,
     nr_epoch: u64,
+    /// What each pixel's surface is, for neural rendering (`crate::rr::take_surface`).
+    surface: Option<ID3D12Resource>,
 }
 
 /// A slot with no references outside the pool is safe to write again.
@@ -781,6 +783,8 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // Taken whatever follows: none may be left for a later frame.
+    let surface = crate::rr::take_surface();
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
@@ -854,6 +858,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         consumed: crate::framewarp::snapshot_consumed(),
         serial,
         nr_epoch,
+        surface,
     };
     let warp = crate::framewarp::active().then(|| {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
@@ -1001,6 +1006,10 @@ pub(crate) struct NrInputs {
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) reset: bool,
     pub(crate) depth_inverted: bool,
+    /// The depth's two plane distances, in either order.
+    pub(crate) planes: [f32; 2],
+    /// What each pixel's surface is, where Ray Reconstruction had its guides.
+    pub(crate) surface: Option<ID3D12Resource>,
     /// Which dispatch they are of ([`Inputs::serial`]).
     pub(crate) serial: u64,
     /// The share of the copies: kept until the list that names them has
@@ -1030,6 +1039,8 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
             vectors_scale: i.vectors_scale,
             reset: i.reset,
             depth_inverted: i.depth_inverted,
+            planes: i.planes,
+            surface: i.surface.clone(),
             serial: i.serial,
             hold: Box::new(i.copies.clone()),
         })

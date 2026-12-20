@@ -4,6 +4,7 @@
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
+//! - For DLSS 5 while it is on: what each pixel's surface is (`R32_UINT`, `surface` in the shader)
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,6 +22,7 @@ pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
+const SURFACE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 const GROUP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,18 @@ RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+RWTexture2D<uint> surface_out : register(u5);
+
+// A pixel's surface for DLSS 5 (`dlss/nr/shader.hlsl`, `surface_at`): the title's material
+// number in 5 bits, roughness in 8, reflectance in 6, how far it faces up in 6, and the
+// square root of its albedo's light in 7.
+uint surface(float number, float roughness, float3 reflectance, float up, float3 albedo) {
+    float light = sqrt(saturate(dot(albedo, float3(0.2126, 0.7152, 0.0722))));
+    float shine = saturate(max(reflectance.r, max(reflectance.g, reflectance.b)));
+    return ((uint)round(saturate(number) * 255.0) & 31u) | ((uint)round(roughness * 255.0) << 5)
+        | ((uint)round(shine * 63.0) << 13) | ((uint)round(saturate(up) * 63.0) << 19)
+        | ((uint)round(light * 127.0) << 25);
+}
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -135,12 +149,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
+    float4 albedo_texel = albedo_in[id.xy];
+    float3 albedo = albedo_texel.rgb;
     float3 specular = specular_in[id.xy].rgb;
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        surface_out[id.xy] = 0u;
         return;
     }
 #if OCT24
@@ -158,6 +174,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
 #endif
+    surface_out[id.xy] = surface(albedo_texel.a, roughness, specular, n.z, albedo);
     float n_dot_v = nov;
     if (camera != 0) {
         float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
@@ -178,7 +195,7 @@ const CONSTANTS: u32 = 16;
 /// The table's shader resource views, `t0..t5`, from its start.
 const SRVS: u32 = 6;
 /// The table's unordered access views, `u0..u4`, after the SRVs.
-const UAVS: u32 = 5;
+const UAVS: u32 = 6;
 
 /// The root table's ranges, in the order [`make_views`] fills a slot.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -273,8 +290,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the six inputs' and the six outputs'.
+const VIEWS: u32 = 12;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -392,6 +409,7 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    Surface,
 }
 
 impl Guide {
@@ -400,6 +418,7 @@ impl Guide {
             Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
+            Guide::Surface => SURFACE_FORMAT,
         }
     }
 }
@@ -462,9 +481,59 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
 unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
+/// The surfaces' texture and its size, made while DLSS 5 is on, and whether a conversion
+/// wrote it that no dispatch has taken yet ([`take_surface`]).
+struct HeldSurface {
+    texture: Option<(ID3D12Resource, [u32; 2])>,
+    written: bool,
+}
+// SAFETY: D3D12 resources are free-threaded; reached under `SURFACE`'s lock.
+unsafe impl Send for HeldSurface {}
+static SURFACE: Mutex<HeldSurface> = Mutex::new(HeldSurface { texture: None, written: false });
+
+/// The surfaces' texture for a frame of `size`, none while DLSS 5 is off or it cannot be made.
+fn surface_target(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut held = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    held.written = false;
+    if crate::dlss::nr::epoch() == 0 {
+        held.texture = None;
+        return None;
+    }
+    if held.texture.as_ref().is_none_or(|(_, made)| *made != size) {
+        // The old size's goes first, as the guides' do.
+        held.texture = None;
+        match create_texture(device, size, Guide::Surface.format()) {
+            Ok(texture) => {
+                tracing::info!(?size, "Ray Reconstruction: the surfaces' texture for DLSS 5 made");
+                held.texture = Some((texture, size));
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(error = %e, ?size, "Ray Reconstruction: the surfaces' texture for DLSS 5 could not be made (said once)");
+                }
+            }
+        }
+    }
+    held.texture.as_ref().map(|(texture, _)| texture.clone())
+}
+
+/// The surfaces the last conversion wrote, once.
+pub(super) fn take_surface() -> Option<ID3D12Resource> {
+    let mut held = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+    let written = std::mem::take(&mut held.written);
+    held.texture.as_ref().filter(|_| written).map(|(texture, _)| texture.clone())
+}
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
+    let surface = {
+        let mut held = SURFACE.lock().unwrap_or_else(|e| e.into_inner());
+        held.written = false;
+        held.texture.take()
+    };
+    drop(surface);
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
@@ -529,7 +598,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    outputs: &[Option<&ID3D12Resource>; 5],
+    outputs: &[Option<&ID3D12Resource>; 6],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -562,8 +631,9 @@ fn make_views(
     }
 }
 
-/// The outputs in the order of the shader's `u0..u4`.
-const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
+/// The outputs in the order of the shader's `u0..u5`.
+const GUIDES: [Guide; 6] =
+    [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive, Guide::Surface];
 
 fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
@@ -579,7 +649,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 6]) -> (SmallVec<[Texture; 6]>, SmallVec<[Texture; 6]>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
@@ -597,7 +667,15 @@ pub(super) fn record(
     };
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
+    let surface = surface_target(&host.device, render);
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+        surface.as_ref(),
+    ];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
@@ -620,6 +698,9 @@ pub(super) fn record(
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
+    if surface.is_some() {
+        SURFACE.lock().unwrap_or_else(|e| e.into_inner()).written = true;
+    }
     Ok(outputs)
 }
 
@@ -729,18 +810,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_twelve_views_a_slot() {
+        assert_eq!(VIEWS, 12);
+        assert_eq!(ring_descriptors(RING_SLOTS), 12 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 24 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 12 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 12 * 32);
     }
 
     #[test]

@@ -18,6 +18,12 @@ use crate::host::HostList;
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
+/// What each pixel's surface is, as the frame's Ray Reconstruction guides just gave it, for
+/// DLSS 5 ([`crate::dlss::nr`]); none on a frame without them.
+pub(crate) fn take_surface() -> Option<ID3D12Resource> {
+    convert::take_surface()
+}
+
 const FFX_HDR: u32 = 1 << 0;
 const GIVE_UP_AFTER: u64 = 30;
 
