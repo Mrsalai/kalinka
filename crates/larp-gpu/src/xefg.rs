@@ -732,14 +732,15 @@ pub(crate) fn before_present() {
 
 // F9 and the advisor need the latest multiplier, not the last successful
 // one. A plain present can leave the proxy enabled for the following frame.
-fn record_multiplier(shown: &AtomicU32, enabled: bool, code: i32, status: &PresentStatus) -> u32 {
+// Return true only for the first generated present, for the one-time log.
+fn record_present(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, code: i32, status: &PresentStatus) -> bool {
     let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
         status.frames_presented
     } else {
         0
     };
     shown.store(each, Relaxed);
-    each
+    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
 }
 
 /// Right after the present call: what the present showed.
@@ -754,7 +755,7 @@ pub(crate) fn after_present() {
         (api.last_status)(r.fg, &mut status)
     };
     r.id = r.id.wrapping_add(1);
-    let each = record_multiplier(&SHOWN_EACH, r.enabled, status_code, &status);
+    let first_generated = record_present(&SHOWN_EACH, &GENERATED, r.enabled, status_code, &status);
     if status_code != SUCCESS {
         crate::dlssfg::OBSERVED.clear();
         sleep(api, r);
@@ -775,10 +776,8 @@ pub(crate) fn after_present() {
     }
     // One picture (a failed or plain present) clears it.
     crate::dlssfg::OBSERVED.shown(crate::dlssfg::Backend::Xess, if r.enabled { status.frames_presented } else { 0 });
-    if each > 1 {
-        if GENERATED.fetch_add(u64::from(each - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
-        }
+    if first_generated {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
     }
 }
 
@@ -788,7 +787,6 @@ mod tests {
 
     #[test]
     fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {
-        let shown = AtomicU32::new(0);
         for (enabled, code, result, frames) in [
             (true, SUCCESS, 0, 1),
             (true, SUCCESS, 0, 0),
@@ -796,12 +794,20 @@ mod tests {
             (true, SUCCESS, -1, 2),
             (false, SUCCESS, 0, 2),
         ] {
-            let generated = PresentStatus { frames_presented: 2, ..Default::default() };
-            assert_eq!(record_multiplier(&shown, true, SUCCESS, &generated), 2);
+            let shown = AtomicU32::new(0);
+            let generated = AtomicU64::new(0);
+            let first = PresentStatus { frames_presented: 2, ..Default::default() };
+            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
             assert_eq!(shown.load(Relaxed), 2);
+            assert_eq!(generated.load(Relaxed), 1);
             let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
-            assert_eq!(record_multiplier(&shown, enabled, code, &next), 0);
+            assert!(!record_present(&shown, &generated, enabled, code, &next));
             assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
+            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            assert_eq!(shown.load(Relaxed), 4);
+            assert_eq!(generated.load(Relaxed), 4);
         }
     }
 
