@@ -327,6 +327,20 @@ pub fn wait_for_previous() {
     }
 }
 
+fn under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: ntdll.dll is always loaded in a Windows/Wine process; the export
+    // pointer is only checked for null and never called.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+fn should_use_exit_process(under_wine: bool, hard_exit: Option<&std::ffi::OsStr>) -> bool {
+    under_wine && !hard_exit.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
@@ -334,6 +348,14 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
     larp_core::logging::shutdown();
+    // Under Wine/Proton, TerminateProcess skips process exit handlers so the
+    // NVIDIA driver never commits its GL/Vulkan shader disk cache (.toc index),
+    // forcing a full pipeline rebuild on every launch (#3842). Allow opting back
+    // into hard termination via LARP_HARD_EXIT=1.
+    if should_use_exit_process(under_wine(), std::env::var_os("LARP_HARD_EXIT").as_deref()) {
+        // SAFETY: ends this process cleanly so Wine/driver exit handlers run.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
