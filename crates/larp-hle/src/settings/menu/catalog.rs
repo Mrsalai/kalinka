@@ -187,7 +187,7 @@ options! {
             "Raise it for crisper detail. Too high adds bright halos around edges.")
             .slider().when(|v| v("upscaler") > 0.0),
         "upscaler_sharpener" => row("Sharpening filter",
-            "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
+            "RCAS and NIS work with DLSS, FSR and XeSS. CAS needs DLSS or XeSS.")
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
