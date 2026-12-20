@@ -491,6 +491,24 @@ fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     })
 }
 
+/// Whether the title's picture already matches [`PROXY_FORMAT`] at full
+/// resolution with no sRGB view or HDR tone-mapping, so NGX can read the
+/// title's texture directly as `DLSSNR.Color` and write directly into
+/// `resolved` as `DLSSNR.Output` without the encode/resolve compute passes.
+fn direct_sdr_eligible(
+    resource_format: DXGI_FORMAT,
+    kind: Picture,
+    size: [u32; 2],
+    work: [u32; 2],
+) -> bool {
+    !kind.hdr
+        && !kind.srgb_view
+        && resource_format == PROXY_FORMAT
+        && kind.view == PROXY_FORMAT
+        && kind.store == PROXY_FORMAT
+        && size == work
+}
+
 fn valid_surface(
     desc: &D3D12_RESOURCE_DESC,
     size: [u32; 2],
@@ -883,6 +901,9 @@ struct State {
     /// The last present was not evaluated: the model's history is not of
     /// the frame before this one.
     gap: bool,
+    /// NGX refused direct evaluation on the title's SDR surface; stick to the
+    /// proxy encode/resolve passes for the rest of the session.
+    direct_refused: bool,
     failures: u32,
 }
 
@@ -1010,6 +1031,7 @@ impl State {
             resolution: Resolution::new(scale()),
             timer: timing::Timer::new(host),
             gap: true,
+            direct_refused: false,
             failures: 0,
         })
     }
@@ -1204,7 +1226,8 @@ fn configure_creation(map: &Map, [width, height]: [u32; 2], tuning: &Tuning) {
 
 /// What one evaluation is given.
 struct Frame<'a> {
-    textures: &'a Textures,
+    color: &'a ID3D12Resource,
+    output: &'a ID3D12Resource,
     inputs: &'a crate::dlssfg::NrInputs,
     size: [u32; 2],
     reset: bool,
@@ -1214,15 +1237,16 @@ struct Frame<'a> {
 /// of each it uses, and how its guides are encoded.
 fn set_evaluation(map: &Map, frame: &Frame, tuning: &Tuning) {
     let Frame {
-        textures,
+        color,
+        output,
         inputs,
         size,
         reset,
     } = frame;
-    map.set_resource(c"DLSSNR.Color", textures.proxy.as_raw());
+    map.set_resource(c"DLSSNR.Color", color.as_raw());
     map.set_resource(c"DLSSNR.Depth", inputs.depth.as_raw());
     map.set_resource(c"DLSSNR.MVec", inputs.vectors.as_raw());
-    map.set_resource(c"DLSSNR.Output", textures.model.as_raw());
+    map.set_resource(c"DLSSNR.Output", output.as_raw());
     map.set_u32(c"DLSSNR.Enabled", 1);
     map.set_u32(c"DLSSNR.Width", size[0]);
     map.set_u32(c"DLSSNR.Height", size[1]);
@@ -1581,8 +1605,11 @@ fn evaluate(
         return;
     };
     let inner = feature.inner.clone();
+    let (proxy, model, resolved) = (&textures.proxy, &textures.model, &textures.resolved.texture);
+    let direct_sdr = !s.direct_refused && direct_sdr_eligible(desc.Format, kind, size, work);
     let frame = Frame {
-        textures: &textures,
+        color: if direct_sdr { &shown.texture } else { proxy },
+        output: if direct_sdr { resolved } else { model },
         inputs: &inputs,
         size: work,
         reset: inputs.reset || feature.fresh || s.gap,
@@ -1600,7 +1627,6 @@ fn evaluate(
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
-    let (proxy, model, resolved) = (&textures.proxy, &textures.model, &textures.resolved.texture);
     let picture_view = Some((&shown.texture, kind.view));
     let mut result = None;
     let mut timer = s.timer.take();
@@ -1615,24 +1641,32 @@ fn evaluate(
         // where a shader reads it; our textures, at rest before and after.
         unsafe {
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(
-                proxy,
-                PROXY_REST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-            pass.dispatch(
-                list,
-                slot,
-                [picture_view, None, None],
-                (proxy, PROXY_FORMAT),
-                &constants,
-                work,
-            );
-            list.ResourceBarrier(&[transition(
-                proxy,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                PROXY_REST,
-            )]);
+            if direct_sdr {
+                list.ResourceBarrier(&[transition(
+                    resolved,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    OUTPUT_REST,
+                )]);
+            } else {
+                list.ResourceBarrier(&[transition(
+                    proxy,
+                    PROXY_REST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                pass.dispatch(
+                    list,
+                    slot,
+                    [picture_view, None, None],
+                    (proxy, PROXY_FORMAT),
+                    &constants,
+                    work,
+                );
+                list.ResourceBarrier(&[transition(
+                    proxy,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    PROXY_REST,
+                )]);
+            }
         }
         if let Some(t) = sample {
             t.mark(list, 1);
@@ -1646,7 +1680,13 @@ fn evaluate(
         // SAFETY: as above. NGX's evaluation set state of its own on the
         // list: the dispatch sets everything it uses again.
         unsafe {
-            if ok {
+            if direct_sdr {
+                list.ResourceBarrier(&[transition(
+                    resolved,
+                    OUTPUT_REST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            } else if ok {
                 let read_back = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 list.ResourceBarrier(&[
                     transition(model, OUTPUT_REST, read_back),
@@ -1698,11 +1738,20 @@ fn evaluate(
             if !SAID.swap(true, Relaxed) {
                 tracing::info!(
                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    direct_sdr,
                     depth = ?frame_region(&frame, false),
                     motion_vectors = ?frame_region(&frame, true),
                     "DLSS neural rendering: the first frame was evaluated"
                 );
             }
+        }
+        Some(code) if direct_sdr && ran && code != runtime::OUT_OF_DATE => {
+            s.direct_refused = true;
+            s.gap = true;
+            tracing::warn!(
+                result = format_args!("{code:#x}"),
+                "DLSS neural rendering: direct SDR fast path refused; falling back to proxy passes"
+            );
         }
         refused => {
             FAILED.fetch_add(1, Relaxed);
@@ -2129,6 +2178,24 @@ mod tests {
         assert_eq!(scale_or_one(0.0), 1.0);
         assert_eq!(scale_or_one(-0.5), -0.5);
         assert_eq!(scale_or_one(1920.0), 1920.0);
+    }
+
+    #[test]
+    fn direct_sdr_fast_path_requires_exact_full_size_unorm_sdr() {
+        let size = [2560, 1440];
+        let unorm = picture(DXGI_FORMAT(28), false).unwrap();
+        assert!(direct_sdr_eligible(DXGI_FORMAT(28), unorm, size, size));
+        // Typeless RGBA8 cannot be bound directly by NGX without a typed SRV.
+        assert!(!direct_sdr_eligible(DXGI_FORMAT(27), unorm, size, size));
+        // Scaled working resolution needs the encode/resolve ratio passes.
+        assert!(!direct_sdr_eligible(DXGI_FORMAT(28), unorm, size, [1920, 1080]));
+        // sRGB view, BGRA8, and HDR10 all require shader conversion.
+        let srgb = picture(DXGI_FORMAT(29), false).unwrap();
+        assert!(!direct_sdr_eligible(DXGI_FORMAT(29), srgb, size, size));
+        let bgra = picture(DXGI_FORMAT(87), false).unwrap();
+        assert!(!direct_sdr_eligible(DXGI_FORMAT(87), bgra, size, size));
+        let hdr10 = picture(DXGI_FORMAT(24), true).unwrap();
+        assert!(!direct_sdr_eligible(DXGI_FORMAT(24), hdr10, size, size));
     }
 
     #[test]
