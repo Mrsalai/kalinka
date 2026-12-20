@@ -64,6 +64,22 @@ mod tests {
     }
 
     #[test]
+    fn the_key_that_promotes_is_kept_when_each_key_is_inserted_once() {
+        let mut keys = CopyKeys::default();
+        let capacity = keys.first.len();
+        for k in 0..capacity {
+            keys.insert(k);
+            assert!(keys.large.is_none(), "promoted early at key {k}");
+        }
+        keys.insert(capacity);
+        assert!(keys.large.is_some(), "did not promote at key {capacity}");
+        for k in 0..=capacity {
+            assert!(keys.contains(&k), "lost key {k} at promotion");
+        }
+        assert!(!keys.contains(&(capacity + 1)));
+    }
+
+    #[test]
     fn conflicts_match_linear_plan_before_and_after_promotion() {
         let (mut reads, mut writes) = (CopyKeys::default(), CopyKeys::default());
         let (mut old_reads, mut old_writes) = (Vec::new(), Vec::new());
