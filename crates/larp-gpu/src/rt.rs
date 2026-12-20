@@ -2455,6 +2455,36 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
     }
 }
 
+/// The reserved-buffer spans in `thing`, one of the things a list holds ([`HostList::hold`]), for
+/// `crate::sparse::check`: a generation ([`keep_generation`]: its structure's span, what a top
+/// level holds, its ranges of the positions' pool), or ranges of the pool. Anything else names
+/// none.
+pub(crate) fn held_spans(thing: &(dyn std::any::Any + Send), out: &mut Vec<crate::sparse::SpanRef>) {
+    fn range(r: &Range, out: &mut Vec<crate::sparse::SpanRef>) {
+        if let Some(s) = &r.span {
+            out.push(s.chunks());
+        }
+    }
+    if let Some(g) = thing.downcast_ref::<Arc<Generation>>() {
+        if let Some(s) = &g.span {
+            out.push(s.chunks());
+        }
+        if let Some(h) = &g.holds {
+            out.extend(h.spans.iter().map(|s| s.chunks()));
+        }
+        if let Some(r) = &g.range {
+            range(r, out);
+        }
+        if let Some(v) = &g.ranges {
+            v.iter().for_each(|r| range(r, out));
+        }
+    } else if let Some(r) = thing.downcast_ref::<Arc<Range>>() {
+        range(r, out);
+    } else if let Some(pair) = thing.downcast_ref::<[Arc<Range>; 2]>() {
+        pair.iter().for_each(|r| range(r, out));
+    }
+}
+
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
