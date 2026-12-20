@@ -88,8 +88,13 @@ export const regressions = [
   {
     id: 'reflection-931', hardware: 'supported',
     failure: 'A crash was reported after changing Reflection Quality live in F10 (#931)',
-    paths: ['crates/larp-game/src/settings.rs', 'crates/larp-hle/src/settings.rs'],
-    testFile: 'crates/larp-hle/src/settings/menu.rs',
+    paths: [
+      'crates/larp-game/src/settings.rs',
+      'crates/larp-hle/src/settings.rs',
+      'crates/larp-hle/src/settings/menu.rs',
+      'crates/larp-hle/src/settings/menu/change.rs',
+    ],
+    testFile: 'crates/larp-hle/src/settings/menu/tests.rs',
     test: 'settings::menu::tests::reflection_quality_waits_for_restart_in_both_directions',
     checks: 'F10 persists changes without a live reset and applies them after reload in both directions.',
     remaining: 'Check the running renderer and restart the game. The fixture cannot establish crash freedom.',
