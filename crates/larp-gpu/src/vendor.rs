@@ -240,7 +240,7 @@ impl HostPolicy {
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
-            tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
+            tiles_after_copies: new_tiles_after_copies(amd && !wine, setting("LARP_TILES_AFTER_COPIES").as_deref()),
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
@@ -458,11 +458,11 @@ pub(crate) fn init(
 
 // Adapted from VGLALALA/vodka-rdna b6572d08, via iceboerg00/larp-amd
 // be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters.
-fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
+fn new_tiles_after_copies(native_amd: bool, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => amd,
+        _ => native_amd,
     }
 }
 
@@ -572,7 +572,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_mappings_default_to_copy_ordering_only_on_amd() {
+    fn new_mappings_default_to_copy_ordering_only_on_native_amd() {
         for setting in [None, Some(""), Some("unknown")] {
             assert!(new_tiles_after_copies(true, setting));
             assert!(!new_tiles_after_copies(false, setting));
@@ -822,13 +822,13 @@ mod tests {
                 assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
                 assert!(!p.shadow_od);
+                assert_eq!(p.tiles_after_copies, amd && !wine);
                 for flag in [
                     p.bvh_fences,
                     p.radeon_descriptor_holds,
                     p.cbv_stride_word,
                     p.drop_unbuilt_rt,
                     p.keep_blas_compaction,
-                    p.tiles_after_copies,
                 ] {
                     assert_eq!(flag, amd);
                 }
