@@ -1911,6 +1911,10 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         // SAFETY: Runtime feature detection precedes the call.
         return unsafe { changed_runs_avx2(now, was) };
     }
+    changed_runs_scalar(now, was)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2024,6 +2028,43 @@ mod changed_run_avx2_tests {
         let expected: Vec<_> = (0..old.len()).step_by(2).map(|offset| (offset, 1)).collect();
         assert_eq!(changed_runs(&now, &old), expected);
         assert!(changed_runs(&old, &old).is_empty());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn changed_runs_avx2_matches_scalar_on_random_buffers() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        // Fixed seed for reproducible failures. Vary the density of changes so
+        // that equal bytes and runs spanning multiple blocks are both common.
+        let mut seed = 0x4683_abcd_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        for len in (0..=129).chain([255, 256, 257, 65_535, 65_536]) {
+            for density in [0, 8, 128, 248] {
+                let longer = len + 1 + usize::from(next() % 32);
+                let was: Vec<_> = (0..longer).map(|_| next()).collect();
+                let mut now = was.clone();
+                for byte in &mut now {
+                    if next() < density {
+                        *byte ^= next() | 1;
+                    }
+                }
+                for (n, m) in [(len, len), (len, longer), (longer, len)] {
+                    let (now, was) = (&now[..n], &was[..m]);
+                    let expected = super::changed_runs_scalar(now, was);
+                    // SAFETY: The runtime check above guarantees AVX2 support.
+                    let actual = unsafe { super::changed_runs_avx2(now, was) };
+                    assert_eq!(actual, expected, "now={n}, was={m}, density={density}");
+                }
+            }
+        }
     }
 }
 
