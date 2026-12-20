@@ -295,9 +295,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     // A saved conflict can be switched off, but its reach cannot be adjusted.
     const enabled = settingValue('frame_warp') === 'on'
     if (key === 'frame_warp' && enabled) return { disabled: false }
-    if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
-    const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
+    const dlssGen = isNvidiaGpu() && (gen === 'dlss' || gen === 'default') // Auto selects DLSS on NVIDIA.
     if (!fgOff && !dlssGen) {
       return { disabled: true, offHint: t('Frame Warp with Frame Generation requires DLSS Frame Generation.') }
     }

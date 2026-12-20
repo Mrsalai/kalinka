@@ -13099,6 +13099,16 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            if count == 3
+                && instances == 1
+                && self.targets.len() == 1
+                && self.depth == 0
+                && crate::hudless::wanted()
+                && crate::hudless::is_shown_target(self.targets[0] as This)
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                crate::hudless::before_target_draw(list, self.targets[0] as This, &p, true);
+            }
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {

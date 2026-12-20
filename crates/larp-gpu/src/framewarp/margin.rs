@@ -515,11 +515,12 @@ impl Margin {
         if pad == 0 || self.failed {
             return None;
         }
+        let depth = inputs.depth.as_ref()?;
         // SAFETY: the caller owns all three textures for the recording.
         let layout = unsafe {
             Layout::new(
                 &color.GetDesc(),
-                &inputs.depth.GetDesc(),
+                &depth.GetDesc(),
                 &output.GetDesc(),
                 inputs.depth_size,
                 pad,
@@ -560,9 +561,9 @@ impl Margin {
             _slot: pass.slots[slot].clone(),
             _pass: pass.clone(),
             _targets: targets.clone(),
-            _resources: [color.clone(), inputs.depth.clone(), output.clone()],
+            _resources: [color.clone(), depth.clone(), output.clone()],
         };
-        pass.dispatch(&host.device, list, slot, color, &inputs.depth, targets);
+        pass.dispatch(&host.device, list, slot, color, depth, targets);
         let ok = targets
             .ngx
             .lock()
