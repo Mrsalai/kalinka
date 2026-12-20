@@ -10,7 +10,8 @@
 //! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
 //! (the generation has no flags), which keeps the
 //! context off the swap chain, as AMD's sample does where it has no
-//! replacement swap chain (`fsrapirendermodule.cpp`).
+//! replacement swap chain (`fsrapirendermodule.cpp`). With
+//! `LARP_FSR_FG_DEBUG` set, both also name the runtime's debug drawing.
 //!
 //! A frame of the title's is given to it by three calls, in the order FSR 4
 //! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
@@ -27,6 +28,7 @@
 //! of its presenting side.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -45,6 +47,41 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS` and
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DEBUG_RESETS: u32 = 1 << 1;
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The runtime's own debug drawing, asked for by `LARP_FSR_FG_DEBUG`, read
+/// once: for finding whether the generation's inputs are wrong where the
+/// generated frames are.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let flags = debug_flags_of(std::env::var("LARP_FSR_FG_DEBUG").ok().as_deref());
+        if flags != 0 {
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                "FSR frame generation: the runtime's debug drawing on (LARP_FSR_FG_DEBUG)"
+            );
+        }
+        flags
+    })
+}
+
+/// `1` (or `on`, `true`, `view`): the debug view in place of the generated
+/// picture (its inputs: the motion vectors, the optical flow, the
+/// disocclusion) and the marks of a reset; `resets`: the marks of a reset
+/// only; anything else: none.
+fn debug_flags_of(asked: Option<&str>) -> u32 {
+    let asked = asked.unwrap_or_default().trim().to_ascii_lowercase();
+    match asked.as_str() {
+        "1" | "on" | "true" | "view" => DEBUG_VIEW | DEBUG_RESETS,
+        "resets" => DEBUG_RESETS,
+        _ => 0,
+    }
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -378,6 +415,7 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let flags = NO_SWAP_CHAIN | debug_flags();
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -388,7 +426,7 @@ impl Context {
             enabled: true,
             allow_async: false,
             hudless: Resource::NONE,
-            flags: NO_SWAP_CHAIN,
+            flags,
             only_generated: false,
             rect,
             frame,
@@ -402,7 +440,7 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -452,7 +490,19 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::{unfit_context, unfit_frame};
+    use super::{DEBUG_RESETS, DEBUG_VIEW, debug_flags_of, unfit_context, unfit_frame};
+
+    #[test]
+    fn the_debug_drawing_is_off_unless_asked() {
+        assert_eq!(debug_flags_of(None), 0);
+        assert_eq!(debug_flags_of(Some("")), 0);
+        assert_eq!(debug_flags_of(Some("0")), 0);
+        assert_eq!(debug_flags_of(Some("off")), 0);
+        for view in ["1", "on", "true", "view", " View "] {
+            assert_eq!(debug_flags_of(Some(view)), DEBUG_VIEW | DEBUG_RESETS);
+        }
+        assert_eq!(debug_flags_of(Some("resets")), DEBUG_RESETS);
+    }
 
     #[test]
     fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {
