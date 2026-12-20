@@ -31,6 +31,10 @@ const PRESTREAM_ACTIVE_MASK: u32 = 0x1C0;
 const CAMERA_CUT_WINDOW_MS: u64 = 3_000;
 /// How long after a cutscene Prestream shot transition host caches stay in fast-reclaim mode.
 const SHOT_CUT_WINDOW_MS: u64 = 2_000;
+/// Maximum consecutive failed frame reads before stale `PRESTREAM_ACTIVE` state
+/// is cleared and the next successful sample re-baselines without emitting
+/// spurious cut or load-complete events.
+const MAX_STALE_READ_FAILURES: u32 = 8;
 
 /// Live mapped addresses of the title's read-only cutscene/cut/load globals.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +61,13 @@ struct Events {
     scene_load_done: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollStep {
+    Observed(Events),
+    StaleCleared,
+    Skipped,
+}
+
 #[derive(Debug)]
 struct Tracker {
     last_frame: Option<u64>,
@@ -64,6 +75,8 @@ struct Tracker {
     last_shot: u64,
     last_camera_cut_until: i32,
     loading_all: bool,
+    consecutive_read_failures: u32,
+    needs_resync: bool,
 }
 
 impl Tracker {
@@ -74,6 +87,8 @@ impl Tracker {
             last_shot: 0,
             last_camera_cut_until: i32::MIN,
             loading_all: false,
+            consecutive_read_failures: 0,
+            needs_resync: false,
         }
     }
 
@@ -83,6 +98,37 @@ impl Tracker {
         }
         self.last_frame = Some(frame);
         true
+    }
+
+    fn step_sample(&mut self, sample: Option<(u32, u64, i32, u8)>) -> PollStep {
+        let Some((flags, shot, cut_until, loading_all)) = sample else {
+            self.consecutive_read_failures = self.consecutive_read_failures.saturating_add(1);
+            if self.consecutive_read_failures >= MAX_STALE_READ_FAILURES
+                && (self.prestream_active || !self.needs_resync)
+            {
+                self.prestream_active = false;
+                self.last_shot = 0;
+                self.loading_all = false;
+                self.needs_resync = true;
+                return PollStep::StaleCleared;
+            }
+            return PollStep::Skipped;
+        };
+        self.consecutive_read_failures = 0;
+        if self.needs_resync {
+            self.needs_resync = false;
+            let active = (flags & PRESTREAM_ACTIVE_MASK) != 0;
+            self.prestream_active = active;
+            self.last_shot = shot;
+            self.last_camera_cut_until = cut_until;
+            self.loading_all = loading_all != 0;
+            return PollStep::Observed(Events {
+                active,
+                prestream_entered: active,
+                ..Events::default()
+            });
+        }
+        PollStep::Observed(self.observe(flags, shot, cut_until, loading_all))
     }
 
     fn observe(&mut self, flags: u32, shot: u64, cut_until: i32, loading_all: u8) -> Events {
@@ -194,7 +240,7 @@ pub(crate) fn poll(now_ms: u64) {
         return;
     }
     LAST_FRAME.fetch_max(frame, Relaxed);
-    let (flags, shot, cut_until, loading_all) = {
+    let sample = {
         let mut flags_b = [0u8; 4];
         let mut shot_b = [0u8; 8];
         let mut cut_b = [0u8; 4];
@@ -204,16 +250,30 @@ pub(crate) fn poll(now_ms: u64) {
             || !crate::host::read_title(t.camera_cut_until as *const u8, &mut cut_b)
             || !crate::host::read_title(t.loading_all_requested as *const u8, &mut load_b)
         {
+            None
+        } else {
+            Some((
+                u32::from_le_bytes(flags_b),
+                u64::from_le_bytes(shot_b),
+                i32::from_le_bytes(cut_b),
+                load_b[0],
+            ))
+        }
+    };
+    let ev = match tracker.step_sample(sample) {
+        PollStep::Observed(ev) => ev,
+        PollStep::StaleCleared => {
+            PRESTREAM_ACTIVE.store(false, Relaxed);
+            drop(tracker);
+            tracing::debug!(
+                failures = MAX_STALE_READ_FAILURES,
+                "cutscene: cleared stale prestream state after repeated failed reads"
+            );
             return;
         }
-        (
-            u32::from_le_bytes(flags_b),
-            u64::from_le_bytes(shot_b),
-            i32::from_le_bytes(cut_b),
-            load_b[0],
-        )
+        PollStep::Skipped => return,
     };
-    let ev = tracker.observe(flags, shot, cut_until, loading_all);
+    let (flags, shot, cut_until, _) = sample.expect("PollStep::Observed requires Some(sample)");
     // Publish atomics under `TRACKER` so concurrent `host::tick()` callers
     // (frame origin, submission sweep, stall watchdog) can never overwrite a
     // newer frame's state with an older frame's observation.
@@ -374,5 +434,71 @@ mod tests {
         assert!(after > before);
         assert!(recent_camera_cut(10_500));
         assert!(!recent_camera_cut(10_000 + CAMERA_CUT_WINDOW_MS));
+    }
+
+    #[test]
+    fn bounded_stale_state_clears_after_repeated_read_failures_and_recovers_cleanly() {
+        let mut t = Tracker::new();
+
+        // Entry into prestream with active shot, camera cut, and blocking load.
+        assert_eq!(
+            t.step_sample(Some((0x40, 0x1000, 123, 1))),
+            PollStep::Observed(Events {
+                active: true,
+                prestream_entered: true,
+                camera_cut: true,
+                ..Events::default()
+            })
+        );
+        assert!(t.prestream_active);
+
+        // Transient failed reads below the bound keep state intact and recover with zero spurious events.
+        for _ in 0..MAX_STALE_READ_FAILURES - 1 {
+            assert_eq!(t.step_sample(None), PollStep::Skipped);
+            assert!(t.prestream_active);
+        }
+        assert_eq!(
+            t.step_sample(Some((0x40, 0x1000, 123, 1))),
+            PollStep::Observed(Events { active: true, ..Events::default() })
+        );
+        assert_eq!(t.consecutive_read_failures, 0);
+
+        // Repeated failed reads reaching the bound clear stale prestream state once.
+        for _ in 0..MAX_STALE_READ_FAILURES - 1 {
+            assert_eq!(t.step_sample(None), PollStep::Skipped);
+            assert!(t.prestream_active);
+        }
+        assert_eq!(t.step_sample(None), PollStep::StaleCleared);
+        assert!(!t.prestream_active);
+        assert_eq!(t.step_sample(None), PollStep::Skipped);
+        assert!(!t.prestream_active);
+
+        // Recovery into gameplay with changed `cut_until` and cleared `loading_all`
+        // re-baselines with zero spurious cut, shot-cut, or load-complete events.
+        assert_eq!(t.step_sample(Some((0, 0, 500, 0))), PollStep::Observed(Events::default()));
+
+        // Normal detection resumes immediately on subsequent frames.
+        assert_eq!(
+            t.step_sample(Some((0, 0, 600, 1))),
+            PollStep::Observed(Events { camera_cut: true, ..Events::default() })
+        );
+        assert_eq!(
+            t.step_sample(Some((0, 0, 600, 0))),
+            PollStep::Observed(Events { scene_load_done: true, ..Events::default() })
+        );
+
+        // Stale clear followed by recovery into active prestream only reports `prestream_entered`.
+        for _ in 0..MAX_STALE_READ_FAILURES - 1 {
+            assert_eq!(t.step_sample(None), PollStep::Skipped);
+        }
+        assert_eq!(t.step_sample(None), PollStep::StaleCleared);
+        assert_eq!(
+            t.step_sample(Some((0x40, 0x2000, 700, 0))),
+            PollStep::Observed(Events {
+                active: true,
+                prestream_entered: true,
+                ..Events::default()
+            })
+        );
     }
 }
