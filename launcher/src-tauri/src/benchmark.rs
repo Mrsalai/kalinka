@@ -136,8 +136,10 @@ pub struct Entry {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Overview {
     active: bool,
+    virage_version: &'static str,
     runs: Vec<Entry>,
 }
 
@@ -199,7 +201,11 @@ pub fn overview(base: &Path, control: &Control) -> Overview {
         })
         .collect();
     runs.sort_by(|a, b| (&b.meta.started, &b.id).cmp(&(&a.meta.started, &a.id)));
-    Overview { active, runs }
+    Overview {
+        active,
+        virage_version: VERSION,
+        runs,
+    }
 }
 
 fn complete(dir: &Path) -> bool {

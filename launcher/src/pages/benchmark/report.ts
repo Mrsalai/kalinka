@@ -2,6 +2,7 @@ import type { BenchmarkRun, BenchmarkSummary } from '../../api/benchmark'
 import virageIcon from '../../assets/virage-icon.png'
 
 export interface ReportLocale {
+  track: string
   /** The chart's three groups: mean FPS, FPS at the p95 frame time, FPS at the p99 frame time. */
   metrics: [string, string, string]
   name: (run: BenchmarkRun) => string
@@ -103,7 +104,7 @@ export async function renderReport(
   ctx.restore()
   const headX = MARGIN + mark + 14
   text('VODKA', headX, 66, `700 30px ${theme.display}`, theme.fg)
-  text('Benchmark report', headX, 96, `600 20px ${theme.display}`, theme.muted)
+  text(`Benchmark report · ${locale.track}`, headX, 96, `600 20px ${theme.display}`, theme.muted)
 
   // Run cards on the left.
   const cardsWidth = 700

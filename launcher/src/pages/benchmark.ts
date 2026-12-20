@@ -59,7 +59,7 @@ const page = {
   uncapped: true,
   variants: [] as BenchmarkVariant[],
   open: undefined as number | undefined, // -1 is the current settings
-  history: { active: false, runs: [] } as BenchmarkOverview,
+  history: { active: false, virageVersion: null, runs: [] } as BenchmarkOverview,
   pending: false,
   stopping: false,
   error: '',
@@ -183,7 +183,7 @@ function unavailableReason(run: BenchmarkRun): string {
   return t('This run used another track.')
 }
 
-/** A report compares two or three finished runs of the same track, never one alone or two tracks. */
+/** A report uses one to three finished runs of the same track. */
 function reportRuns(): Measured[] | undefined {
   const chosen = selectedRuns()
   const runs = chosen.filter(comparable)
@@ -400,10 +400,12 @@ function renderBenchmark(): string {
     : `<button type="button" class="btn primary" data-bench-start${reason ? ' disabled' : ''}>${icons.play}${tx('Start benchmark')}</button>`
   const status = renderStatus(reason, busy)
   const options = renderOptions(busy) + renderVariants(busy)
+  const version = page.history.virageVersion
+  const brand = version ? `VIrage ${esc(version)}` : 'VIrage'
   return `<div class="runtimes-stack bench-page">
     <div class="page-head bench-head">
-      <button type="button" class="bench-brand" data-bench-link title="VIrage 0.7.2 · GitHub · GPLv3+"><img src="${virageIcon}" alt="" width="52" height="52"></button>
-      <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>VIrage 0.7.2 · The VIrage Team · GPLv3+</button></div>
+      <button type="button" class="bench-brand" data-bench-link title="${brand} · GitHub · GPLv3+"><img src="${virageIcon}" alt="" width="52" height="52"></button>
+      <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
@@ -443,6 +445,7 @@ async function generate(): Promise<void> {
   redraw()
   try {
     page.report = await renderReport(runs, {
+      track: trackName(runs[0].track),
       metrics: [t('Average FPS'), t('FPS at p95'), t('FPS at p99')],
       name: run => variantName(run.variant) + ' · ' + run.repeat,
       number,

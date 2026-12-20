@@ -39,6 +39,7 @@ export interface BenchmarkRun {
 
 export interface BenchmarkOverview {
   active: boolean
+  virageVersion: string | null
   runs: BenchmarkRun[]
 }
 
