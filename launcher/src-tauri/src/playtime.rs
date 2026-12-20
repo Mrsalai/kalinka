@@ -174,6 +174,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partially_overlapping_archives_import_once_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        for (name, start, end) in [
+            ("launcher.log.1", 0, 20),
+            ("launcher.previous.log", 5, 10),
+            ("launcher.log", 15, 30),
+        ] {
+            let log = format!(
+                "[launcher] Play • test\n[stderr] 2026-01-01T00:00:{start:02}Z start\n\
+                 [stderr] 2026-01-01T00:00:{end:02}Z end\n[launcher] Game stopped\n"
+            );
+            fs::write(logs.join(name), log).unwrap();
+        }
+        assert_eq!(read(tmp.path()).unwrap().total_ms, 30_000);
+        fs::write(logs.join("launcher.log"), "").unwrap();
+        let reopened = read(tmp.path()).unwrap();
+        assert_eq!((reopened.total_ms, reopened.active_ms), (30_000, 0));
+    }
+
+    #[test]
+    fn interrupted_stats_file_is_preserved_for_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+        let truncated = br#"{"totalMs":100,"activeMs":"#;
+        fs::write(&path, truncated).unwrap();
+        assert!(Session::start(tmp.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), truncated);
+    }
+
+    #[test]
     fn legacy_import_counts_completed_play_once_and_leaves_active_time_zero() {
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs");
