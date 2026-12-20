@@ -41,32 +41,53 @@ fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-fn ui_cave(w: f64, h: f64) -> Vec<u8> {
-    let (a, a2, b, b2) = (f32b(2.0 / 3840.0), f32b(2.0 / w), f32b(-2.0 / 2160.0), f32b(-2.0 / h));
+/// The UI composite projection block: 120 floats at [rsp+0xc0], of which (2/3840, -2/2160) are the UI plane's 4K
+/// design-px -> NDC factors. Series X composites its scaled UI in output px: (2/w, -2/h). Series S draws the UI into
+/// its own plane at the scaled UI size ((sw, sh) = (w*k, h*k)), so its factor is (2/sw, -2/sh): 2/3840 only spans
+/// the plane while the UI is 3840 wide (2560x1440, 1920x1080); at 2560x1080 it is 5120 wide, and the map and every
+/// icon came out stretched by 5120/3840. A fork that detours SETTINGS_APPLY forces a 3840x2160 UI, and the stock
+/// factor was right there. (Swapping to 2/w on Series S before blew the map up by 3840/w: that is the output, not
+/// the UI size.)
+fn ui_cave(w: f64, h: f64, uw: f64, uh: f64) -> Vec<u8> {
+    let (a, b) = (f32b(2.0 / 3840.0), f32b(-2.0 / 2160.0));
     let mut c = Vec::new();
-    // Series S draws its UI (and pause map) into its own UI plane using (2/3840, -2/2160) already mapped to the full
-    // plane; swapping to (2/w, -2/h) blew the 3D map terrain up by 3840/w x 2160/h and pushed it off screen.
+    c.extend(hex("41b8"));
+    c.extend(f32b(2.0 / w)); // mov r8d, 2/w
+    c.extend(hex("41b9"));
+    c.extend(f32b(-2.0 / h)); // mov r9d, -2/h
     c.extend(hex("803d"));
     c.extend(rel(SERIES_S_UI, CAVE + c.len() + 5));
     c.push(0x00);
-    let j_skip = c.len();
-    c.extend(hex("7500")); // jne done
+    let j_x = c.len();
+    c.extend(hex("7400")); // je init: Series X keeps (2/w, -2/h)
+    c.extend(hex("803d"));
+    c.extend(rel(SETTINGS_APPLY, CAVE + c.len() + 5));
+    c.push(0x41);
+    let j_done = c.len();
+    c.extend(hex("7500")); // jne done: detoured to a 3840x2160 UI, leave the stock factors
+    c.extend(hex("41b8"));
+    c.extend(f32b(2.0 / uw)); // mov r8d, 2/sw
+    c.extend(hex("41b9"));
+    c.extend(f32b(-2.0 / uh)); // mov r9d, -2/sh
+    let init = c.len();
+    c[j_x + 1] = (init - (j_x + 2)) as u8;
     c.extend(hex("488d9424c000000031c9"));
     let lp = c.len();
     c.extend(hex("8b048a3d"));
     c.extend(a);
-    c.extend(hex("7509c7048a"));
-    c.extend(a2);
-    c.extend(hex("eb183d"));
+    c.extend(hex("7506")); // jne c1
+    c.extend(hex("4489048a")); // mov [rdx+rcx*4], r8d
+    c.extend(hex("eb12")); // jmp next
+    c.extend(hex("3d"));
     c.extend(b);
-    c.extend(hex("7511817c8aec")); // jne next; cmp dword [rdx+rcx*4-0x14], a2
-    c.extend(a2);
-    c.extend(hex("7507c7048a"));
-    c.extend(b2);
+    c.extend(hex("750b")); // jne next
+    c.extend(hex("4439448aec")); // cmp dword [rdx+rcx*4-0x14], r8d
+    c.extend(hex("7504")); // jne next
+    c.extend(hex("44890c8a")); // mov [rdx+rcx*4], r9d
     c.extend(hex("ffc183f978"));
     c.extend([0x72, (lp as i64 - (c.len() as i64 + 2)) as u8]);
     let done = c.len();
-    c[j_skip + 1] = (done - (j_skip + 2)) as u8;
+    c[j_done + 1] = (done - (j_done + 2)) as u8;
     c.extend(hex("4584ff0f85"));
     c.extend(rel(BACK_COPY, CAVE + c.len() + 4));
     c.push(0xe9);
@@ -319,7 +340,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
             p.push((0x247ad45, expected_pool, new_pool));
         }
     }
-    let cave = ui_cave(w, h);
+    let cave = ui_cave(w, h, uw as f64, uh as f64);
     p.push((CAVE, vec![0xcc; cave.len()], cave));
     let mut j = vec![0xe9];
     j.extend(rel(CAVE, HOOK + 5));
@@ -1218,6 +1239,24 @@ mod tests {
         assert!(!host.is_finished());
         g.finish();
         assert!(host.join().unwrap());
+    }
+
+    #[test]
+    fn ui_projection_uses_the_ui_size_on_series_s() {
+        // Series S draws its UI into its own plane at the scaled UI size: 2560x1080 has a 5120x2160 UI, and the
+        // stock 2/3840 factors stretched the map (terrain and icons) by 5120/3840.
+        let c = super::ui_cave(2560.0, 1080.0, 5120.0, 2160.0);
+        assert!(c.len() <= super::CAVE2 - super::CAVE);
+        let has = |c: &[u8], v: f64| c.windows(4).any(|w| w == super::f32b(v));
+        assert!(has(&c, 2.0 / 2560.0) && has(&c, -2.0 / 1080.0), "Series X: output px");
+        assert!(has(&c, 2.0 / 5120.0) && has(&c, -2.0 / 2160.0), "Series S: UI plane px");
+        // the replacement compares/uses the selected pair from r8d/r9d
+        assert!(c.windows(4).any(|w| w == super::hex("4489048a")));
+        assert!(c.windows(5).any(|w| w == super::hex("4439448aec")));
+        assert!(c.windows(4).any(|w| w == super::hex("44890c8a")));
+        // at 2560x1440 the scaled UI is 3840 wide, so the Series S pair is the stock one
+        let c = super::ui_cave(2560.0, 1440.0, 3840.0, 2160.0);
+        assert!(c.windows(4).any(|w| w == super::f32b(2.0 / 3840.0)));
     }
 
     #[test]
