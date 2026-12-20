@@ -603,6 +603,16 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
+    /// Its program reads the post-processing's entity masks
+    /// (`crate::draw::MASK_CONSUMERS`).
+    pub(crate) entity_masks: bool,
+    /// Its program is `CS_TAA2_CopyEntityMask`, behind which the layer
+    /// copies the TAAU resolve's pair (`crate::draw::ENTITY_MASK_COPY`).
+    pub(crate) copies_entity_masks: bool,
+    /// Its program is the TAAU resolve, which writes that pair
+    /// (`crate::draw::TAAU_RESOLVE`), translated with its mask stores
+    /// mapped onto the masks' texels.
+    pub(crate) taau_resolve: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
@@ -1320,6 +1330,14 @@ impl HostPipeline {
                 heap_structures: !stage_fallback
                     && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
+                entity_masks: crate::draw::MASK_CONSUMERS.contains(&shader.hash.as_str()),
+                copies_entity_masks: shader.hash == crate::draw::ENTITY_MASK_COPY,
+                // The translator maps the mask stores onto the masks' texels
+                // only where the resolved colour is a promoted table UAV.
+                taau_resolve: shader.hash == crate::draw::TAAU_RESOLVE
+                    && t.promoted_table_uavs.iter().any(|&(_, slot, entry, _)| {
+                        (slot, entry) == larp_shader::emit::TAAU_RESOLVED_COLOR
+                    }),
                 quad,
                 fallback: stage_fallback,
                 lean: stage_lean,
@@ -2601,6 +2619,9 @@ mod tests {
             promoted_samplers: vec![(0, 0, 1, 15)],
             walks_listed: false,
             heap_structures: false,
+            entity_masks: false,
+            copies_entity_masks: false,
+            taau_resolve: false,
             quad: false,
             fallback: false,
             lean: false,

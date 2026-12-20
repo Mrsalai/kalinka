@@ -391,6 +391,8 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    // The upscaler, and with it who writes the entity masks, changes here only.
+    crate::draw::forget_entity_masks();
     crate::rr::reset_guides(None);
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;

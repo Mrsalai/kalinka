@@ -910,6 +910,34 @@ const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
 // radiance (first v_and_b32 at 0x5f8). The no-ray sentinel also sets it.
 pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
 
+/// TAA2U:CS_TAA2_Resolve, the title's own upscaler. It runs over output pixels and
+/// stores its two entity masks at those coordinates, but the title gives it render-sized
+/// mask textures: [`mask_reference`] maps those stores onto the masks' own texels.
+/// `larp-gpu` shows the resolved masks to the post-processing passes, which bind an
+/// output-sized pair that this mode never writes.
+/// Positions are (root slot, descriptor index), independent of DXIL register allocation.
+pub const TAAU_RESOLVE: u64 = 0x22f4971293b8fdcc;
+/// [`TAAU_RESOLVE`]'s entity-mask UAVs (render-sized).
+pub const TAAU_ENTITY_MASKS: [(u8, u32); 2] = [(1, 15), (1, 16)];
+/// [`TAAU_RESOLVE`]'s resolved colour UAV (output-sized).
+pub const TAAU_RESOLVED_COLOR: (u8, u32) = (1, 20);
+
+pub(super) fn mask_reference(hash: u64, place: Option<(u8, u32)>) -> Option<(u8, u32)> {
+    let (slot, dword) = place?;
+    (hash == TAAU_RESOLVE && dword % 8 == 0 && TAAU_ENTITY_MASKS.contains(&(slot, dword / 8)))
+        .then_some(TAAU_RESOLVED_COLOR)
+}
+
+#[test]
+fn taau_mask_reference_is_limited_to_the_two_mask_outputs() {
+    for offset in 0..=168 {
+        let expected = matches!(offset, 120 | 128).then_some((1, 20));
+        assert_eq!(mask_reference(TAAU_RESOLVE, Some((1, offset))), expected);
+        assert_eq!(mask_reference(TAAU_RESOLVE, Some((0, offset))), None);
+        assert_eq!(mask_reference(0, Some((1, offset))), None);
+    }
+}
+
 pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
     hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
 }
@@ -1053,6 +1081,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
+    if h == TAAU_RESOLVE {
+        f.u64(17);
+        for (slot, index) in TAAU_ENTITY_MASKS.into_iter().chain([TAAU_RESOLVED_COLOR]) {
+            f.u8(slot);
+            f.u32(index);
+        }
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)

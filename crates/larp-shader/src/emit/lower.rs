@@ -16252,6 +16252,38 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    // Resolve runs at display resolution. A render-sized mask texel belongs to
+    // the output pixel containing its centre. Count centres before each pixel
+    // boundary: floor((pixel * mask + (output - 1) / 2) / output). Only store
+    // when that count advances. Equal dimensions give the original coordinate.
+    fn mask_store(&mut self, mask: V, color: V, xy: &mut [V], mut guard: Option<V>) -> Option<V> {
+        let c = self.cur;
+        let ty = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![ty; 4]);
+        let mip = self.s.m.undef(ty);
+        let [mask, color] = [mask, color].map(|h| {
+            self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip])
+        });
+        let one = self.s.m.i32(1);
+        for (axis, coord) in xy.iter_mut().take(2).enumerate() {
+            let out = self.s.m.extract(c, color, axis as u32);
+            let out = self.s.op(c, "binary.i32", Attr::ReadNone, ty, 39, &[out, one]); // UMax
+            let size = self.s.m.extract(c, mask, axis as u32);
+            let size = self.s.op(c, "binary.i32", Attr::ReadNone, ty, 40, &[size, out]); // UMin
+            let last = self.s.m.bin(c, Bin::Sub, out, one);
+            let bias = self.s.m.bin(c, Bin::LShr, last, one);
+            let start = self.s.m.bin(c, Bin::Mul, *coord, size);
+            let n = self.s.m.bin(c, Bin::Add, start, bias);
+            *coord = self.s.m.bin(c, Bin::UDiv, n, out);
+            let base = self.s.m.bin(c, Bin::Mul, *coord, out);
+            let end = self.s.m.bin(c, Bin::Add, n, size);
+            let next = self.s.m.bin(c, Bin::Add, base, out);
+            let owner = self.s.m.cmp(c, pred::IUGE, end, next);
+            guard = Some(guard.map_or(owner, |g| self.s.m.bin(c, Bin::And, g, owner)));
+        }
+        guard
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -16481,6 +16513,19 @@ impl<'a> Lower<'a> {
             } else {
                 None
             };
+            let mut guard = guard;
+            // Without the colour output's size the stores keep the output's
+            // coordinates: the render-sized mask keeps only its top-left part.
+            if kind == 2
+                && let Some(reference) = super::by_hash::mask_reference(
+                    super::by_hash::current_hash(), self.table_place(src),
+                )
+                && let Some(&(reg, shape, component)) = self.promoted_table_uavs.get(&reference)
+                && (u32::from(shape & 0x7f) | 0x1000, component) == props
+            {
+                let color = self.s.table_uav_handle(reg, props);
+                guard = self.mask_store(h, color, &mut cs, guard);
+            }
             let at = self.begin_guarded(guard);
             let op_name = "textureStore.f32";
             let void = self.s.t.void;
@@ -19352,6 +19397,42 @@ mod visual_tests {
             assert_eq!(phis, if enabled { 2 } else { 0 });
         }
     }
+
+    #[test]
+    fn taau_mask_store_emits_the_texel_mapping() {
+        // Store to the first entity mask (table 1, entry 15) and to the
+        // resolved colour (entry 20), whose size the mask's coordinates use.
+        let native = image_program(&[
+            0x3d << 26 | 3 << 18 | 24 << 6 | 2, 125 << 25 | (15 * 32),
+            0x3d << 26 | 3 << 18 | 32 << 6 | 2, 125 << 25 | (20 * 32),
+            0x3c << 26 | 8 << 18 | 15 << 8 | 1 << 3, // image_store 2D
+            6 << 16 | 1 << 8 | 1,
+            0x3c << 26 | 8 << 18 | 15 << 8 | 1 << 3,
+            8 << 16 | 1 << 8 | 1,
+        ]);
+        let ops = |hash| {
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            let dxil = checked_dxil(&native);
+            let mut ops = [0usize; 13];
+            dxil_records(&dxil, |block, code, o| {
+                if (block, code) == (12, 2) {
+                    ops[o[2] as usize] += 1;
+                }
+            });
+            (ops, dxil_names(&dxil).iter().any(|n| n == "dx.op.getDimensions"))
+        };
+        let (plain, false) = ops(0) else { panic!("sized without the resolve's hash") };
+        let (mapped, true) = ops(crate::emit::TAAU_RESOLVE) else { panic!("mask store not remapped") };
+        // Per axis, `mask_store`'s binary ops: last = out - 1, bias = last >> 1,
+        // n = coord * size + bias, coord = n / out, base = coord * out,
+        // end = n + size, next = base + out; and the two owner tests joined.
+        let added = |op: Bin| mapped[op as usize] - plain[op as usize];
+        assert_eq!(
+            [Bin::Sub, Bin::LShr, Bin::Mul, Bin::Add, Bin::UDiv, Bin::And].map(added),
+            [2, 2, 4, 6, 2, 1],
+            "{plain:?} {mapped:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -20829,5 +20910,57 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+}
+
+/// [`Lower::mask_store`]'s arithmetic on the CPU, for one axis: the mask
+/// texel output pixel `p` stores to, and whether it is that texel's one
+/// writer. `mask` and `out` as `getDimensions` gives them.
+#[cfg(test)]
+fn mask_store_texel(p: u32, mask: u32, out: u32) -> (u32, bool) {
+    let out = out.max(1);
+    let size = mask.min(out);
+    let n = p.wrapping_mul(size).wrapping_add((out - 1) >> 1);
+    let coord = n / out;
+    let owner = n.wrapping_add(size) >= coord.wrapping_mul(out).wrapping_add(out);
+    (coord, owner)
+}
+
+#[test]
+fn mask_store_gives_each_mask_texel_one_writer_inside_the_mask() {
+    for (mask, out) in [
+        (1706, 2560), (960, 1440), (1280, 2560), (720, 1440), (853, 2560), (1707, 2560),
+        (2560, 2560), (1, 1), (1, 7), (3, 7), (5, 8), (7, 8), (2, 3), (999, 1000),
+        // A mask larger than the output is read as the output's size.
+        (4000, 2560),
+    ] {
+        let size = mask.min(out);
+        let mut writers = vec![0u32; size as usize];
+        for p in 0..out {
+            let (coord, owner) = mask_store_texel(p, mask, out);
+            // A pixel that owns no texel stores nothing (its coordinate can
+            // be one past the last texel); an owner's is always inside.
+            if owner {
+                assert!(coord < size, "mask {mask} out {out} pixel {p}: texel {coord}");
+                writers[coord as usize] += 1;
+            }
+        }
+        assert!(writers.iter().all(|&w| w == 1), "mask {mask} out {out}: {writers:?}");
+        if mask == out {
+            assert!((0..out).all(|p| mask_store_texel(p, mask, out) == (p, true)));
+        }
+    }
+}
+
+#[test]
+fn mask_store_owner_is_the_pixel_holding_the_texel_centre() {
+    // Texel t's centre is at (t + 0.5) * out / size output pixels.
+    for (mask, out) in [(1706, 2560), (853, 2560), (2, 3), (5, 8)] {
+        for p in 0..out {
+            let (t, owner) = mask_store_texel(p, mask, out);
+            let centre = (2 * u64::from(t) + 1) * u64::from(out);
+            let holds = centre >= 2 * u64::from(p) * u64::from(mask) && centre < 2 * (u64::from(p) + 1) * u64::from(mask);
+            assert_eq!(owner, holds, "mask {mask} out {out} pixel {p} texel {t}");
+        }
     }
 }
