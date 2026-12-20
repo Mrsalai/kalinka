@@ -352,15 +352,37 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
       assert.equal(off('neural_rendering'), false, name)
       assert.equal(off('neural_rendering_scale'), true, name)
       assert.equal(dim(gpu, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), false, name)
+      assert.equal(dim(gpu, { upscaler, neural_rendering: 'on' })('neural_reuse'), true, name)
     }
   }
   for (const upscaler of ['off', 'unknown']) {
     assert.equal(dim(rtx, { upscaler })('neural_rendering'), true)
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering'), false)
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
+    assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_reuse'), true)
   }
+  // RX 7000/9000 run it after FSR, XeSS or Auto (FSR on AMD); RX 6000 cannot.
+  for (const arch of ['rdna3', 'rdna4']) {
+    const radeon = { ...amd, arch }
+    for (const upscaler of ['default', 'fsr', 'xess']) {
+      assert.equal(dim(radeon, { upscaler })('neural_rendering'), false, arch + ' ' + upscaler)
+      assert.equal(dim(radeon, { upscaler })('neural_reuse'), true, arch + ' ' + upscaler)
+      assert.equal(dim(radeon, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), false, arch + ' ' + upscaler)
+      assert.equal(dim(radeon, { upscaler, neural_rendering: 'on' })('neural_reuse'), false, arch + ' ' + upscaler)
+    }
+    for (const upscaler of ['dlss', 'off']) {
+      assert.equal(dim(radeon, { upscaler })('neural_rendering'), true, arch + ' ' + upscaler)
+      assert.equal(dim(radeon, { upscaler, neural_rendering: 'on' })('neural_reuse'), true, arch + ' ' + upscaler)
+    }
+    assert.equal(dim(radeon, {}, ['proton'])('neural_rendering'), true, 'Windows only')
+    assert.equal(dim(radeon, { neural_rendering: 'on' }, ['proton'])('neural_reuse'), true, 'Windows only')
+  }
+  assert.equal(dim({ ...amd, arch: 'rdna2' })('neural_rendering'), true)
+  assert.equal(dim({ ...amd, arch: 'rdna2' }, { neural_rendering: 'on' })('neural_rendering'), false, 'a stale preference')
+  assert.equal(dim({ ...amd, arch: 'rdna2' }, { neural_rendering: 'on' })('neural_reuse'), true)
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%', '25%'])
+  assert.deepEqual(segmentedTitleControls.neural_reuse.map(o => o.value), ['default', '1', '2', '3'])
   const app = launcher(rtx, { neural_rendering: 'on' })
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })

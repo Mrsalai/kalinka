@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod amd_nr;
 mod bindings;
 mod budget;
 mod config;
@@ -516,6 +517,45 @@ async fn runtime_status(larp_exe: PathBuf) -> Reply<RuntimeStatus> {
     .map_err(|error| error.to_string())
 }
 
+/// The AMD neural rendering library, extractor and model (`amd_nr.rs`).
+#[tauri::command]
+async fn amd_nr_status(larp_exe: PathBuf) -> Reply<amd_nr::Status> {
+    async_runtime::spawn_blocking(move || {
+        reply(
+            platform::validate_runtime(&larp_exe)
+                .and_then(|_| process::runtime_dir(&larp_exe))
+                .map(|root| amd_nr::status(&root)),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Makes the AMD neural rendering model from the player's own nvngx_dlssnr.dll.
+#[tauri::command]
+async fn extract_amd_nr_model(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    dll: PathBuf,
+) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, _settings) =
+            begin_operation(&state, "An installation is already in progress")?;
+        if state.runner.busy() {
+            return Err("Stop VODKA before extracting the model".into());
+        }
+        reply((|| {
+            platform::validate_runtime(&larp_exe)?;
+            let root = process::runtime_dir(&larp_exe)?;
+            let _installation = instance::lock_install(&root)?;
+            amd_nr::extract_model(&root, &dll)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn runtime_operation(
     state: &Launcher,
     exe: &Path,
@@ -1024,6 +1064,8 @@ fn main() {
             cancel_runtime_batch,
             install_runtimes,
             import_runtime,
+            amd_nr_status,
+            extract_amd_nr_model,
             check_update,
             previous_releases,
             install_update,

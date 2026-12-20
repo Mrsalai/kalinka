@@ -47,7 +47,11 @@
 //! over its picture stay out of it; an interface drawn into the picture
 //! goes through the model). A floating-point HDR picture (scRGB) is shown
 //! as it is; the title presents HDR10.
+//!
+//! On an AMD host adapter the same settings drive [`amd`] instead, which
+//! runs on the upscaler's output; this path then stays out of the present.
 
+pub(crate) mod amd;
 mod runtime;
 mod timing;
 
@@ -258,6 +262,7 @@ pub fn clean_exit(code: u32) {
 }
 
 pub fn ask(on: Option<bool>) {
+    amd::ask(on.unwrap_or(false));
     if on.unwrap_or(false) {
         let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
     } else {
@@ -282,11 +287,20 @@ pub(crate) fn epoch() -> u64 {
 /// The model's working scale, each side as a part of the picture's: one
 /// of the scales it is offered ([`SCALES`]), the nearest to what is asked.
 pub fn ask_scale(scale: Option<f64>) {
-    let bits = scale
+    let nearest = scale
         .filter(|v| v.is_finite())
-        .map_or(1.0, |v| nearest_scale(v as f32))
-        .to_bits();
-    ASKED_SCALE.store(bits, Relaxed);
+        .map_or(1.0, |v| nearest_scale(v as f32));
+    amd::ask_scale(nearest);
+    ASKED_SCALE.store(nearest.to_bits(), Relaxed);
+}
+
+/// Frames rebuilt along the motion vectors after each one the AMD neural
+/// rendering network runs on (0 to 3). Ignored on NVIDIA.
+pub fn ask_reuse(frames: Option<f64>) {
+    let count = frames
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(0, |v| v.round() as u32);
+    amd::ask_reuse(count);
 }
 
 /// Fractions of each output dimension, largest first to break ties.
@@ -402,6 +416,9 @@ const DIRECT_PAUSE: &str =
 /// The latest frame determines status. A cumulative count cannot establish
 /// that a new resolution or a resumed scene actually evaluated.
 pub fn status() -> String {
+    if amd::host() {
+        return amd::status();
+    }
     if let Some(why) = GIVEN_UP.get() {
         return failure_status(why);
     }
@@ -1302,7 +1319,12 @@ pub(crate) fn present(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Option<Arc<HostTexture>> {
-    if !asked() || CLOSED.load(Relaxed) || GIVEN_UP.get().is_some() || !crate::dlss::on() {
+    if !asked()
+        || amd::host()
+        || CLOSED.load(Relaxed)
+        || GIVEN_UP.get().is_some()
+        || !crate::dlss::on()
+    {
         if NEEDS_CLEANUP.load(Relaxed) || PAUSE.load(Relaxed) != 0 {
             let mut presenter = held(&STATE);
             if let Some(recovery) = &mut presenter.recovery {

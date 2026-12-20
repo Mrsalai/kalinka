@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
 
+use crate::dlss::nr::amd as nr;
 use crate::object::This;
 
 /// `xess_context_handle_t`.
@@ -510,7 +511,11 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    /// The legacy state the title states it in, as [`Dispatch::output_state`].
+    pub exposure_state: u32,
     pub output: This,
+    /// The legacy state the title states it in at the dispatch.
+    pub output_state: u32,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
     pub render: [u32; 2],
@@ -683,8 +688,49 @@ pub(crate) fn dispatch(
         state.after_foreign(list);
         list.hold(Box::new(runtime.clone()));
     }).map_err(|code| once_failed("executing", code))?;
+    // On XeSS's output, while every input is as it read it, as after FSR.
+    let mut inputs = network_inputs(
+        ctx.flags,
+        d,
+        output.as_raw(),
+        depth.as_raw(),
+        vectors.as_raw(),
+        exposure.map_or(std::ptr::null_mut(), Interface::as_raw),
+    );
+    inputs.reset = recorded.reset;
+    let named = |resource, state| nr::Named { resource, state };
+    if nr::after_upscaler(list, named(d.output, d.output_state), named(d.exposure, d.exposure_state), inputs) {
+        state.after_foreign(list);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(recorded)
+}
+
+/// What AMD neural rendering ([`nr`]) is given of a dispatch, for the
+/// title's create flags and the host's resources.
+fn network_inputs(
+    ffx_flags: u32,
+    d: &Dispatch,
+    output: *mut c_void,
+    depth: *mut c_void,
+    vectors: *mut c_void,
+    exposure: *mut c_void,
+) -> nr::Inputs {
+    nr::Inputs {
+        output,
+        depth,
+        vectors,
+        exposure,
+        render: d.render,
+        upscale: d.upscale,
+        vectors_scale: d.vectors_scale,
+        pre_exposure: d.pre_exposure,
+        reset: d.reset,
+        hdr: ffx_flags & FFX_HDR != 0,
+        auto_exposure: ffx_flags & FFX_AUTO_EXPOSURE != 0,
+        depth_inverted: ffx_flags & FFX_DEPTH_INVERTED != 0,
+        vectors_at_output: ffx_flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+    }
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).
@@ -766,6 +812,35 @@ mod tests {
         assert_eq!(preset(1.0 / 0.58).0, 102); // balanced
         assert_eq!(preset(2.0).0, 102); // performance, 1/2
         assert_eq!(preset(3.0).0, 100); // ultra performance, 1/3
+    }
+
+    #[test]
+    fn neural_rendering_is_told_what_the_title_states() {
+        let at = |n: usize| n as *mut c_void;
+        let title = |n: usize| n as This;
+        let d = Dispatch {
+            color: title(1),
+            depth: title(2),
+            vectors: title(3),
+            exposure: title(4),
+            exposure_state: 0x40,
+            output: title(6),
+            output_state: 0x8,
+            jitter: [0.25, -0.25],
+            vectors_scale: [1280.0, 720.0],
+            render: [1280, 720],
+            upscale: [1920, 1080],
+            pre_exposure: 2.0,
+            reset: true,
+        };
+        // The title's 0x29: HDR, inverted depth, auto exposure.
+        let i = network_inputs(0x29, &d, at(60), at(20), at(30), at(40));
+        assert_eq!((i.output, i.depth, i.vectors, i.exposure), (at(60), at(20), at(30), at(40)), "the host's");
+        assert_eq!((i.render, i.upscale), ([1280, 720], [1920, 1080]));
+        assert_eq!((i.vectors_scale, i.pre_exposure, i.reset), ([1280.0, 720.0], 2.0, true));
+        assert_eq!((i.hdr, i.depth_inverted, i.auto_exposure, i.vectors_at_output), (true, true, true, false));
+        let i = network_inputs(FFX_DISPLAY_RESOLUTION_MV, &d, at(60), at(20), at(30), at(40));
+        assert_eq!((i.hdr, i.depth_inverted, i.auto_exposure, i.vectors_at_output), (false, false, false, true));
     }
 
     #[test]

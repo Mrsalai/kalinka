@@ -228,6 +228,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_RECORD_POOL",
     "LARP_NR_DIRECT_LEGACY",
+    "LARP_NEURAL_REUSE",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
@@ -1112,6 +1113,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_NEURAL_REUSE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

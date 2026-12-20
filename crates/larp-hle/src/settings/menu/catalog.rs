@@ -230,11 +230,14 @@ options! {
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
-            "DLSS 5 lighting for RTX GPUs. Needs Windows and an upscaler. Uses a lot of GPU power and VRAM. \
-             Download the runtimes on the launcher's System page first."),
+            "DLSS 5 lighting for RTX, and RX 7000/9000 after FSR or XeSS. Needs Windows and an upscaler. \
+             Uses a lot of GPU power and VRAM. Get the runtimes on the launcher's System page first."),
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_reuse" => row("Neural Rendering frame reuse",
+            "AMD RX 7000/9000. Rebuilds frames between network runs for more FPS; fast motion looks worse and frame times are less even.")
+            .when(|v| v("neural_rendering") > 0.0),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),

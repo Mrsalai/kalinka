@@ -303,7 +303,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (key === 'frame_warp_reach' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Reflex Frame Warp')) }
   }
-  if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
+  if (key === 'neural_rendering' || key === 'neural_rendering_scale' || key === 'neural_reuse') {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
     const enabled = settingValue('neural_rendering') === 'on'
@@ -311,13 +311,20 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.boot?.platform?.runnerChoices?.length !== 0) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
-    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
+    if (vendor(state.hardware) === 'amd') {
+      // RX 7000/9000 run the network after FSR or XeSS (amdNeuralRenderingProblems in runtimePlan.ts).
+      if (!['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')) {
+        return { disabled: true, offHint: t('Needs an AMD Radeon RX 7000 or RX 9000 card.') }
+      }
+      if (!['default', 'fsr', 'xess'].includes(up)) return { disabled: true, offHint: t('Choose FSR, XeSS or Auto as the upscaler.') }
+    } else if (key === 'neural_reuse') {
+      return { disabled: true, offHint: t('Needs an AMD Radeon RX 7000 or RX 9000 card.') }
+    } else if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
-    }
-    if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
+    } else if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
-    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+    if (key !== 'neural_rendering' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -510,7 +517,9 @@ function renderTitleSettingRow(def: Definition): string {
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
+      : def.key === 'neural_rendering' && ['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')
+        ? 'Experimental AI lighting on RX 7000 and RX 9000, after FSR or XeSS. Uses a lot of performance and VRAM.'
+        : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'

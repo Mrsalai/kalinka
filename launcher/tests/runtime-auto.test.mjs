@@ -30,6 +30,7 @@ function fixture(missing = ['streamline']) {
       'fsr', 'xess', 'streamline', 'mfg'].map(id => ({ id, title: id, status: missing.includes(id) ? 'Missing' : 'Verified' })),
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, configQueue: Promise.resolve(), savingCount: 0,
     structuredClone, updateSyncPill() {}, pathsReady: () => true, flushPendingWrites: async () => {}, telemetry: {},
+    async refreshAmdNrStatus() {}, confirmAmdNeuralRendering: async () => true,
     updateChrome() { s.progress.push(s.runtimeProgress?.id) },
     drawRuntimeProgress() {}, updateQuickGraphics() {}, updateFactsBar() {},
     t: (key, value) => key.replace('{0}', value),

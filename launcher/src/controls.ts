@@ -526,6 +526,7 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'neural_rendering',
   'neural_rendering_scale',
+  'neural_reuse',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -583,6 +584,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
+  neural_reuse: 'Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -685,6 +687,12 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
     { value: '25%', label: '25%' },
+  ],
+  neural_reuse: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '3', label: '3' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },

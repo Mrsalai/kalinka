@@ -19,6 +19,7 @@ import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { drawGraphicsTop, showPreset } from './settings/graphics-top'
 import { renderDlssRuntimeCallouts } from './settings/presets'
+import { renderAmdNrModelCallout } from '../amd-nr'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
@@ -276,7 +277,7 @@ function replaceSettingsRows(host: HTMLElement, fragment: DocumentFragment, fall
 function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
   if (!filtering) {
     if (state.settingsTab === 'graphics') {
-      return neuralRenderingWarning() + runtimeNote('dlss') + renderDlssRuntimeCallouts()
+      return neuralRenderingWarning() + runtimeNote('dlss') + renderDlssRuntimeCallouts() + renderAmdNrModelCallout()
     }
     if (state.settingsTab === 'advanced') {
       return neuralRenderingWarning()
