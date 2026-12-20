@@ -855,6 +855,11 @@ fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
 }
 
 #[tauri::command]
+fn check_script_hook(config: Config, path: PathBuf) -> Reply<PathBuf> {
+    reply(mods::validate_script_hook(&config, &path))
+}
+
+#[tauri::command]
 fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
     change_mod(&state, || mods::set_enabled(&config, &path, enabled))
 }
@@ -1031,6 +1036,7 @@ fn main() {
             open_cache,
             list_mods,
             check_mods_dir,
+            check_script_hook,
             toggle_mod,
             open_mods_folder,
             toggle_vise,

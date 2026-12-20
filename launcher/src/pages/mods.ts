@@ -1,8 +1,10 @@
 import { setNotice } from '../feedback'
+import { t } from '../i18n'
 import { renderMods, type ModChange, type ModList } from '../mods'
 import { saveConfig } from '../persistence'
 import { el, isBusyProcess } from '../render'
 import { state } from '../state'
+import { type ScriptHook } from '../types'
 import { type Page, views } from '../views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -61,7 +63,25 @@ async function setMod(change: ModChange, enabled: boolean): Promise<void> {
     case 'plugin':
     case 'script':
       await invoke('toggle_vise_item', { config: state.config, kind: change.kind, name: change.name, enabled })
+      break
+    case 'hook':
+      await updateScriptHooks(hooks => hooks.map(hook => hook.path === change.path ? { ...hook, enabled } : hook))
   }
+}
+
+async function updateScriptHooks(change: (hooks: ScriptHook[]) => ScriptHook[]): Promise<void> {
+  const previous = state.config.scriptHooks
+  state.config.scriptHooks = change(previous)
+  try { await saveConfig('Script hooks') }
+  catch (error) { state.config.scriptHooks = previous; throw error }
+}
+
+async function addScriptHook(): Promise<void> {
+  const selected = await open({ multiple: false, filters: [{ name: t('{0} files', 'DLL'), extensions: ['dll'] }] })
+  if (typeof selected !== 'string') return
+  const path = await invoke<string>('check_script_hook', { config: state.config, path: selected })
+  if (state.config.scriptHooks.some(hook => hook.path.toLowerCase() === path.toLowerCase())) return
+  await updateScriptHooks(hooks => [...hooks, { path, enabled: true }])
 }
 
 async function chooseModFolder(clear: boolean): Promise<void> {
@@ -109,6 +129,14 @@ async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promi
     case 'mods-browse':
       await changeMods(() => chooseModFolder(name === 'mods-clear'))
       break
+    case 'mods-hook-add':
+      await changeMods(addScriptHook)
+      break
+    case 'mods-hook-remove': {
+      const path = decodeURIComponent(triggerBtn?.dataset.hook ?? '')
+      await changeMods(() => updateScriptHooks(hooks => hooks.filter(hook => hook.path !== path)))
+      break
+    }
   }
 }
 

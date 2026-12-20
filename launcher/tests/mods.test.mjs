@@ -195,3 +195,18 @@ test('DLSS frame generation alone does not install the DLSS upscaling package', 
     assert.equal(ids.includes('dlss'), ['dlss', 'default'].includes(upscaler))
   }
 })
+
+test('script hooks render their own rows, keep the exact path and hide where unsupported', () => {
+  const list = { ...fixture(), vise: null, noMods: false,
+    scriptHooks: [{ path: 'C:\\hooks\\<a>\\hook.dll', enabled: true, problem: null }, { path: 'C:\\b\\x.dll', enabled: false, problem: 'Missing' }] }
+  const html = renderMods(list, '', false, false)
+  assert.ok(html.includes('id="mods-hook-add"'))
+  assert.doesNotMatch(html, /<a>/)
+  const hooks = inputs(html).map(s => JSON.parse(decodeURIComponent(s.match(/data-mod="([^"]+)"/)[1]))).filter(c => c.kind === 'hook')
+  assert.deepEqual(hooks, [{ kind: 'hook', path: 'C:\\hooks\\<a>\\hook.dll' }, { kind: 'hook', path: 'C:\\b\\x.dll' }])
+  const remove = [...html.matchAll(/data-action="mods-hook-remove" data-hook="([^"]+)"/g)].map(m => decodeURIComponent(m[1]))
+  assert.deepEqual(remove, ['C:\\hooks\\<a>\\hook.dll', 'C:\\b\\x.dll'])
+  assert.match(renderMods(list, '', false, true), /data-action="mods-hook-add" disabled/)
+  assert.match(renderMods({ ...list, scriptHooks: [] }, '', false, false), /No script hooks added/)
+  assert.doesNotMatch(renderMods({ ...list, scriptHooks: null }, '', false, false), /mods-hook-add/)
+})

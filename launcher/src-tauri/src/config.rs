@@ -240,6 +240,16 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptHook {
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+/// The most script hooks a config can list.
+pub const MAX_SCRIPT_HOOKS: usize = 32;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct SettingsProfile {
     pub launch: LaunchOptions,
@@ -262,6 +272,9 @@ pub struct Config {
     pub language: String,
     #[serde(rename = "rememberWindowState")]
     pub remember_window_state: bool,
+    /// Script hook DLLs, each kept in a folder of its own (`LARP_SCRIPT_HOOKS`).
+    #[serde(rename = "scriptHooks")]
+    pub script_hooks: Vec<ScriptHook>,
 }
 
 impl Default for Config {
@@ -276,6 +289,7 @@ impl Default for Config {
             theme: Theme::default(),
             language: default_language(),
             remember_window_state: true,
+            script_hooks: Vec::new(),
         }
     }
 }
@@ -436,6 +450,27 @@ impl Config {
                 .is_none_or(|amount| amount <= MAX_CACHE_GB),
             "DirectStorage cache cap is too large"
         );
+        ensure!(
+            self.script_hooks.len() <= MAX_SCRIPT_HOOKS,
+            "Too many script hooks"
+        );
+        let mut hooks = std::collections::HashSet::new();
+        for hook in &self.script_hooks {
+            let path = &hook.path;
+            // LARP_SCRIPT_HOOKS is a ;-separated list.
+            ensure!(
+                path.is_absolute()
+                    && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                    && path.to_str().is_some_and(|p| !p.contains(';')),
+                "Invalid script hook: {}",
+                path.display()
+            );
+            ensure!(
+                hooks.insert(path.to_string_lossy().to_lowercase()),
+                "Script hook listed twice: {}",
+                path.display()
+            );
+        }
         ensure!(
             matches!(
                 self.theme.preset.as_str(),

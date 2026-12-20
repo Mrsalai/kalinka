@@ -4,6 +4,10 @@
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
+//! `LARP_SCRIPT_HOOKS` (the launcher's Script hooks) lists DLLs kept in
+//! folders of their own. They load after the mods, with
+//! `LOAD_WITH_ALTERED_SEARCH_PATH`, so each finds the DLLs beside it.
+//!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
 //! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. Choosing 3440x1440
@@ -54,6 +58,34 @@ fn load_library(path: &Path) -> Result<(), u32> {
 
 #[cfg(not(windows))]
 fn load_library(_path: &Path) -> Result<(), u32> {
+    Err(0)
+}
+
+/// Loads a script hook with `LOAD_WITH_ALTERED_SEARCH_PATH`: the DLLs it
+/// imports are looked up in its own folder first, so a hook kept in a
+/// folder of its own finds the files shipped beside it.
+#[cfg(windows)]
+fn load_script_hook(path: &Path) -> Result<(), u32> {
+    use std::os::windows::ffi::OsStrExt;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 absolute path; the module stays loaded for the process.
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if handle.is_null() {
+        // SAFETY: plain query of this thread's last error.
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn load_script_hook(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
@@ -199,7 +231,18 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
+/// The script hooks in `LARP_SCRIPT_HOOKS` (a path list, `;`-separated on
+/// Windows): absolute `.dll` paths, each once.
+fn script_hooks(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    std::env::split_paths(raw)
+        .filter(|path| path.is_absolute() && has_ext(path, "dll"))
+        .filter(|path| seen.insert(path.to_string_lossy().to_lowercase()))
+        .collect()
+}
+
+/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), then
+/// the script hooks in `LARP_SCRIPT_HOOKS` ([`load_script_hook`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
@@ -235,11 +278,30 @@ pub fn load_mods() {
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     });
+    let Some(raw) = std::env::var_os("LARP_SCRIPT_HOOKS") else { return };
+    for hook in script_hooks(&raw) {
+        let name = file_stem(&hook);
+        if !hook.is_file() {
+            tracing::warn!(hook_name = %name, path = %hook.display(), "script hook missing");
+            eprintln!("Script hook {name} not found ({}): running without it.", hook.display());
+            continue;
+        }
+        match load_script_hook(&hook) {
+            Ok(()) => {
+                tracing::info!(hook_name = %name, path = %hook.display(), "script hook loaded");
+                eprintln!("Script hook {name} loaded ({}).", hook.display());
+            }
+            Err(code) => {
+                tracing::warn!(hook_name = %name, path = %hook.display(), error = code, "script hook failed to load");
+                eprintln!("Script hook {name} did not load (Windows error {code}): running without it.");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders};
+    use super::{ModEvent, load_folders, script_hooks};
     use std::path::PathBuf;
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
@@ -281,5 +343,31 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn script_hooks_keep_absolute_dlls_once_in_order() {
+        let joined = std::env::join_paths([
+            r"C:\hooks\one\Hook.dll",
+            r"relative\hook.dll",
+            r"C:\hooks\one\hook.DLL",
+            r"C:\hooks\one\readme.txt",
+            r"D:\two\loader.dll",
+        ])
+        .unwrap();
+        assert_eq!(
+            script_hooks(&joined),
+            [PathBuf::from(r"C:\hooks\one\Hook.dll"), PathBuf::from(r"D:\two\loader.dll")]
+        );
+        assert!(script_hooks(std::ffi::OsStr::new("")).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn script_hook_loader_loads_by_full_path_and_reports_the_windows_error() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_eq!(super::load_script_hook(&system.join("version.dll")), Ok(()));
+        assert_eq!(super::load_script_hook(&system.join("no-such-hook.dll")), Err(126));
     }
 }

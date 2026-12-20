@@ -93,6 +93,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_SCRIPT_HOOKS",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -427,8 +428,17 @@ fn build_for_adapter(
     if kind == Kind::Play || !crate::platform::WRAPPED {
         if launch.disable_native_mods {
             child.env(NATIVE_MODS_OVERRIDE, "1");
-        } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
-            child.env("LARP_MODS_DIR", dir);
+        } else {
+            if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
+                child.env("LARP_MODS_DIR", dir);
+            }
+            #[cfg(windows)]
+            if kind == Kind::Play {
+                let hooks = crate::mods::active_script_hooks(config);
+                if !hooks.is_empty() {
+                    child.env("LARP_SCRIPT_HOOKS", std::env::join_paths(hooks)?);
+                }
+            }
         }
     }
     if let Some(bias) = launch.mip_bias {
