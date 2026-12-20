@@ -881,6 +881,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     })?;
 
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
+    d3d12x::flush_shader_cache();
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
