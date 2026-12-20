@@ -1608,6 +1608,14 @@ enum Bytes {
     Dropped,
 }
 
+/// Upload bytes charged to [`Queue::bytes`] by a background read, tagged with
+/// the queue's drain epoch so a late refund cannot touch a newer drain.
+#[derive(Clone, Copy, Default)]
+struct UploadCharge {
+    bytes: u64,
+    epoch: u64,
+}
+
 impl Bytes {
     fn pending(&self) -> bool {
         matches!(self, Self::Waiting | Self::Reading | Self::Cancelled)
@@ -1623,10 +1631,20 @@ impl Late {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    fn read_with(&self, by_drain: bool, read: impl FnOnce() -> Bytes) {
+        self.read_with_refund(by_drain, |_| read(), |_| {});
+    }
+
     // Both queues follow registry order. Neither reader may pass a read
     // owned by the other. Wait with only the event mutex, never the shard,
     // registry or upload queue: the owner needs those to publish metadata.
-    fn read_with(&self, by_drain: bool, read: impl FnOnce() -> Bytes) {
+    fn read_with_refund(
+        &self,
+        by_drain: bool,
+        read: impl FnOnce(&std::cell::Cell<UploadCharge>) -> Bytes,
+        refund: impl FnOnce(UploadCharge),
+    ) {
         {
             let mut state = self.state();
             // A drain-only event holds the worker's place even before its
@@ -1645,11 +1663,39 @@ impl Late {
 
         // Keep Reading visible through all metadata updates. A panic on
         // either path must also release the other reader.
-        let (next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
-            Ok(next) => (next, None),
-            Err(error) => (Bytes::Waiting, Some(error)),
+        let charged = std::cell::Cell::new(UploadCharge::default());
+        let (next, panic) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&charged))) {
+                Ok(next) => (next, None),
+                Err(error) => (Bytes::Waiting, Some(error)),
+            };
+        let mut state = if !matches!(next, Bytes::Read(..)) {
+            // Cancelled before returning, or panicked after charging `q.bytes`:
+            // refund before acquiring `self.state()` so lock ordering stays
+            // `QUEUE -> Late::state`.
+            let charge = charged.take();
+            if charge.bytes != 0 {
+                refund(charge);
+            }
+            self.state()
+        } else {
+            let state = self.state();
+            if matches!(*state, Bytes::Cancelled) {
+                let charge = charged.take();
+                if charge.bytes != 0 {
+                    // Cancelled after `read` returned `Bytes::Read`: drop
+                    // `self.state()` before taking the queue lock. `Cancelled`
+                    // stays owned by this reader until it becomes `Dropped`.
+                    drop(state);
+                    refund(charge);
+                    self.state()
+                } else {
+                    state
+                }
+            } else {
+                state
+            }
         };
-        let mut state = self.state();
         *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
         self.settled.notify_all();
         if let Some(error) = panic {
@@ -1668,14 +1714,26 @@ impl Late {
     }
 }
 
+/// Whether `late` may cut `len` bytes of upload memory under `queue`'s lock:
+/// only while still reading (not cancelled by [`release`]) and within
+/// [`BOUND`] for background workers.
+fn may_upload(late: &Late, queue: &Queue, by_drain: bool, len: u64) -> bool {
+    matches!(*late.state(), Bytes::Reading)
+        && (by_drain || queue.bytes == 0 || queue.bytes.saturating_add(len) <= BOUND)
+}
+
 /// Reads and detiles `late`'s bytes unless done or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
-    late.read_with(by_drain, || read_bytes(late, by_drain));
+    late.read_with_refund(
+        by_drain,
+        |charged| read_bytes(late, by_drain, charged),
+        |charge| with_queue(|q| q.refund_bytes(charge)),
+    );
 }
 
-fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
+fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharge>) -> Bytes {
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1698,6 +1756,12 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         }
         return Bytes::Read(None, 0);
     }
+    if !matches!(*late.state(), Bytes::Reading) {
+        // Released while the host texture was being made: skip view priming,
+        // upload allocation and detiling.
+        add(READ_RELEASED, 1);
+        return Bytes::Dropped;
+    }
     // Texture creation has already finished. No queue or registry lock
     // is needed to prime the view, including on the drain fallback.
     if let Some(words) = late.hosted.views.as_ref().and_then(|v| v.first.get()) {
@@ -1707,16 +1771,20 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| may_upload(late, q, by_drain, f.total),
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    charged.set(q.charge_bytes(f.total));
                 }
                 cut
             },
         )
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+        if !matches!(*late.state(), Bytes::Reading) {
+            add(READ_RELEASED, 1);
+            return Bytes::Dropped;
+        }
         // No upload memory: the drain's turn, which goes without the copy.
         return if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting };
     };
@@ -1876,6 +1944,9 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    /// Bumped whenever [`drain`] clears `bytes` so a stale refund cannot
+    /// subtract from a newer drain's queued upload bytes.
+    bytes_epoch: u64,
     arena: Option<Arena>,
     /// Arenas made and not cut from yet, for the next that is short of room
     /// (`LARP_UPLOAD_ARENA_SHARED`, [`upload_then`]).
@@ -1922,6 +1993,44 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    fn charge_bytes(&mut self, bytes: u64) -> UploadCharge {
+        self.bytes = self.bytes.saturating_add(bytes);
+        UploadCharge { bytes, epoch: self.bytes_epoch }
+    }
+
+    fn refund_bytes(&mut self, charge: UploadCharge) {
+        if charge.bytes != 0 && self.bytes_epoch == charge.epoch {
+            self.bytes = self.bytes.saturating_sub(charge.bytes);
+        }
+    }
+
+    fn clear_bytes(&mut self) {
+        self.bytes = 0;
+        self.bytes_epoch = self.bytes_epoch.wrapping_add(1);
+    }
+
+    fn cancel_range(&mut self, start: u64, end: u64) {
+        // Before the memory goes: a read of it that has not ended is
+        // thrown away (`read_late`), and none starts.
+        let mut freed = 0;
+        for p in self.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+            let mut state = p.late.state();
+            *state = match *state {
+                Bytes::Dropped | Bytes::Cancelled => continue,
+                Bytes::Read(_, bytes) => {
+                    freed += bytes;
+                    Bytes::Dropped
+                }
+                Bytes::Waiting => Bytes::Dropped,
+                Bytes::Reading => Bytes::Cancelled,
+            };
+            drop(state);
+            p.late.settled.notify_all();
+            add(DROPPED, 1);
+        }
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
+
     // Under the registry lock, give both readers the same order, including
     // uploads the worker must wait for without reading.
     fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
@@ -4102,25 +4211,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         }
         let unbind = r.release_slots(start, end);
         with_queue(|q| {
-            // Before the memory goes: a read of it that has not ended is
-            // thrown away (`read_late`), and none starts.
-            let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                *state = match *state {
-                    Bytes::Dropped | Bytes::Cancelled => continue,
-                    Bytes::Read(_, bytes) => {
-                        freed += bytes;
-                        Bytes::Dropped
-                    }
-                    Bytes::Waiting => Bytes::Dropped,
-                    Bytes::Reading => Bytes::Cancelled,
-                };
-                drop(state);
-                p.late.settled.notify_all();
-                add(DROPPED, 1);
-            }
-            q.bytes = q.bytes.saturating_sub(freed);
+            q.cancel_range(start, end);
             q.unbind.extend(unbind);
         });
         gone.len() as u64
@@ -5194,7 +5285,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.changed_mips.is_empty() {
                 return Ok(None);
             }
-            q.bytes = 0;
+            q.clear_bytes();
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -7020,6 +7111,171 @@ mod registry_tests {
                 (true, Bytes::Dropped) | (false, Bytes::Read(..))
             ));
         }
+    }
+
+    #[test]
+    fn cancelled_inflight_read_refunds_queue_bytes_before_settling() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        // Cover both refund paths in `read_with_refund`:
+        // - `return_read == false`: read observes cancellation and returns `Bytes::Dropped`
+        // - `return_read == true`: read returns `Bytes::Read` while state is `Bytes::Cancelled`
+        for return_read in [false, true] {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted.clone(), shape.clone(), 0x1000, ReadBy::Either);
+            let next_late = Late::new(hosted, shape.clone(), 0x2000, ReadBy::Either);
+            *next_late.state() = Bytes::Reading;
+            let queue = Arc::new(Mutex::new(Queue::default()));
+            lock(&queue).enqueue(late.clone(), 0, &[]);
+
+            let worker_late = late.clone();
+            let worker_queue = queue.clone();
+            let (started, reading) = sync_channel(1);
+            let (resume, go) = sync_channel(1);
+            let (done, finished) = sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                worker_late.read_with_refund(
+                    false,
+                    |charged| {
+                        charged.set(lock(&worker_queue).charge_bytes(BOUND));
+                        started.send(()).unwrap();
+                        go.recv_timeout(LIMIT).unwrap();
+                        if return_read {
+                            Bytes::Read(None, BOUND)
+                        } else {
+                            Bytes::Dropped
+                        }
+                    },
+                    |charge| lock(&worker_queue).refund_bytes(charge),
+                );
+                done.send(()).unwrap();
+            });
+
+            reading.recv_timeout(LIMIT).unwrap();
+            assert_eq!(lock(&queue).bytes, BOUND);
+            // Release cancels the in-flight read without knowing its byte count.
+            lock(&queue).cancel_range(0x1000, 0x2000);
+            assert!(matches!(*late.state(), Bytes::Cancelled));
+            assert_eq!(lock(&queue).bytes, BOUND);
+
+            resume.send(()).unwrap();
+            finished.recv_timeout(LIMIT).unwrap();
+            worker.join().unwrap();
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(lock(&queue).bytes, 0);
+            assert!(may_upload(&next_late, &lock(&queue), false, 64 << 20));
+        }
+    }
+
+    #[test]
+    fn panicked_worker_read_refunds_queue_bytes_and_hands_back_to_drain() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Hosted::for_compaction_test(0);
+        let late = Late::new(hosted, shape, 0x1000, ReadBy::Either);
+        let queue = Arc::new(Mutex::new(Queue::default()));
+        let charge_bytes = 128 << 20;
+
+        let worker_late = late.clone();
+        let worker_queue = queue.clone();
+        let (started, reading) = sync_channel(1);
+        let (resume, go) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            worker_late.read_with_refund(
+                false,
+                |charged| {
+                    charged.set(lock(&worker_queue).charge_bytes(charge_bytes));
+                    started.send(()).unwrap();
+                    go.recv_timeout(LIMIT).unwrap();
+                    panic!("simulated detile panic after charging upload bytes");
+                },
+                |charge| lock(&worker_queue).refund_bytes(charge),
+            );
+        });
+
+        reading.recv_timeout(LIMIT).unwrap();
+        assert_eq!(lock(&queue).bytes, charge_bytes);
+        resume.send(()).unwrap();
+
+        let (state, _) = late
+            .settled
+            .wait_timeout_while(late.state(), LIMIT, |s| matches!(s, Bytes::Reading))
+            .unwrap();
+        assert!(matches!(*state, Bytes::Waiting));
+        drop(state);
+        assert_eq!(lock(&queue).bytes, 0);
+
+        late.read_with(true, || Bytes::Read(None, 0));
+        worker.join().unwrap();
+        assert!(matches!(*late.state(), Bytes::Read(..)));
+        assert_eq!(lock(&queue).bytes, 0);
+    }
+
+    #[test]
+    fn normal_read_keeps_queue_bytes_until_release_or_drain_and_ignores_stale_epoch_refund() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Hosted::for_compaction_test(0);
+        let late = Late::new(hosted, shape, 0x1000, ReadBy::Either);
+        let queue = Mutex::new(Queue::default());
+        lock(&queue).enqueue(late.clone(), 0, &[]);
+
+        let mut refunded = false;
+        late.read_with_refund(
+            false,
+            |charged| {
+                charged.set(lock(&queue).charge_bytes(64 << 20));
+                Bytes::Read(None, 64 << 20)
+            },
+            |_| refunded = true,
+        );
+        assert!(!refunded);
+        assert!(matches!(*late.state(), Bytes::Read(None, n) if n == 64 << 20));
+        assert_eq!(lock(&queue).bytes, 64 << 20);
+
+        // Releasing a completed `Bytes::Read` frees its bytes once.
+        lock(&queue).cancel_range(0x1000, 0x2000);
+        assert!(matches!(*late.state(), Bytes::Dropped));
+        assert_eq!(lock(&queue).bytes, 0);
+
+        // A stale charge from before a drain must not subtract from a later drain.
+        let mut q = lock(&queue);
+        let stale = q.charge_bytes(64 << 20);
+        q.clear_bytes();
+        let _fresh = q.charge_bytes(32 << 20);
+        q.refund_bytes(stale);
+        assert_eq!(q.bytes, 32 << 20);
+    }
+
+    #[test]
+    fn may_upload_rejects_cancelled_reads_and_enforces_bound() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Hosted::for_compaction_test(0);
+        let late = Late::new(hosted, shape, 0x1000, ReadBy::Either);
+        let mut q = Queue::default();
+
+        *late.state() = Bytes::Reading;
+        // First upload is allowed even when larger than BOUND.
+        assert!(may_upload(&late, &q, false, BOUND + 1));
+        q.charge_bytes(BOUND - (32 << 20));
+        assert!(may_upload(&late, &q, false, 32 << 20));
+        assert!(!may_upload(&late, &q, false, (32 << 20) + 1));
+        // Drain ignores BOUND while still reading.
+        assert!(may_upload(&late, &q, true, (32 << 20) + 1));
+
+        // Once cancelled, neither worker nor drain may cut upload memory.
+        *late.state() = Bytes::Cancelled;
+        assert!(!may_upload(&late, &q, false, 4096));
+        assert!(!may_upload(&late, &q, true, 4096));
     }
 
     #[test]
