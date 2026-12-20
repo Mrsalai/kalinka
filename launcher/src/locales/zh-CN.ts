@@ -2021,4 +2021,6 @@ export default {
   "Mods are off": "模组已关闭",
   "Add a mod": "添加模组",
   "Open mods folder": "打开模组文件夹",
+  "Swap A/B and X/Y": "交换 A/B 和 X/Y",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "在游戏和 F10 菜单中匹配任天堂手柄的按键布局。键盘按键映射不变。",
 } satisfies Record<string, string>

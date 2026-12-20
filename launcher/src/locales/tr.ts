@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "Modlar kapalı",
   "Add a mod": "Mod ekle",
   "Open mods folder": "Mod klasörünü aç",
+  "Swap A/B and X/Y": "A/B ve X/Y tuşlarını değiştir",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "Oyunda ve F10 menüsünde Nintendo oyun kumandası etiketleriyle eşleşir. Klavye atamaları değişmez.",
 } satisfies Record<string, string>

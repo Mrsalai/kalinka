@@ -2061,4 +2061,6 @@ export default {
   "Mods are off": "模組已關閉",
   "Add a mod": "新增模組",
   "Open mods folder": "開啟模組資料夾",
+  "Swap A/B and X/Y": "交換 A/B 與 X/Y",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "在遊戲與 F10 選單中對應任天堂手把的按鍵配置。鍵盤按鍵設定維持不變。",
 } satisfies Record<string, string>

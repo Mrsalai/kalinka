@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "التعديلات متوقفة",
   "Add a mod": "إضافة تعديل",
   "Open mods folder": "فتح مجلد التعديلات",
+  "Swap A/B and X/Y": "تبديل A/B و X/Y",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "يطابق تسميات أزرار وحدة تحكم Nintendo في اللعبة وقائمة F10. تبقى اختصارات لوحة المفاتيح دون تغيير.",
 } satisfies Record<string, string>

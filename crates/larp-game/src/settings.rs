@@ -101,6 +101,8 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// Swap A/B and X/Y on non-PlayStation controllers for Nintendo-style labels: 0 off, 1 on.
+    SwapFaceButtons,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -130,7 +132,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::FirstPerson => Some("off"),
+            Target::SwapFaceButtons | Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
@@ -177,7 +179,8 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::SwapFaceButtons => false,
         }
     }
 }
@@ -964,6 +967,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.",
         target: Target::PerfAlerts,
         choices: PERF_ALERTS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "swap_face_buttons",
+        page: Page::Picture,
+        label: "Swap A/B and X/Y",
+        about: "Match Nintendo controller labels in the game and this menu. Keyboard bindings stay unchanged.",
+        target: Target::SwapFaceButtons,
+        choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
     },

@@ -2036,4 +2036,6 @@ export default {
   "Mods are off": "모드가 꺼져 있습니다",
   "Add a mod": "모드 추가",
   "Open mods folder": "모드 폴더 열기",
+  "Swap A/B and X/Y": "A/B 및 X/Y 전환",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "게임과 F10 메뉴에서 Nintendo 컨트롤러 버튼 표시에 맞춥니다. 키보드 키 설정은 변경되지 않습니다.",
 } satisfies Record<string, string>

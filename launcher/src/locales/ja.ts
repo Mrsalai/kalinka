@@ -1988,4 +1988,6 @@ export default {
   "Mods are off": "MOD はオフです",
   "Add a mod": "MOD を追加",
   "Open mods folder": "MOD フォルダーを開く",
+  "Swap A/B and X/Y": "A/B と X/Y を入れ替え",
+  "Match Nintendo controller labels in the game and the F10 menu. Keyboard bindings stay unchanged.": "ゲーム内および F10 メニューで任天堂コントローラーのボタン配置に合わせます。キーボード割り当ては変更されません。",
 } satisfies Record<string, string>
