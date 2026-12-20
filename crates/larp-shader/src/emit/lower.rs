@@ -1599,6 +1599,8 @@ struct Lower<'a> {
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
@@ -3443,6 +3445,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3453,6 +3457,15 @@ thread_local! {
 /// kill inside a per-lane branch.
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&KILLS_GO_ON, true, f)
+}
+
+/// Runs `f` with a program that every lane goes on past its kills ([`with_kills_going_on`])
+/// asking `isHelperLane` once, at its entry, instead of in each waterfall loop
+/// ([`Lower::helper_reads_own`]) (`LARP_HELPER_AT_ENTRY`). No lane is discarded before the
+/// export in that form, so the lanes that are helpers at the entry are the ones that are
+/// helpers in the loop. Test for RDNA 3 hangs in such loops (#1832).
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -4289,6 +4302,7 @@ impl<'a> Lower<'a> {
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
+            helper_at_entry: None,
             quad_every: None,
             left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
             inner: vec![None; p.blocks.len()],
@@ -8589,7 +8603,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper = if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            match self.helper_at_entry {
+                Some(h) => h,
+                None => {
+                    let e = self.s.entry;
+                    let h = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    self.helper_at_entry = Some(h);
+                    h
+                }
+            }
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         self.s.m.select(c, helper, own, first)
     }
 
