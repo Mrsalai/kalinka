@@ -346,7 +346,58 @@ fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
     [side(size[0]), side(size[1])]
 }
 
-/// Model defaults shared by creation and evaluation.
+/// One of the model's look controls, as its parameters name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// 0 Standard, 1 Natural, 2 Cinematic.
+    Style,
+    /// The enhancement's strength, 0 to 2 (1 the model's own).
+    Intensity,
+    /// 0 to 2 (1).
+    LocalStructure,
+    /// 0 to 2 (0).
+    LocalTone,
+    /// -1 to 1 (-1: skin as the rest of the picture); with the skin mask.
+    SkinStructure,
+    /// Skin found and treated on its own (on).
+    AutoMask,
+}
+
+// The look, read at every evaluation: a change needs no new feature.
+static STYLE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.style);
+static INTENSITY: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.intensity.to_bits());
+static LOCAL_STRUCTURE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_structure.to_bits());
+static LOCAL_TONE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits());
+static SKIN_STRUCTURE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits());
+static AUTO_MASK: AtomicBool = AtomicBool::new(Tuning::DEFAULT.auto_mask);
+
+/// Sets one of the look controls, kept in its range; `None` (or a value
+/// that is not a number) is the default. The next evaluation takes it.
+pub fn ask_look(look: Look, value: Option<f64>) {
+    let value = value.filter(|v| v.is_finite());
+    let (cell, lo, hi, default) = match look {
+        Look::Style => {
+            let style = value.map_or(Tuning::DEFAULT.style, |v| v.round().clamp(0.0, 2.0) as u32);
+            STYLE.store(style, Relaxed);
+            return;
+        }
+        Look::AutoMask => {
+            AUTO_MASK.store(
+                value.map_or(Tuning::DEFAULT.auto_mask, |v| v >= 0.5),
+                Relaxed,
+            );
+            return;
+        }
+        Look::Intensity => (&INTENSITY, 0.0, 2.0, Tuning::DEFAULT.intensity),
+        Look::LocalStructure => (&LOCAL_STRUCTURE, 0.0, 2.0, Tuning::DEFAULT.local_structure),
+        Look::LocalTone => (&LOCAL_TONE, 0.0, 2.0, Tuning::DEFAULT.local_tone),
+        Look::SkinStructure => (&SKIN_STRUCTURE, -1.0, 1.0, Tuning::DEFAULT.skin_structure),
+    };
+    let v = value.map_or(default, |v| v.clamp(lo, hi) as f32);
+    cell.store(v.to_bits(), Relaxed);
+}
+
+/// Model settings shared by creation and evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tuning {
     preset: u32,
@@ -368,6 +419,20 @@ impl Tuning {
         skin_structure: -1.0,
         auto_mask: true,
     };
+
+    /// The look the player asked for ([`ask_look`]), on the default preset.
+    fn asked() -> Tuning {
+        let f = |cell: &AtomicU32| f32::from_bits(cell.load(Relaxed));
+        Tuning {
+            style: STYLE.load(Relaxed),
+            intensity: f(&INTENSITY),
+            local_structure: f(&LOCAL_STRUCTURE),
+            local_tone: f(&LOCAL_TONE),
+            skin_structure: f(&SKIN_STRUCTURE),
+            auto_mask: AUTO_MASK.load(Relaxed),
+            ..Tuning::DEFAULT
+        }
+    }
 
     /// Read by the model when the feature is made, and given again at
     /// every evaluation.
@@ -1466,7 +1531,7 @@ fn evaluate(
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     let work = work_size(size, applied);
     let made = Made {
         size,
@@ -1752,6 +1817,35 @@ fn frame_region(frame: &Frame, vectors: bool) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_look_stays_in_range_and_defaults_to_the_former_tuning() {
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+        ask_look(Look::Style, Some(7.0));
+        ask_look(Look::Intensity, Some(5.0));
+        ask_look(Look::LocalTone, Some(-3.0));
+        ask_look(Look::SkinStructure, Some(f64::NAN));
+        ask_look(Look::AutoMask, Some(0.0));
+        let asked = Tuning::asked();
+        assert_eq!(
+            (asked.style, asked.intensity, asked.local_tone),
+            (2, 2.0, 0.0)
+        );
+        assert_eq!((asked.skin_structure, asked.auto_mask), (-1.0, false));
+        ask_look(Look::LocalStructure, Some(0.25));
+        assert_eq!(Tuning::asked().local_structure, 0.25);
+        for look in [
+            Look::Style,
+            Look::Intensity,
+            Look::LocalStructure,
+            Look::LocalTone,
+            Look::SkinStructure,
+            Look::AutoMask,
+        ] {
+            ask_look(look, None);
+        }
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+    }
 
     #[test]
     fn only_the_exact_direct_override_is_accepted() {

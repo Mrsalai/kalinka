@@ -55,6 +55,9 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// One of its model's look controls ([`NeuralLook`],
+    /// `larp_gpu::dlss::nr::ask_look`), given at every evaluation.
+    NeuralLook(NeuralLook),
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -103,6 +106,20 @@ pub enum Target {
     StickCurve(Stick),
 }
 
+/// One of neural rendering's look controls ([`Target::NeuralLook`]), as
+/// the model's parameters name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeuralLook {
+    /// Standard, Natural or Cinematic.
+    Style,
+    Intensity,
+    LocalStructure,
+    LocalTone,
+    SkinStructure,
+    /// The model finds skin and treats it on its own.
+    AutoMask,
+}
+
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stick {
@@ -123,6 +140,14 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            // The values neural rendering used before these were offered.
+            Target::NeuralLook(look) => Some(match look {
+                NeuralLook::Style => "standard",
+                NeuralLook::Intensity | NeuralLook::LocalStructure => "1.0",
+                NeuralLook::LocalTone => "0",
+                NeuralLook::SkinStructure => "-1",
+                NeuralLook::AutoMask => "on",
+            }),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -162,6 +187,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralLook(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -368,6 +394,28 @@ macro_rules! numbers {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Neural rendering's look strengths ([`NeuralLook`]): 0 to 2, 1 the model's own.
+const NEURAL_STRENGTHS: &[Choice] = &[
+    c("0", 0.0),
+    c("0.25", 0.25),
+    c("0.5", 0.5),
+    c("0.75", 0.75),
+    c("1.0", 1.0),
+    c("1.25", 1.25),
+    c("1.5", 1.5),
+    c("1.75", 1.75),
+    c("2.0", 2.0),
+];
+/// Structure on skin: -1 as the rest of the picture, 0 smooth, 1 the most.
+const NEURAL_SKIN_STRUCTURES: &[Choice] = &[
+    c("-1", -1.0),
+    c("-0.5", -0.5),
+    c("0", 0.0),
+    c("0.25", 0.25),
+    c("0.5", 0.5),
+    c("0.75", 0.75),
+    c("1", 1.0),
+];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -671,6 +719,66 @@ pub const SETTINGS: &[Setting] = &[
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_style",
+        page: Page::Picture,
+        label: "Neural Rendering style",
+        about: "The model's look: Standard, Natural (softer grade) or Cinematic (filmic grade). Changes at once.",
+        target: Target::NeuralLook(NeuralLook::Style),
+        choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_intensity",
+        page: Page::Picture,
+        label: "Neural Rendering intensity",
+        about: "How strongly the model's enhancement is applied: 0 none, 1 the model's own, 2 twice as strong.",
+        target: Target::NeuralLook(NeuralLook::Intensity),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_local_structure",
+        page: Page::Picture,
+        label: "Neural Rendering local structure",
+        about: "Fine surface detail the model adds: lower is smoother, higher is more detailed.",
+        target: Target::NeuralLook(NeuralLook::LocalStructure),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_local_tone",
+        page: Page::Picture,
+        label: "Neural Rendering local tone",
+        about: "Local contrast and light the model adds: 0 none (default), higher is more contrasted.",
+        target: Target::NeuralLook(NeuralLook::LocalTone),
+        choices: NEURAL_STRENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_auto_mask",
+        page: Page::Picture,
+        label: "Neural Rendering skin mask",
+        about: "Finds skin and treats it on its own, so faces can keep their own structure (see the skin structure).",
+        target: Target::NeuralLook(NeuralLook::AutoMask),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_skin_structure",
+        page: Page::Picture,
+        label: "Neural Rendering skin structure",
+        about: "Structure on skin, with the skin mask on: -1 as the rest of the picture, 0 smooth, 1 most detail.",
+        target: Target::NeuralLook(NeuralLook::SkinStructure),
+        choices: NEURAL_SKIN_STRUCTURES,
         when: When::Now,
         env: None,
     },
@@ -1190,6 +1298,27 @@ mod tests {
         assert_eq!(def.target, Target::NeuralRenderingScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
+    }
+
+    #[test]
+    fn neural_rendering_look_defaults_are_offered_live_choices() {
+        let looks: Vec<_> = SETTINGS
+            .iter()
+            .filter(|s| matches!(s.target, Target::NeuralLook(_)))
+            .collect();
+        assert_eq!(looks.len(), 6);
+        for def in looks {
+            assert!(def.key.starts_with("neural_"), "{}", def.key);
+            assert_eq!(def.when, When::Now, "{}", def.key);
+            assert_eq!(def.env, None, "{}", def.key);
+            assert!(!def.target.in_block(), "{}", def.key);
+            let default = def.target.layer_default().unwrap();
+            assert!(
+                def.choices.iter().any(|c| c.text == default),
+                "{}: {default}",
+                def.key
+            );
+        }
     }
 
     #[test]
