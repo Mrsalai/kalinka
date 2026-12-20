@@ -999,6 +999,12 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
         }
         return Some(made);
     }
+    // `start()` does not check `LARP_SKIP_PIPELINES` (normally `admit_preload()` in `queue()`
+    // filters skipped shaders before background queueing), so check here when `LARP_LAZY_ONLY=1`
+    // bypasses `queue()`.
+    if lazy_only() && super::skipped_shader(&p.shaders).is_some() {
+        return None;
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1699,7 +1705,7 @@ pub(super) fn pipeline_name(id: u64) -> Option<Arc<str>> {
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) -> bool {
     let observer = super::pso_observer();
-    if !admit_preload(p, startup_active() && observer.is_some(), |key| {
+    if !admit_preload(p, lazy_only(), startup_active() && observer.is_some(), |key| {
         observer.is_some_and(|observer| (observer.defer)(key))
     }) {
         return false;
@@ -1710,8 +1716,8 @@ fn queue(p: &Arc<Pending>) -> bool {
 
 // Both creation and replay come through here, including each quad separately.
 // A draw always calls start(REQUESTED) independently, even during this check.
-fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -> bool {
-    if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+fn admit_preload(p: &Pending, lazy_only: bool, startup: bool, defer: impl FnOnce(u128) -> bool) -> bool {
+    if lazy_only || p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
     !(startup && p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1725,6 +1731,30 @@ pub(super) fn lazy_pipelines() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_LAZY_PIPELINES")
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+fn parse_lazy_only(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// `LARP_LAZY_ONLY=1`: skip all background startup and creation queueing,
+/// compiling each pipeline only when a draw or dispatch actually requests it ([`ready`]).
+fn lazy_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_lazy_only(std::env::var("LARP_LAZY_ONLY").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (LARP_LAZY_ONLY): background startup queueing disabled; compiling only on first draw/dispatch"
+            );
+        }
+        on
     })
 }
 
@@ -1863,9 +1893,14 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
 /// startup workers and render-phase fence, without replaying every permutation.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static START: std::sync::Once = std::sync::Once::new();
+    let lazy_only_on = lazy_only();
     let lazy = lazy_pipelines();
     let plan = predictions();
     START.call_once(|| {
+        if lazy_only_on {
+            end_startup();
+            return;
+        }
         // Listing can finish jobs before the progress thread even starts.
         let baseline = ProgressCounts::sample();
         let replay_drawn = lazy
@@ -1883,6 +1918,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if lazy_only_on {
+        return p;
+    }
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     } else if plan.cuts {
@@ -1966,6 +2004,10 @@ fn select_lazy(
 /// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressCounts) {
+    if lazy_only() {
+        end_startup();
+        return;
+    }
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -4499,14 +4541,14 @@ mod tests {
         let suspect = u128::from_str_radix(base.key(), 16).unwrap();
         let defer = |key| key == suspect;
         for _ in 0..2 {
-            assert!(!admit_preload(&base, true, defer));
-            assert!(admit_preload(&quad, true, defer));
+            assert!(!admit_preload(&base, false, true, defer));
+            assert!(admit_preload(&quad, false, true, defer));
         }
-        assert!(admit_preload(&base, false, |_| unreachable!()));
+        assert!(admit_preload(&base, false, false, |_| unreachable!()));
         assert_eq!(base.pending_state(), None);
         assert!(base.made.get().is_none() && !base.warmed.load(Ordering::Relaxed));
         let mut queue = Queue::new();
-        assert!(!admit_preload(&base, true, |key| {
+        assert!(!admit_preload(&base, false, true, |key| {
             base.asked.store(0, Ordering::Relaxed);
             assert_eq!(queue.push(&base, REQUESTED), Some(true));
             defer(key)
@@ -4556,6 +4598,24 @@ mod tests {
             assert!(!preload_on_creation(true, false, tier));
             assert!(preload_on_creation(false, false, tier));
         }
+    }
+
+    #[test]
+    fn lazy_only_parses_truthy_words_only() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("maybe")] {
+            assert!(!parse_lazy_only(off), "unexpectedly enabled for {off:?}");
+        }
+        for on in ["1", "true", "on", "yes", " TRUE ", " On "] {
+            assert!(parse_lazy_only(Some(on)), "unexpectedly disabled for {on:?}");
+        }
+    }
+
+    #[test]
+    fn lazy_only_blocks_background_preload_admission() {
+        let p = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
+        assert!(!admit_preload(&p, true, false, |_| false));
+        assert!(!admit_preload(&p, true, true, |_| false));
+        assert!(admit_preload(&p, false, false, |_| false));
     }
 
     #[test]
