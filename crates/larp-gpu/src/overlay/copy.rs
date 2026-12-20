@@ -220,23 +220,17 @@ impl Drop for Batch {
     }
 }
 
-/// Back is a render target throughout. Keep the submitted batch until
-/// the list retires. Unsupported targets or a refused PSO skip the overlay.
-pub(crate) fn record(
-    host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource,
-    format: DXGI_FORMAT, width: u32, height: u32,
-) -> Option<Batch> {
-    if !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
-        | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
-    {
-        return None;
-    }
-    let pass = blend::pass(&host.device)?;
-    let pipeline = pass.pipeline(&host.device, format)?;
-    let white = if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
-        crate::hdr::paper_white()
-    } else { 0.0 };
-    let mut batch = Batch::default();
+/// A panel to draw on this present, where it was fitted.
+struct Chosen {
+    place: Place,
+    panel: Arc<Prepared>,
+    job: Arc<Job>,
+}
+
+/// The panels to draw over a `width` x `height` output, in order. Each
+/// small notice fits around the panels before it.
+fn choose(host: &Host, width: u32, height: u32) -> Vec<Chosen> {
+    let mut chosen = Vec::new();
     let mut room = Room::default();
     let menu = super::menu_shown();
     // A scale change can leave the previous raster on screen until its
@@ -259,6 +253,46 @@ pub(crate) fn record(
         if place == Place::Corner && middle.as_ref().is_some_and(|(menu, _)| panel.intersects(menu)) {
             continue;
         }
+        let f = panel.footprint.Footprint;
+        match place {
+            Place::Corner => room.reserve(output.position, panel.fit, f.Width, f.Height),
+            Place::Top => room.top_bottom = panel.fit.y + f.Height,
+            Place::Middle | Place::Alert => {}
+        }
+        chosen.push(Chosen { place, panel, job });
+    }
+    chosen
+}
+
+/// The reference white the panels are put at: an HDR10 output's paper
+/// white, else none (display values, or scRGB's 1.0).
+fn white(format: DXGI_FORMAT) -> f32 {
+    if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+        crate::hdr::paper_white()
+    } else {
+        0.0
+    }
+}
+
+fn supported(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+}
+
+/// Back is a render target throughout. Keep the submitted batch until
+/// the list retires. Unsupported targets or a refused PSO skip the overlay.
+pub(crate) fn record(
+    host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource,
+    format: DXGI_FORMAT, width: u32, height: u32,
+) -> Option<Batch> {
+    if !supported(format) {
+        return None;
+    }
+    let pass = blend::pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, format)?;
+    let white = white(format);
+    let mut batch = Batch::default();
+    for Chosen { place, panel, job } in choose(host, width, height) {
         let Some(first) = panel.upload.begin() else { continue };
         if batch.panels.is_empty() {
             pass.begin(list, host.rtv(0, Some(back), None), &pipeline);
@@ -268,15 +302,71 @@ pub(crate) fn record(
         }
         let f = panel.footprint.Footprint;
         panel.buffer.as_ref().unwrap().view.draw(list, panel.fit, (f.Width, f.Height), format, white);
-        match place {
-            Place::Corner => room.reserve(output.position, panel.fit, f.Width, f.Height),
-            Place::Top => room.top_bottom = panel.fit.y + f.Height,
-            Place::Middle => batch.menu = Some(job),
-            Place::Alert => {}
+        if place == Place::Middle {
+            batch.menu = Some(job);
         }
         batch.panels.push((panel, first));
     }
     (!batch.panels.is_empty()).then_some(batch)
+}
+
+/// The panels for one output, chosen and drawn but not recorded: AMD's
+/// frame generation swap chain blends the same snapshot over both the real
+/// and the generated pictures in its present callback
+/// (`crate::fsrfg::PresentUi`). Holding it keeps the textures alive.
+#[derive(Clone)]
+pub(crate) struct PreparedPanels {
+    panels: Vec<(Arc<Prepared>, Option<Arc<Job>>)>,
+    format: DXGI_FORMAT,
+}
+
+impl PartialEq for PreparedPanels {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.panels.len() == other.panels.len()
+            && self.panels.iter().zip(&other.panels).all(|((a, _), (b, _))| Arc::ptr_eq(a, b))
+    }
+}
+
+/// Chooses and draws the panels shown over a `width` x `height` output of
+/// `format`, without recording anything yet.
+pub(crate) fn prepare_panels(host: &Host, format: DXGI_FORMAT, width: u32, height: u32) -> Option<PreparedPanels> {
+    if !supported(format) {
+        return None;
+    }
+    let panels: Vec<_> = choose(host, width, height).into_iter()
+        .map(|c| (c.panel, (c.place == Place::Middle).then_some(c.job)))
+        .collect();
+    (!panels.is_empty()).then_some(PreparedPanels { panels, format })
+}
+
+impl PreparedPanels {
+    /// Blends the panels over the render target `target` (the swap chain's
+    /// picture, in the render-target state) on `list`, a list the swap
+    /// chain submits: a panel's first upload is recorded on it too.
+    pub(crate) fn record(&self, host: &Host, list: &ID3D12GraphicsCommandList, target: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let Some(pass) = blend::pass(&host.device) else { return };
+        let Some(pipeline) = pass.pipeline(&host.device, self.format) else { return };
+        let white = white(self.format);
+        let mut begun = false;
+        for (panel, job) in &self.panels {
+            let Some(first) = panel.upload.begin() else { continue };
+            if !begun {
+                pass.begin(list, target, &pipeline);
+                begun = true;
+            }
+            if first {
+                panel.copy(list);
+                // The swap chain runs every list it hands its callback.
+                panel.upload.finish(true);
+            }
+            let f = panel.footprint.Footprint;
+            panel.buffer.as_ref().unwrap().view.draw(list, panel.fit, (f.Width, f.Height), self.format, white);
+            if let Some(job) = job {
+                job.clone().presented();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

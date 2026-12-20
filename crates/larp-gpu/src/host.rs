@@ -19114,9 +19114,11 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
+            let mut streamlined = false;
             if !crate::xefg::on() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
+                    streamlined = true;
                 }
             }
             // Presents that the screen's refresh does not hold, where the
@@ -19173,9 +19175,24 @@ impl Host {
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let make = || {
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()
+                };
+                let ours = make()?;
+                // AMD's FSR frame generation swap chain in place of ours when
+                // asked for (`LARP_FSR_FG_PROXY=1`, `crate::fsrfg::wrap`),
+                // never over Streamline's.
+                if streamlined {
+                    ours
+                } else {
+                    match crate::fsrfg::wrap(ours, &self.queues[crate::queues::GRAPHICS]) {
+                        Ok(amd) => amd,
+                        Err(Some(ours)) => ours,
+                        Err(None) => make()?,
+                    }
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
