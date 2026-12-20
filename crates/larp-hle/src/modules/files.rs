@@ -100,6 +100,9 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
+/// Upper bound on the NUL scan of a title path pointer.
+const PATH_CAP: usize = 32_768;
+
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
 /// here (`..` stops at the root).
@@ -118,6 +121,16 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    push_tail(&mut out, tail);
+    out
+}
+
+/// Resolves the title's `tail` (`/` and `\` both separate): `.` is dropped,
+/// `..` pops a part (`..` stops at the root), and each remaining part is
+/// appended to `out` after a `\`. Every translated host path goes through
+/// this, so a `..` in a title path cannot climb above the mount root.
+fn push_tail(out: &mut Vec<u16>, tail: &[u16]) {
+    let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -132,12 +145,17 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-    out
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_on(&drives(), path)
+}
+
+/// [`translate`] against a given drive table (tests pass their own, so they
+/// never touch the process-wide [`DRIVES`]).
+fn translate_on(drives: &[(u16, Vec<u16>)], path: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -150,7 +168,6 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -160,18 +177,12 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
+    push_tail(&mut out, tail);
+    // Keep a trailing separator the title wrote (`X:\dir\`), as the host's
+    // own path resolution would.
+    if tail.last().is_some_and(|c| SEPARATORS.contains(c)) && out.last() != Some(&u16::from(b'\\')) {
+        out.push(u16::from(b'\\'));
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
     out.push(0);
     Some(out)
 }
@@ -190,9 +201,14 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: the title passes a NUL-terminated path. The scan is capped so
+    // a title path without a terminator cannot be read without bound; an
+    // over-long path is passed to the host unchanged.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -201,6 +217,8 @@ fn wide(path: *const u16) -> Wide {
 }
 
 /// Every title path at trace level, with the host path if rewritten.
+/// Trace is opt-in diagnostics, so paths (which may name files on the host)
+/// appear only there; info/warn logs record drive roots, not titles' paths.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     tracing::trace!(
         path = %String::from_utf16_lossy(path),
@@ -215,8 +233,16 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    // SAFETY: the title passes a NUL-terminated path. The scan is capped so a
+    // title path without a terminator cannot be read without bound; an
+    // over-long path is passed to the host unchanged.
+    let bytes = unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
@@ -815,5 +841,39 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn host_on(drives: &[(u16, Vec<u16>)], path: &str) -> String {
+        let mut out = translate_on(drives, &wide(path)).expect("translates");
+        assert_eq!(out.pop(), Some(0), "NUL-terminated");
+        String::from_utf16(&out).expect("UTF-16")
+    }
+
+    #[test]
+    fn a_tail_never_climbs_above_the_mount_root() {
+        let root = root_wide(Path::new("C:\\mount\\root"));
+        let root_text = String::from_utf16(&root).expect("UTF-16");
+        let drives = [(u16::from(b'X'), root.clone())];
+        assert_eq!(host_on(&drives, "X:\\a\\b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host_on(&drives, "X:\\a\\..\\..\\..\\b"), format!("{root_text}\\b"));
+        assert_eq!(host_on(&drives, "X:..\\..\\b"), format!("{root_text}\\b"));
+        assert_eq!(host_on(&drives, "X:\\..\\.."), root_text);
+        assert_eq!(host_on(&drives, "X:\\a\\..\\"), format!("{root_text}\\"), "trailing separator kept");
+        assert_eq!(host_on(&drives, "X:/a/./b/"), format!("{root_text}\\a\\b\\"));
+        assert_eq!(host_on(&drives, "X:\\a\\b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host_on(&drives, "X:/a/./b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host_on(&drives, "X:"), root_text, "bare X: is the root");
+        // A long path (the verbatim branch) resolves the same way.
+        let long = format!("X:\\{}", vec!["d"; 200].join("\\"));
+        assert!(host_on(&drives, &long).ends_with("\\d"));
     }
 }
