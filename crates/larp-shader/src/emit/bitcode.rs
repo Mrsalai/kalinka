@@ -357,6 +357,9 @@ pub(crate) struct Module {
     /// ([`Self::note_class_input`]): a check on the bits is integer code, which
     /// [`Self::strict_fp_insts`] does not see.
     class_inputs: Vec<V>,
+    /// The clean-up leaves `nonUniformIndex` on heap handles as the lowering made it
+    /// ([`Self::set_keep_non_uniform`]).
+    keep_non_uniform: bool,
 }
 
 impl Module {
@@ -561,6 +564,13 @@ impl Module {
     /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
     pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
         self.strict_outputs = ids;
+    }
+
+    /// Keeps every heap handle's `nonUniformIndex` mark through the clean-up, even where it
+    /// proves the index the same in every lane: a driver workaround for the programs whose
+    /// indices the lowering keeps per lane (`shader::nonuniform::protect_marks`).
+    pub fn set_keep_non_uniform(&mut self, keep: bool) {
+        self.keep_non_uniform = keep;
     }
 
     /// `select` is the select of an exact legacy product whose factors pass
