@@ -22,13 +22,36 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Re
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
 
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
-/// of no host object (a null view, a constant view, a structure's).
+/// of no host object (a null view, a constant view, a structure's). `at`
+/// may be the CPU shadow of a heap's slot: it is recorded as the slot's
+/// shader-visible handle, the one binds name.
 #[inline]
 pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
     #[cfg(feature = "diagnostics")]
     on::wrote(at.ptr, object, by);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (at, object, by);
+}
+
+/// Descriptors were copied to the consecutive run from `to`, one from each
+/// handle of `from` (handles as [`wrote`] takes them, `to`'s step apart in
+/// the same heap): each shows what its source shows.
+#[inline]
+pub(crate) fn copied(to: usize, from: &[usize]) {
+    #[cfg(feature = "diagnostics")]
+    on::copied(to, from);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (to, from);
+}
+
+/// The slots `first..first + n` (`step` apart, shader-visible) were given
+/// back: until written again no bind reads them, so they show nothing.
+#[inline]
+pub(crate) fn released(first: usize, step: usize, n: usize) {
+    #[cfg(feature = "diagnostics")]
+    on::released(first, step, n);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (first, step, n);
 }
 
 #[cfg(feature = "diagnostics")]
@@ -70,6 +93,15 @@ mod on {
         cpu: usize,
         step: usize,
         ends: [u32; 3],
+        /// The first handle of its CPU shadow, where most views are made
+        /// before they are published (0: none).
+        shadow: usize,
+    }
+
+    impl Heap {
+        fn len(&self) -> usize {
+            self.step * self.ends[2] as usize
+        }
     }
 
     #[derive(Default)]
@@ -105,22 +137,143 @@ mod on {
     /// the ends of its title slots, single slots and staged views.
     /// The heap starts null: what the record has of handles in its range
     /// (a heap made before in the same memory) is dropped.
-    pub(crate) fn heap(cpu: usize, step: u32, ends: [u32; 3]) {
+    pub(crate) fn heap(cpu: usize, step: u32, ends: [u32; 3], shadow: usize) {
         let mut guard = record();
         let r = guard.get_or_insert_with(Default::default);
-        let range = cpu..cpu + step as usize * ends[2] as usize;
-        let Record { shown, objects, stale, heaps } = r;
-        shown.retain(|at, s| {
-            let out = !range.contains(at);
-            if !out && let Some(n) = objects.get_mut(&s.object) {
+        r.heap(Heap { cpu, step: step as usize, ends, shadow });
+        STALE.store(r.stale.len(), Relaxed);
+    }
+
+    impl Record {
+        fn heap(&mut self, h: Heap) {
+            let range = h.cpu..h.cpu + h.len();
+            self.drop_range(range.clone());
+            self.heaps.retain(|o| !range.contains(&o.cpu));
+            self.heaps.push(h);
+        }
+
+        /// What `at` is recorded as: a shadow handle as its slot's
+        /// shader-visible one.
+        fn visible(&self, at: usize) -> usize {
+            self.heaps
+                .iter()
+                .find(|h| h.shadow != 0 && (h.shadow..h.shadow + h.len()).contains(&at))
+                .map_or(at, |h| h.cpu + (at - h.shadow))
+        }
+
+        /// Forgets what the handles in `range` show (shown or stale).
+        fn drop_range(&mut self, range: std::ops::Range<usize>) {
+            let Record { shown, objects, stale, .. } = self;
+            shown.retain(|at, s| {
+                let out = !range.contains(at);
+                if !out && let Some(n) = objects.get_mut(&s.object) {
+                    *n = n.saturating_sub(1);
+                }
+                out
+            });
+            stale.retain(|at, _| !range.contains(at));
+        }
+
+        /// Forgets the `n` slots from `first`, `step` apart. Releases are
+        /// frequent and small, so look each slot up instead of scanning
+        /// the whole record (a full scan here held the lock for every list
+        /// reset and stalled recording); fall back to the scan for a range
+        /// larger than the record.
+        fn drop_slots(&mut self, first: usize, step: usize, n: usize) {
+            if step == 0 || n > self.shown.len() + self.stale.len() {
+                self.drop_range(first..first + step.max(1) * n);
+                return;
+            }
+            for k in 0..n {
+                let at = first + k * step;
+                if let Some(s) = self.shown.remove(&at)
+                    && let Some(c) = self.objects.get_mut(&s.object)
+                {
+                    *c = c.saturating_sub(1);
+                }
+                self.stale.remove(&at);
+            }
+        }
+
+        /// Records the write; true for the object's first descriptor.
+        fn wrote(&mut self, at: usize, raw: usize, by: &'static str, frame: u64) -> bool {
+            let at = self.visible(at);
+            if self.stale.remove(&at).is_some() {
+                N[N_REWRITTEN].fetch_add(1, Relaxed);
+            }
+            let old = if raw == 0 { self.shown.remove(&at) } else { self.shown.insert(at, Shown { object: raw, by, frame }) };
+            if old.is_some_and(|o| o.object == raw) {
+                return false;
+            }
+            if let Some(n) = old.and_then(|o| self.objects.get_mut(&o.object)) {
                 *n = n.saturating_sub(1);
             }
-            out
-        });
-        stale.retain(|at, _| !range.contains(at));
-        STALE.store(stale.len(), Relaxed);
-        heaps.retain(|h| !range.contains(&h.cpu));
-        heaps.push(Heap { cpu, step: step as usize, ends });
+            if raw == 0 {
+                return false;
+            }
+            match self.objects.get_mut(&raw) {
+                Some(n) => {
+                    *n += 1;
+                    false
+                }
+                None => {
+                    self.objects.insert(raw, 1);
+                    true
+                }
+            }
+        }
+
+        fn copied(&mut self, to: usize, from: &[usize]) {
+            let to = self.visible(to);
+            let step = self.heaps.iter().find(|h| (h.cpu..h.cpu + h.len()).contains(&to)).map_or(0, |h| h.step);
+            for (k, &f) in from.iter().enumerate() {
+                let f = self.visible(f);
+                let dst = to + k * step;
+                match (self.shown.get(&f).copied(), self.stale.get(&f).map(|s| (s.shape.clone(), s.by, s.frames))) {
+                    (Some(s), _) => {
+                        self.wrote(dst, s.object, s.by, s.frame);
+                    }
+                    (None, Some((shape, by, frames))) => {
+                        self.wrote(dst, 0, by, frames[0]);
+                        self.stale.insert(dst, Stale { shape, by, frames, said: false });
+                    }
+                    (None, None) => {
+                        self.wrote(dst, 0, "as a copy of a null or unrecorded view", 0);
+                    }
+                }
+                if step == 0 {
+                    break;
+                }
+            }
+        }
+
+        /// The handles now showing `object`, which ended: they turn stale.
+        fn gone(&mut self, object: usize) -> Vec<(usize, Shown)> {
+            if self.objects.remove(&object).is_none_or(|n| n == 0) {
+                return Vec::new();
+            }
+            let at: Vec<(usize, Shown)> =
+                self.shown.iter().filter(|(_, s)| s.object == object).map(|(&at, &s)| (at, s)).collect();
+            for (at, _) in &at {
+                self.shown.remove(at);
+            }
+            at
+        }
+    }
+
+    pub(super) fn copied(to: usize, from: &[usize]) {
+        let mut guard = record();
+        let Some(r) = guard.as_mut() else { return };
+        r.copied(to, from);
+        STALE.store(r.stale.len(), Relaxed);
+    }
+
+    pub(super) fn released(first: usize, step: usize, n: usize) {
+        let mut guard = record();
+        let Some(r) = guard.as_mut() else { return };
+        let first = r.visible(first);
+        r.drop_slots(first, step, n);
+        STALE.store(r.stale.len(), Relaxed);
     }
 
     /// Where the descriptor at `at` is.
@@ -149,30 +302,9 @@ mod on {
         let first = {
             let mut guard = record();
             let r = guard.get_or_insert_with(Default::default);
-            if r.stale.remove(&at).is_some() {
-                STALE.store(r.stale.len(), Relaxed);
-                N[N_REWRITTEN].fetch_add(1, Relaxed);
-            }
-            let old = if raw == 0 { r.shown.remove(&at) } else { r.shown.insert(at, Shown { object: raw, by, frame }) };
-            if old.is_some_and(|o| o.object == raw) {
-                return;
-            }
-            if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
-                *n = n.saturating_sub(1);
-            }
-            if raw == 0 {
-                return;
-            }
-            match r.objects.get_mut(&raw) {
-                Some(n) => {
-                    *n += 1;
-                    false
-                }
-                None => {
-                    r.objects.insert(raw, 1);
-                    true
-                }
-            }
+            let first = r.wrote(at, raw, by, frame);
+            STALE.store(r.stale.len(), Relaxed);
+            first
         };
         // The object's first descriptor: its end is told from here on. (The
         // caller holds the object, so it does not end before this.)
@@ -198,10 +330,7 @@ mod on {
         {
             let mut guard = record();
             let Some(r) = guard.as_mut() else { return };
-            if r.objects.remove(&object).is_none_or(|n| n == 0) {
-                return;
-            }
-            let at: Vec<(usize, Shown)> = r.shown.iter().filter(|(_, s)| s.object == object).map(|(&at, &s)| (at, s)).collect();
+            let at = r.gone(object);
             if at.is_empty() {
                 return;
             }
@@ -209,7 +338,6 @@ mod on {
             N[N_SLOTS].fetch_add(at.len() as u64, Relaxed);
             let shape: std::sync::Arc<str> = shape.into();
             for (at, s) in at {
-                r.shown.remove(&at);
                 said.push(format!("{}, written {} in frame {}", place(&r.heaps, at), s.by, s.frame));
                 r.stale.insert(at, Stale { shape: shape.clone(), by: s.by, frames: [s.frame, frame], said: false });
             }
@@ -308,5 +436,87 @@ mod on {
             n[N_LISTED],
             if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") }
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const STEP: usize = 32;
+        const VISIBLE: usize = 0x10_0000;
+        const SHADOW: usize = 0x80_0000;
+
+        fn record() -> Record {
+            let mut r = Record::default();
+            r.heap(Heap { cpu: VISIBLE, step: STEP, ends: [10, 100, 200], shadow: SHADOW });
+            r
+        }
+
+        /// What `gone` leaves stale, as `crate::shows::gone` does.
+        fn end(r: &mut Record, object: usize) -> usize {
+            let at = r.gone(object);
+            for (at, s) in &at {
+                r.stale.insert(*at, Stale { shape: "x".into(), by: s.by, frames: [s.frame, 9], said: false });
+            }
+            at.len()
+        }
+
+        fn slot(i: usize) -> usize {
+            VISIBLE + i * STEP
+        }
+
+        #[test]
+        fn a_given_back_scratch_slot_is_not_stale_when_its_chunk_ends() {
+            // A list's single slot shows a view of a scratch chunk, the list
+            // gives the slot back, the chunk ends, another list copies a live
+            // view into the slot and binds it: nothing is stale.
+            let mut r = record();
+            let (chunk, other) = (0xa000, 0xb000);
+            r.wrote(SHADOW + 50 * STEP, chunk, "as a buffer view", 1);
+            r.wrote(slot(51), other, "as a buffer view", 1);
+            r.drop_range(slot(50)..slot(51));
+            assert_eq!(end(&mut r, chunk), 0);
+            r.copied(slot(50), &[slot(51)]);
+            assert!(r.stale.is_empty());
+            assert_eq!(r.shown.get(&slot(50)).map(|s| s.object), Some(other));
+        }
+
+        #[test]
+        fn a_slot_still_showing_an_ended_object_is_stale_by_its_visible_handle() {
+            let mut r = record();
+            let object = 0xc000;
+            // Made in the shadow, read through the visible heap.
+            r.wrote(SHADOW + 60 * STEP, object, "as a shader view of an object", 1);
+            assert_eq!(end(&mut r, object), 1);
+            assert!(r.stale.contains_key(&slot(60)));
+            // A copy of it carries the stale view along; a rewrite clears it.
+            r.copied(slot(61), &[slot(60)]);
+            assert!(r.stale.contains_key(&slot(61)));
+            r.wrote(slot(60), 0, "null", 2);
+            assert!(!r.stale.contains_key(&slot(60)));
+        }
+
+        #[test]
+        fn released_slots_forget_their_views_one_by_one() {
+            let mut r = record();
+            let (ended, live) = (0xe000, 0xf000);
+            r.wrote(slot(70), ended, "as a buffer view", 1);
+            r.wrote(slot(72), live, "as a buffer view", 1);
+            r.wrote(slot(74), live, "as a buffer view", 1);
+            assert_eq!(end(&mut r, ended), 1);
+            // Two slots of a list's release, by lookup (fewer than recorded).
+            r.drop_slots(slot(70), 2 * STEP, 2);
+            assert!(r.stale.is_empty());
+            assert!(!r.shown.contains_key(&slot(72)));
+            assert_eq!(r.shown.get(&slot(74)).map(|s| s.object), Some(live));
+            assert_eq!(r.objects.get(&live), Some(&1));
+        }
+
+        #[test]
+        fn handles_of_no_heap_are_kept_as_they_are() {
+            let mut r = record();
+            r.wrote(0x5000, 0xd000, "as sharpener's view", 1);
+            assert!(r.shown.contains_key(&0x5000));
+        }
     }
 }

@@ -7302,9 +7302,9 @@ impl State {
         } else {
             None
         };
-        #[cfg(feature = "diagnostics")]
-        let promoted_cache_on = self.flags.promoted_stage_cache && !crate::shows::stale_any();
-        #[cfg(not(feature = "diagnostics"))]
+        // (Diagnostics must not change the bind: a stale descriptor
+        // (`crate::shows`) leaves the cache on, so a cached stage's slots are
+        // not checked again until they change.)
         let promoted_cache_on = self.flags.promoted_stage_cache;
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_or_replaced = false;
@@ -10612,6 +10612,14 @@ impl State {
             if let Some((first, shifts)) = self.bundle_records.lookup(idx, bundle, records) {
                 *shifts_out |= shifts;
                 inc_promoted_more(BUNDLE_HIT, 1);
+                // The cached run is read as it is: check it as a fresh one.
+                #[cfg(feature = "diagnostics")]
+                if crate::shows::stale_any() {
+                    let run: Vec<u32> = (first..first + u32::from(bundle.count)).collect();
+                    crate::shows::listed(&run, |slot| host.cpu(slot).ptr, || {
+                        format!("promoted table (cached run) on pipeline {:#x}", self.pipeline)
+                    });
+                }
                 return Some(first);
             }
             pending = Some((scope, idx));

@@ -4,7 +4,7 @@
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
-//! ([`key`], F7; or a file named `now` in the folder).
+//! ([`key`], F6; or a file named `now` in the folder).
 
 use std::path::PathBuf;
 
@@ -51,7 +51,7 @@ fn on_demand(frame: u64) -> bool {
     now != u64::MAX && frame >= now && frame - now < frames
 }
 
-/// The capture key was pressed (`larp_hle`'s input: F7, in builds with
+/// The capture key was pressed (`larp_hle`'s input: F6, in builds with
 /// diagnostics): a frame is captured whole: its picture, its operations
 /// and every target it writes ([`dump_targets`]; some thousand files,
 /// during which the title stands).
@@ -1495,8 +1495,9 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         44..=47 => (4, Box::new(move |b| [(u32_at(b, 0) & 0xff_ffff) as f32; 3])),
-        53..=54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
-        55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
+        54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
+        // R16_TYPELESS is the title's 16-bit depth (shadow maps) as stored: unorm bits.
+        53 | 55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
         60..=65 => (1, Box::new(move |b| [f32::from(b[0]); 3])),
         _ => return None,
     };
