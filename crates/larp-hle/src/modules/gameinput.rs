@@ -2945,7 +2945,11 @@ mod host {
             // search path) and an export by ordinal, whose signature is
             // XInputGetState's.
             unsafe {
-                let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                let module = LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
                 if module.is_null() {
                     return None;
                 }

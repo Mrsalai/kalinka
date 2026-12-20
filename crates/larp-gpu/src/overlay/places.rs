@@ -32,8 +32,14 @@ pub(super) const PLACES: [Place; 4] = [Place::Corner, Place::Top, Place::Alert, 
 
 /// The order panels are drawn in: the painted page first, under everything;
 /// the painted notice over the HUD and notices; the menu last.
-pub(super) const DRAW_ORDER: [Place; 6] =
-    [Place::Board, Place::Corner, Place::Top, Place::Alert, Place::Toast, Place::Middle];
+pub(super) const DRAW_ORDER: [Place; 6] = [
+    Place::Board,
+    Place::Corner,
+    Place::Top,
+    Place::Alert,
+    Place::Toast,
+    Place::Middle,
+];
 
 /// Where a painted picture goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +125,9 @@ impl Place {
         let slot = guard.as_mut()?;
         let room = if matches!(self, Self::Top | Self::Alert) { room } else { Room::default() };
         if let Some(job) = slot.request(output, room) {
-            if matches!(self, Self::Middle | Self::Corner | Self::Board) && let Some(worker) = worker() {
+            if matches!(self, Self::Middle | Self::Corner | Self::Board)
+                && let Some(worker) = worker()
+            {
                 // A full channel already guarantees a scan of both slots.
                 let _ = worker.try_send(());
             } else {
@@ -197,9 +205,15 @@ impl Job {
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
         let size = self.output.size;
         if let Scene::Painted(painter, at) = &*self.scene {
-            let Some(image) = painter(size.0, size.1) else { return Ok(None) };
-            let Some((picture, fit)) = painted(image, size, *at) else { return Ok(None) };
-            return copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(());
+            let Some(image) = painter(size.0, size.1) else {
+                return Ok(None);
+            };
+            let Some((picture, fit)) = painted(image, size, *at) else {
+                return Ok(None);
+            };
+            return copy::prepare(host, &self.pool, self.output, &picture, fit)
+                .map(Some)
+                .ok_or(());
         }
         let fit = match &*self.scene {
             Scene::Settings(_) => fit::settings(size, self.output.percent),
@@ -348,13 +362,26 @@ pub(crate) fn hide_alert() {
 /// to what of it is inside the output (a notice sliding in); `None` when
 /// none of it is, or the image is malformed. A pixel the mask leaves out is
 /// fully transparent.
-fn painted(image: super::Image, (width, height): (u32, u32), at: PaintedAt) -> Option<(larp_overlay::Picture, fit::Fit)> {
+fn painted(
+    image: super::Image,
+    (width, height): (u32, u32),
+    at: PaintedAt,
+) -> Option<(larp_overlay::Picture, fit::Fit)> {
     let (w, h) = (image.width, image.height);
     let count = (w as usize).checked_mul(h as usize)?;
-    if w == 0 || h == 0 || image.pixels.len() != count || image.mask.as_ref().is_some_and(|m| m.len() != count) {
+    if w == 0
+        || h == 0
+        || image.pixels.len() != count
+        || image.mask.as_ref().is_some_and(|m| m.len() != count)
+    {
         return None;
     }
-    let (iw, ih, ow, oh) = (i64::from(w), i64::from(h), i64::from(width), i64::from(height));
+    let (iw, ih, ow, oh) = (
+        i64::from(w),
+        i64::from(h),
+        i64::from(width),
+        i64::from(height),
+    );
     let (x, y) = match at {
         PaintedAt::Middle => ((ow - iw) / 2, (oh - ih) / 2),
         PaintedAt::Toast { slide, anchor } => {
@@ -388,8 +415,22 @@ fn painted(image: super::Image, (width, height): (u32, u32), at: PaintedAt) -> O
             alpha.push(if on { 255 } else { 0 });
         }
     }
-    let fit = fit::Fit { x: (x + x0) as u32, y: (y + y0) as u32, scale: 1.0, most: 1.0 };
-    Some((larp_overlay::Picture { width: cw, height: ch, pixels, alpha, corner: 0 }, fit))
+    let fit = fit::Fit {
+        x: (x + x0) as u32,
+        y: (y + y0) as u32,
+        scale: 1.0,
+        most: 1.0,
+    };
+    Some((
+        larp_overlay::Picture {
+            width: cw,
+            height: ch,
+            pixels,
+            alpha,
+            corner: 0,
+        },
+        fit,
+    ))
 }
 
 static TOAST_SLIDE: AtomicU32 = AtomicU32::new(0);
