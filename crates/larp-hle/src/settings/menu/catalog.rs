@@ -498,6 +498,8 @@ pub(super) fn display_choice(key: &str, text: &'static str) -> Cow<'static, str>
         "panel_position" | "hud_colour" => "vmenu.hud",
         "perf_alerts" if text == "always" => "vmenu.choice",
         "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts" => "menu.choice",
+        _ if matches!(text, "on" | "off")
+            && crate::settings::panels::EXTRA.iter().any(|def| def.key == key) => "menu.choice",
         _ => return choice(key, text),
     };
     lookup(&format!("{prefix}.{}", text.replace('-', "_")))

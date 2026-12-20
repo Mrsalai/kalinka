@@ -1059,6 +1059,13 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
             let value = catalog::display_choice(setting, raw);
             assert_eq!(larp_core::i18n::ui(&value), larp_core::i18n::text(expected), "{tag}: {setting}/{raw}");
         }
+        for def in crate::settings::panels::EXTRA {
+            for c in def.choices.iter().filter(|c| matches!(c.text, "on" | "off")) {
+                let value = catalog::display_choice(def.key, c.text);
+                let key = format!("menu.choice.{}", c.text);
+                assert_eq!(value, larp_core::i18n::text(&key), "{tag}: {}", def.key);
+            }
+        }
         assert_eq!(language(), tag);
         assert_eq!(larp_core::i18n::ui("(unbound)"), larp_core::i18n::text("controls.unbound"));
         for backend in ["DLSS", "FSR 3.1", "XeSS 2.0"] {
