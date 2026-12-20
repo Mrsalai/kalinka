@@ -1845,4 +1845,7 @@ export default {
   "Neural Rendering is on, but it will not run:": "العرض العصبي مفعّل، لكنه لن يعمل:",
   "The game still starts, without Neural Rendering.": "ستبدأ اللعبة على أي حال، بدون العرض العصبي.",
   "Play anyway": "العب على أي حال",
+  "Neural Rendering frame reuse": "إعادة استخدام إطارات التصيير العصبي",
+  "Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.": "يعيد بناء الإطارات بعد كل تشغيل للشبكة على RX 7000/9000. إطارات أعلى مقابل بعض VRAM؛ تبدو الحركة السريعة أسوأ.",
+  "Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.": "يشغّل الشبكة على إطارات أقل ويعيد بناء الباقي: إطارات أعلى مقابل بعض VRAM، لكن الحركة السريعة تبدو أسوأ.",
 } satisfies Record<string, string>

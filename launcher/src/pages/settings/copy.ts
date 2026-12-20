@@ -117,6 +117,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Neural Rendering resolution',
     description: 'Lower values raise the frame rate, with softer lighting detail.',
   },
+  neural_reuse: {
+    label: 'Neural Rendering frame reuse',
+    description: 'Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.',
+  },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {

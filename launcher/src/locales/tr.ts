@@ -1845,4 +1845,7 @@ export default {
   "Neural Rendering is on, but it will not run:": "Nöral işleme açık ama çalışmayacak:",
   "The game still starts, without Neural Rendering.": "Oyun yine de nöral işleme olmadan başlar.",
   "Play anyway": "Yine de oyna",
+  "Neural Rendering frame reuse": "Sinirsel İşleme kare yeniden kullanımı",
+  "Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.": "RX 7000/9000 üzerinde her ağ çalışmasından sonra kareleri yeniden oluşturur. Biraz VRAM karşılığında daha yüksek FPS; hızlı hareketler daha kötü görünür.",
+  "Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.": "Ağı daha az karede çalıştırıp kalanları yeniden oluşturur: biraz VRAM karşılığında daha fazla FPS, ancak hızlı hareketler daha kötü görünür.",
 } satisfies Record<string, string>

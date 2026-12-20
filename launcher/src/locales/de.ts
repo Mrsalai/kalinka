@@ -1845,4 +1845,7 @@ export default {
   "Neural Rendering is on, but it will not run:": "Neural Rendering ist aktiviert, wird aber nicht laufen:",
   "The game still starts, without Neural Rendering.": "Das Spiel startet trotzdem, ohne Neural Rendering.",
   "Play anyway": "Trotzdem spielen",
+  "Neural Rendering frame reuse": "Neural-Rendering-Frame-Wiederverwendung",
+  "Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.": "Rekonstruiert Frames nach jedem Netzwerkdurchlauf auf RX 7000/9000. Mehr FPS für etwas VRAM; schnelle Bewegungen sehen schlechter aus.",
+  "Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.": "Führt das Netzwerk auf weniger Frames aus und rekonstruiert den Rest: mehr FPS für etwas VRAM, aber schnelle Bewegungen sehen schlechter aus.",
 } satisfies Record<string, string>

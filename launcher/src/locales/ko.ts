@@ -2049,4 +2049,7 @@ export default {
   "Neural Rendering is on, but it will not run:": "뉴럴 렌더링이 켜져 있지만 실행되지 않습니다:",
   "The game still starts, without Neural Rendering.": "게임은 뉴럴 렌더링 없이 시작됩니다.",
   "Play anyway": "그래도 플레이",
+  "Neural Rendering frame reuse": "뉴럴 렌더링 프레임 재사용",
+  "Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.": "RX 7000/9000에서 네트워크 실행 후 프레임을 재구성합니다. 약간의 VRAM을 사용해 FPS가 올라가지만 빠른 움직임의 화질이 떨어집니다.",
+  "Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.": "네트워크를 더 적은 프레임에서 실행하고 나머지를 재구성합니다. 약간의 VRAM으로 FPS가 높아지지만 빠른 움직임의 화질이 떨어집니다.",
 } satisfies Record<string, string>

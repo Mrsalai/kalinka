@@ -11,8 +11,9 @@
 //! The NVIDIA path ([`super`]) evaluates NGX at the title's present. This
 //! one runs where the upscaler's dispatch stands, on its output in place,
 //! with the same depth, motion vectors and exposure the upscaler read. Both
-//! take the `neural_rendering` and `neural_rendering_scale` settings. The
-//! host adapter's vendor picks one ([`host`]).
+//! take the `neural_rendering` and `neural_rendering_scale` settings; this
+//! path also takes `neural_reuse`. The host adapter's vendor picks one
+//! ([`host`]).
 //!
 //! The library is loaded only once neural rendering is asked for, on a
 //! thread of its own, from the folder `LARP_NR_PATH` names, else `nr\`
@@ -113,9 +114,11 @@ struct Api {
 static API: OnceLock<Api> = OnceLock::new();
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+static REUSE: AtomicU32 = AtomicU32::new(0);
 static SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-/// Turned on, or another scale chosen: what the library holds goes, with
-/// any refusal it or [`STOPPED`] holds on to, before the next frame.
+/// Turned on, or another scale or reuse count chosen: what the library
+/// holds goes, with any refusal it or [`STOPPED`] holds on to, before the
+/// next frame.
 static RESTART: AtomicBool = AtomicBool::new(false);
 /// The library has been given frames since it last let go of everything.
 static HOLDS: AtomicBool = AtomicBool::new(false);
@@ -141,6 +144,19 @@ pub(super) fn ask(on: bool) {
 
 fn asked() -> bool {
     ASKED.load(Relaxed)
+}
+
+/// Frames rebuilt along the motion vectors after each one the network runs
+/// on, 0 to 3 ([`super::ask_reuse`]).
+pub(super) fn ask_reuse(frames: u32) {
+    let clamped = reuse_in_range(frames);
+    if REUSE.swap(clamped, Relaxed) != clamped {
+        RESTART.store(true, Relaxed);
+    }
+}
+
+fn reuse_in_range(frames: u32) -> u32 {
+    frames.min(3)
 }
 
 /// The network's size as a part of the output's ([`super::ask_scale`]).
@@ -535,7 +551,7 @@ pub(crate) fn after_upscaler(
 
 /// `stale`: the network did not run on the frame before, so what it kept
 /// of the past is not this frame's.
-fn frame_of(list: *mut c_void, i: &Inputs, stale: bool, scale: f32) -> Frame {
+fn frame_of(list: *mut c_void, i: &Inputs, stale: bool, scale: f32, reuse: u32) -> Frame {
     let vectors = if i.vectors_at_output {
         i.upscale
     } else {
@@ -574,8 +590,8 @@ fn frame_of(list: *mut c_void, i: &Inputs, stale: bool, scale: f32) -> Frame {
         } else {
             1.0
         },
-        // The network runs on every frame, with its own look.
-        reuse_frames: 0,
+        // Frame reuse count; look parameters stay at the network's defaults.
+        reuse_frames: reuse,
         scale,
         style: 0,
         intensity: 1.0,
@@ -670,7 +686,8 @@ fn record(list: &crate::host::HostList, inputs: &Inputs) {
     HOLDS.store(true, Relaxed);
     crate::cardzones::own(list, "layer: neural rendering (AMD)");
     let scale = f32::from_bits(SCALE.load(Relaxed));
-    let frame = frame_of(list.list.as_raw(), inputs, run.stale(), scale);
+    let reuse = REUSE.load(Relaxed);
+    let frame = frame_of(list.list.as_raw(), inputs, run.stale(), scale, reuse);
     let mut token = 0;
     // SAFETY: an open host list and the live host resources of its dispatch.
     let result = unsafe { (api.record)(&frame, &mut token) };
@@ -854,7 +871,7 @@ mod tests {
     }
 
     fn frame(i: &Inputs) -> Frame {
-        frame_of(std::ptr::null_mut(), i, false, 1.0)
+        frame_of(std::ptr::null_mut(), i, false, 1.0, 0)
     }
 
     #[test]
@@ -913,7 +930,7 @@ mod tests {
         let mut i = inputs();
         assert_eq!(frame(&i).flags & RESET, 0);
         assert_eq!(
-            frame_of(std::ptr::null_mut(), &i, true, 1.0).flags & RESET,
+            frame_of(std::ptr::null_mut(), &i, true, 1.0, 0).flags & RESET,
             RESET
         );
         i.reset = true;
@@ -954,6 +971,17 @@ mod tests {
             ),
             (1.0, 1.0, 1.0, -1.0)
         );
+    }
+
+    #[test]
+    fn reuse_is_clamped_to_three_and_passed_in_the_frame() {
+        assert_eq!(reuse_in_range(0), 0);
+        assert_eq!(reuse_in_range(1), 1);
+        assert_eq!(reuse_in_range(3), 3);
+        assert_eq!(reuse_in_range(4), 3);
+        assert_eq!(reuse_in_range(u32::MAX), 3);
+        let f = frame_of(std::ptr::null_mut(), &inputs(), false, 1.0, 2);
+        assert_eq!(f.reuse_frames, 2);
     }
 
     #[test]

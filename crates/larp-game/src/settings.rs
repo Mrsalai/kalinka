@@ -55,6 +55,9 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// Frames rebuilt after each one the AMD neural rendering network runs on
+    /// (`larp_gpu::dlss::nr::ask_reuse`): 0 (off) to 3.
+    NeuralReuse,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -123,6 +126,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralReuse => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -162,6 +166,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralReuse
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -673,6 +678,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "neural_reuse",
+        page: Page::Picture,
+        label: "Neural Rendering frame reuse",
+        about: "AMD RX 7000/9000. Frames rebuilt after each one the network runs on. More FPS for some VRAM; fast motion looks worse, frame times are less even.",
+        target: Target::NeuralReuse,
+        choices: &[c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: Some("LARP_NEURAL_REUSE"),
     },
     Setting {
         key: "frame_generation",
@@ -1190,6 +1205,12 @@ mod tests {
         assert_eq!(def.target, Target::NeuralRenderingScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
+        let reuse = SETTINGS.iter().find(|s| s.key == "neural_reuse").unwrap();
+        assert_eq!(reuse.target, Target::NeuralReuse);
+        assert_eq!(reuse.target.layer_default(), Some("off"));
+        assert_eq!(reuse.env, Some("LARP_NEURAL_REUSE"));
+        assert_eq!(reuse.choices, &[c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)]);
+        assert!(!reuse.target.in_block());
     }
 
     #[test]

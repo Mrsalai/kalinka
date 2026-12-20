@@ -294,6 +294,15 @@ pub fn ask_scale(scale: Option<f64>) {
     ASKED_SCALE.store(nearest.to_bits(), Relaxed);
 }
 
+/// Frames rebuilt along the motion vectors after each one the AMD neural
+/// rendering network runs on (0 to 3). Ignored on NVIDIA.
+pub fn ask_reuse(frames: Option<f64>) {
+    let count = frames
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(0, |v| v.round() as u32);
+    amd::ask_reuse(count);
+}
+
 /// Fractions of each output dimension, largest first to break ties.
 pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 

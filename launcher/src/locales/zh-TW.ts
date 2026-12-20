@@ -2074,4 +2074,7 @@ export default {
   "Neural Rendering is on, but it will not run:": "神經渲染已開啟，但無法執行：",
   "The game still starts, without Neural Rendering.": "遊戲仍會啟動，但不使用神經渲染。",
   "Play anyway": "仍要開始遊戲",
+  "Neural Rendering frame reuse": "神經渲染影格重用",
+  "Rebuilds frames after each network run on RX 7000/9000. Higher FPS for some VRAM; fast motion looks worse.": "在 RX 7000/9000 上於每次網路運算後重建後續影格。以少量 VRAM 換取更高 FPS，但快速移動時畫質會下降。",
+  "Runs the network on fewer frames and rebuilds the rest: more FPS for some VRAM, but fast motion looks worse.": "僅在部分影格上執行網路並重建其餘影格：以少量 VRAM 換取更高 FPS，但快速移動時畫質會下降。",
 } satisfies Record<string, string>
