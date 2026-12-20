@@ -217,6 +217,9 @@ fn dlss_cause(nvidia: bool, xess_chosen: bool, cause: Option<Cause>, hooked: boo
 }
 
 pub(super) fn dlss_blocked() -> Blocked {
+    if streamline::optiscaler_output().is_some() {
+        return Blocked::Unsupported("OptiScaler Streamline bridge could not start. See the runtime log.");
+    }
     dlss_cause(
         crate::vendor::nvidia(),
         crate::xefg::on(),
@@ -245,7 +248,13 @@ pub fn live() -> Live {
     } else {
         Xess::Idle { installed: crate::xefg::installed() }
     };
-    let known = DLSS_MOST_SETTLED.load(Relaxed) || streamline::stepped_down_max().is_some();
+    let known = streamline::optiscaler_output().is_some() || DLSS_MOST_SETTLED.load(Relaxed) || streamline::stepped_down_max().is_some();
+    let mut assessed = assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), xess);
+    if streamline::optiscaler_output().is_some() && !matches!(xess, Xess::Presents(_)) {
+        // Match the explicit external route even if it failed; do not
+        // suggest that Auto would silently select native FSR.
+        assessed.auto = assessed.of(Backend::Dlss).is_ok().then_some(Backend::Dlss);
+    }
     Live {
         dlss_stack: if streamline::mfg_unlocker_resident() {
             DlssStack::Unlocker
@@ -256,7 +265,7 @@ pub fn live() -> Live {
         },
         running: OBSERVED.get(),
         upscaling: crate::dlss::on(),
-        ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), xess)
+        ..assessed
     }
 }
 

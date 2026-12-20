@@ -212,6 +212,9 @@ fn raise_most(known: &AtomicU32, most: u32) {
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since (capped only if Streamline explicitly stepped down).
 fn most_now(generator: Generator, offered: u32) -> u32 {
+    if generator == Generator::Dlss && crate::streamline::optiscaler_output().is_some() {
+        return 1; // external output multiplier belongs to OptiScaler
+    }
     let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
     match (generator, crate::streamline::stepped_down_max()) {
         (Generator::Dlss, Some(cap)) => base.min(cap),
@@ -241,6 +244,9 @@ fn chosen() -> Generator {
 
 /// The generator Auto would choose, even while a specific one is requested.
 pub fn default_generator() -> Generator {
+    // External opt-in uses Streamline even on AMD. Never silently substitute
+    // FSR frame generation if its handshake fails.
+    if crate::streamline::optiscaler_output().is_some() { return Generator::Dlss; }
     if !can(Generator::Dlss) && can(Generator::Fsr) { Generator::Fsr } else { Generator::Dlss }
 }
 
@@ -346,6 +352,10 @@ pub fn status() -> String {
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
+        if let Some(output) = crate::streamline::optiscaler_output() {
+            return format!("OptiScaler XeFG {output}x configured (external); {}",
+                dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed))));
+        }
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
@@ -501,6 +511,8 @@ fn available_dlss() -> Result<u32, Refusal> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
+    // With OptiScaler the DLSSG input is 2x; its own menu controls XeMFG.
+    if crate::streamline::optiscaler_output().is_some() { return Ok(1); }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
         return Ok(MOST_GENERATED);
@@ -2682,7 +2694,7 @@ fn streamline_frame(
         let extra = if presented >= 2 {
             REARM_GRACE.store(0, Relaxed);
             presented - 1
-        } else if status == 0 && focused && grace > 0 {
+        } else if crate::streamline::optiscaler_output().is_none() && status == 0 && focused && grace > 0 {
             active_count
         } else {
             0
@@ -2726,6 +2738,15 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+    // External XeFG can present without incrementing Streamline's native
+    // DLSS-G counter. Do not repeatedly reset a successfully configured
+    // external generator solely because that counter reads one.
+    if crate::streamline::optiscaler_output().is_some() && state.is_some() && status == 0 {
+        STUCK.store(0, Relaxed);
+        TRIES.store(0, Relaxed);
+        *held(&LAST_RETRY) = None;
+        return false;
+    }
     if focus_regained || presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);

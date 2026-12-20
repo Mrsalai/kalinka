@@ -359,6 +359,19 @@ impl From<&str> for Refused {
 
 static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
 
+// The executable opts in only after checking external version names and INI.
+// The version names are advisory, not proof of authenticity.
+// This is the configured XeFG output, not proof of actual presentation.
+static OPTISCALER_OUTPUT: OnceLock<u32> = OnceLock::new();
+pub fn enable_optiscaler(output_multiplier: u32) {
+    if (2..=4).contains(&output_multiplier) {
+        let _ = OPTISCALER_OUTPUT.set(output_multiplier);
+    }
+}
+pub(crate) fn optiscaler_output() -> Option<u32> {
+    OPTISCALER_OUTPUT.get().copied()
+}
+
 /// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
 /// through it and DLSS frame generation is there.
 pub fn active() -> bool {
@@ -421,6 +434,9 @@ pub(crate) fn init(device: &ID3D12Device) {
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
+        // OptiScaler owns its ASI plugin, or the exe loaded the winmm proxy.
+        // Never load a third copy via the launcher's ordinary NVIDIA path.
+        if optiscaler_output().is_some() { return; }
         let Some(path) = std::env::var_os("LARP_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
@@ -527,6 +543,8 @@ fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool) -> String {
 pub(crate) fn load_dlss_int8() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
+        // The external bridge owns DLSS-G interception.
+        if optiscaler_output().is_some() { return; }
         let Some(value) = std::env::var_os("LARP_DLSS_INT8") else { return };
         let (sr_mode, rr_mode) = match value.to_str().ok_or(()).and_then(dlss_int8_modes) {
             Ok(Some(modes)) => modes,
@@ -652,7 +670,9 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         return Err(Refused { cause: Cause::Files, why: format!("no {}", interposer.display()) });
     }
     verify_signature(&interposer)?;
-    if !crate::host::on_wine() {
+    // The opt-in external route does not rely on a native NVIDIA NGX cache.
+    // It skips that path check, but preserves the interposer signature check.
+    if !crate::host::on_wine() && optiscaler_output().is_none() {
         use std::path::{Path, PathBuf};
         let cache = crate::dlss::registry_text(
             r"SOFTWARE\NVIDIA Corporation\Global\NGXCore",
@@ -704,10 +724,14 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
-    // Its own folder first, then DLSS's (the module's comment).
+    // Its own folder first, then the trusted executable folder in the
+    // opt-in OptiScaler experiment, then DLSS's (the module's comment).
     let dlss = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty());
+    let opti_dir = optiscaler_output().and_then(|_| std::env::current_exe().ok())
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
     let paths: &'static [*const u16] = Box::leak(
         std::iter::once(dir.as_os_str())
+            .chain(opti_dir.as_deref().map(std::path::Path::as_os_str))
             .chain(dlss.as_deref())
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect::<Vec<_>>()

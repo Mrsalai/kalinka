@@ -34,7 +34,7 @@ enum ModEvent {
 }
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -53,7 +53,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
