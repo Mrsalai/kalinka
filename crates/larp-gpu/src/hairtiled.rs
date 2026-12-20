@@ -198,7 +198,7 @@ fn oom_backoff_until(frame: u64) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn plan_entry_step(
     frame: u64,
-    needed: u64,
+    needed_sample: Option<u64>,
     pinned_mask: u64,
     mapped_mask: u64,
     last_used: &[u64; MAX_CHUNKS],
@@ -207,12 +207,13 @@ fn plan_entry_step(
     allow_unmaps: bool,
     idle_frames: impl FnOnce() -> u64,
 ) -> (u64, u64) {
+    let needed = needed_sample.unwrap_or(pinned_mask);
     let missing = if frame >= oom_until_frame {
         needed & !mapped_mask
     } else {
         0
     };
-    let evict = if allow_unmaps && frame >= *next_trim_check {
+    let evict = if allow_unmaps && needed_sample.is_some() && frame >= *next_trim_check {
         *next_trim_check = frame.saturating_add(TRIM_CHECK_INTERVAL_FRAMES);
         pick_idle_chunks(mapped_mask, pinned_mask | needed, last_used, frame, idle_frames())
     } else {
@@ -542,10 +543,8 @@ fn send_inner(host: &crate::host::Host, allow_unmaps: bool) {
                 continue;
             }
 
-            let needed = match &pairs {
-                Some(p) => needed_chunk_mask(p, entry.total_bytes),
-                None => entry.pinned_mask,
-            };
+            let needed_sample = pairs.as_ref().map(|p| needed_chunk_mask(p, entry.total_bytes));
+            let needed = needed_sample.unwrap_or(entry.pinned_mask);
             let mut nm = needed;
             while nm != 0 {
                 let c = nm.trailing_zeros() as usize;
@@ -575,7 +574,7 @@ fn send_inner(host: &crate::host::Host, allow_unmaps: bool) {
 
             let (mut missing, mut evict) = plan_entry_step(
                 frame,
-                needed,
+                needed_sample,
                 entry.pinned_mask,
                 entry.mapped_mask,
                 &entry.last_used,
@@ -919,15 +918,15 @@ mod tests {
 
         let mut next_trim = u64::MAX;
         assert_eq!(
-            plan_entry_step(100, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
+            plan_entry_step(100, Some(needed), pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             (0, 0)
         );
         assert_eq!(
-            plan_entry_step(until - 1, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
+            plan_entry_step(until - 1, Some(needed), pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             (0, 0)
         );
         assert_eq!(
-            plan_entry_step(until, needed, pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
+            plan_entry_step(until, Some(needed), pinned, pinned, &last_used, until, &mut next_trim, true, || 300),
             ((1u64 << 3) | (1u64 << 4), 0)
         );
     }
@@ -945,7 +944,7 @@ mod tests {
         let mut next_trim = 400;
         let mut called = false;
         assert_eq!(
-            plan_entry_step(399, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || {
+            plan_entry_step(399, Some(needed), pinned, mapped, &last_used, 0, &mut next_trim, true, || {
                 called = true;
                 300
             }),
@@ -957,7 +956,7 @@ mod tests {
         // With `allow_unmaps = false` (maps-only before copy_batch.flush), even a
         // due trim produces zero evictions and leaves `next_trim` untouched.
         assert_eq!(
-            plan_entry_step(400, needed | (1u64 << 6), pinned, mapped, &last_used, 0, &mut next_trim, false, || {
+            plan_entry_step(400, Some(needed | (1u64 << 6)), pinned, mapped, &last_used, 0, &mut next_trim, false, || {
                 called = true;
                 300
             }),
@@ -967,15 +966,66 @@ mod tests {
         assert_eq!(next_trim, 400);
 
         assert_eq!(
-            plan_entry_step(400, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || 300),
+            plan_entry_step(400, Some(needed), pinned, mapped, &last_used, 0, &mut next_trim, true, || 300),
             (0, (1u64 << 2) | (1u64 << 5))
         );
         assert_eq!(next_trim, 400 + TRIM_CHECK_INTERVAL_FRAMES);
 
         // Next frame before `next_trim` must not evict again.
         assert_eq!(
-            plan_entry_step(401, needed, pinned, mapped, &last_used, 0, &mut next_trim, true, || 1),
+            plan_entry_step(401, Some(needed), pinned, mapped, &last_used, 0, &mut next_trim, true, || 1),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn plan_entry_step_suppresses_eviction_on_failed_read_until_valid_sample() {
+        let pinned = (1u64 << 0) | (1u64 << 22) | (1u64 << 44);
+        let mapped = pinned | (1u64 << 2) | (1u64 << 5);
+        let last_used = [0u64; MAX_CHUNKS];
+        let mut next_trim = 400;
+        let mut called = false;
+
+        // Failed `read_hair_ranges` (`None`) at trim deadline suppresses live-entry
+        // eviction, leaves `next_trim` at the deadline, and does not query idle threshold.
+        assert_eq!(
+            plan_entry_step(400, None, pinned, mapped, &last_used, 0, &mut next_trim, true, || {
+                called = true;
+                300
+            }),
+            (0, 0)
+        );
+        assert!(!called);
+        assert_eq!(next_trim, 400);
+
+        // Even on a failed read, an unmapped pinned chunk is still requested while
+        // eviction remains suppressed and `next_trim` is unchanged.
+        assert_eq!(
+            plan_entry_step(
+                400,
+                None,
+                pinned,
+                mapped & !(1u64 << 44),
+                &last_used,
+                0,
+                &mut next_trim,
+                true,
+                || {
+                    called = true;
+                    300
+                },
+            ),
+            (1u64 << 44, 0)
+        );
+        assert!(!called);
+        assert_eq!(next_trim, 400);
+
+        // Subsequent valid sample immediately runs the due trim, keeping chunk 2
+        // (now reported active) and evicting only chunk 5.
+        assert_eq!(
+            plan_entry_step(401, Some(pinned | (1u64 << 2)), pinned, mapped, &last_used, 0, &mut next_trim, true, || 300),
+            (0, 1u64 << 5)
+        );
+        assert_eq!(next_trim, 401 + TRIM_CHECK_INTERVAL_FRAMES);
     }
 }
