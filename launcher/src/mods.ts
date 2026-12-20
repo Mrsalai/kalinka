@@ -3,6 +3,7 @@ import { t } from './i18n'
 import { esc, renderSwitch } from './ui'
 
 type ModFile = { name: string; enabled: boolean; conflict: boolean }
+type ScriptHookEntry = { path: string; enabled: boolean; problem: string | null }
 type NativeMod = ModFile & { path: string; folder: string; shadowed: boolean; viaViceHook: boolean }
 type Vise = {
   enabled: boolean; canToggle: boolean; pluginsDir: string; scriptsDir: string
@@ -14,6 +15,8 @@ export interface ModList {
   noMods: boolean
   warnings: string[]
   vise: Vise | null
+  /** Null where the launcher does not pass script hooks. */
+  scriptHooks?: ScriptHookEntry[] | null
 }
 
 // Each row is bound to the exact file shown. A rescan or reordering never
@@ -22,6 +25,7 @@ export type ModChange =
   | { kind: 'native' | 'vise' }
   | { kind: 'file'; path: string }
   | { kind: 'plugin' | 'script'; name: string }
+  | { kind: 'hook'; path: string }
 
 export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
   const refresh = `<button type="button" class="btn" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
@@ -69,6 +73,23 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${group('script', vise.scriptsDir, vise.scripts)}
       ${vise.scripts.length ? `<p class="mod-note">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
+  const hooks = list.scriptHooks
+  const hookPanel = hooks ? `
+    <section class="mod-group${disabled ? ' is-off' : ''}">
+      <div class="mod-folder">
+        <div><strong>${esc(t('Script hooks'))}</strong>
+          <p>${esc(t('DLLs kept in a folder of their own. They load after the native mods and find the files beside them first.'))}</p>
+        </div>
+        <div class="mod-buttons">
+          <button type="button" id="mods-hook-add" class="btn" data-action="mods-hook-add" ${busy ? 'disabled' : ''}>${esc(t('Add script hook'))}</button>
+        </div>
+      </div>
+      ${hooks.map((hook, index) => `<div class="mod-hook">
+        ${row(hook.path, { kind: 'hook', path: hook.path }, hook.enabled, hook.problem ?? (disabled ? paused : ''))}
+        <button type="button" id="mods-hook-remove-${index}" class="btn ghost" data-action="mods-hook-remove" data-hook="${esc(encodeURIComponent(hook.path))}" ${busy ? 'disabled' : ''}>${esc(t('Remove'))}</button>
+      </div>`).join('')}
+      ${hooks.length ? '' : `<p class="mod-note">${esc(t('No script hooks added.'))}</p>`}
+    </section>` : ''
   const on = list.mods.filter(file => file.enabled && !file.conflict && !file.shadowed).length
   return `<div class="mods-page">
     <div class="page-head">
@@ -84,6 +105,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${list.folders.length ? native : `<p class="mod-note">${esc(t('Check the game folder and VODKA core in Settings → Launcher → Folders.'))}</p>`}
     </section>
     ${visePanel}
+    ${hookPanel}
     <div class="mod-folder extra-folder">
       <div><strong>${esc(t('Extra mods folder'))}</strong>
         <p>${esc(t('Optional. Mods here load first.'))}</p>

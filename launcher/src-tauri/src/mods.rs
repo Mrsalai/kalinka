@@ -22,6 +22,17 @@ pub struct ModList {
     pub vise: Option<Vise>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
+    /// `None` where the launcher does not pass script hooks (Linux).
+    pub script_hooks: Option<Vec<ScriptHookEntry>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptHookEntry {
+    pub path: PathBuf,
+    pub enabled: bool,
+    /// Why it will not load, when it cannot.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -661,6 +672,64 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     }))
 }
 
+/// A script hook DLL lives in a folder of its own and the core loads it with
+/// `LOAD_WITH_ALTERED_SEARCH_PATH`, so the DLLs beside it resolve before any
+/// other. Its folder therefore gets the extra mods folder's checks, and must
+/// not be a mods folder, which would load the hook a second time.
+pub fn validate_script_hook(config: &Config, path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| ext_is(name, "dll") && safe_name(name))
+        .context("Select an existing .dll file")?;
+    ensure!(
+        !runtime_file(name),
+        "Choose a script hook, not a runtime file ({name})"
+    );
+    let dir = path.parent().context("Select an existing .dll file")?;
+    validate_extra_dir(config, dir)?;
+    ensure!(
+        metadata(path)?.is_some_and(|m| m.is_file()),
+        "Select an existing .dll file"
+    );
+    let resolved = dir.canonicalize()?;
+    let mods = native_folders(config, extra_dir(config), &mut Vec::new());
+    ensure!(
+        !mods
+            .iter()
+            .any(|folder| folder.path.canonicalize().is_ok_and(|p| p == resolved)),
+        "This DLL is in a mods folder, which already loads it"
+    );
+    Ok(path.to_owned())
+}
+
+/// The configured script hooks, with why each one would not load.
+fn script_hooks(config: &Config) -> Vec<ScriptHookEntry> {
+    config
+        .script_hooks
+        .iter()
+        .map(|hook| ScriptHookEntry {
+            path: hook.path.clone(),
+            enabled: hook.enabled,
+            problem: validate_script_hook(config, &hook.path)
+                .err()
+                .map(|e| format!("{e:#}")),
+        })
+        .collect()
+}
+
+/// The enabled script hooks that pass [`validate_script_hook`], for
+/// `LARP_SCRIPT_HOOKS`. The others are skipped: an optional mod never blocks Play.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn active_script_hooks(config: &Config) -> Vec<PathBuf> {
+    config
+        .script_hooks
+        .iter()
+        .filter(|hook| hook.enabled)
+        .filter_map(|hook| validate_script_hook(config, &hook.path).ok())
+        .collect()
+}
+
 pub fn list(config: &Config) -> ModList {
     let mut warnings = Vec::new();
     let folders = native_folders(config, extra_dir(config), &mut warnings);
@@ -679,6 +748,7 @@ pub fn list(config: &Config) -> ModList {
         vise,
         warnings,
         no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
+        script_hooks: cfg!(windows).then(|| script_hooks(config)),
     }
 }
 
@@ -961,6 +1031,72 @@ mod tests {
         let dirs = native_folders(c, resolve_extra(c, Some(default)), &mut Vec::new());
         assert_eq!(dirs.len(), 1);
         assert!(dirs[0].from_env && dirs[0].default);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn script_hooks_need_a_dedicated_folder_outside_the_mods_folders() -> Result<()> {
+        let mut f = Fixture::new();
+        let hooks = f.config.paths.game_dir.parent().unwrap().join("hooks");
+        let hook_dir = hooks.join("ScriptHook");
+        fs::create_dir_all(&hook_dir)?;
+        let hook = hook_dir.join("ScriptHook.dll");
+        fs::write(&hook, b"hook")?;
+        fs::write(hook_dir.join("dependency.dll"), b"dep")?;
+        assert_eq!(validate_script_hook(&f.config, &hook)?, hook);
+
+        // Missing, not a DLL, a runtime file, or beside the runner, game or a mods folder.
+        let extra = f.config.paths.mods_dir.join("in mods.dll");
+        fs::write(&extra, b"mod")?;
+        let default = open_target(&f.config, "default")?.join("default.dll");
+        fs::write(&default, b"mod")?;
+        let readme = hook_dir.join("readme.txt");
+        fs::write(&readme, b"")?;
+        let game = f.config.paths.game_dir.join("hook.dll");
+        fs::write(&game, b"")?;
+        for path in [
+            hook_dir.join("missing.dll"),
+            readme,
+            hook_dir.join("nvngx_dlss.dll"),
+            f.root.join("hook.dll"),
+            game,
+            extra,
+            default,
+        ] {
+            assert!(validate_script_hook(&f.config, &path).is_err(), "{}", path.display());
+        }
+        // A folder holding an executable is no dedicated folder.
+        fs::write(hook_dir.join("installer.exe"), b"")?;
+        assert!(validate_script_hook(&f.config, &hook).is_err());
+        fs::remove_file(hook_dir.join("installer.exe"))?;
+
+        f.config.script_hooks = vec![
+            crate::config::ScriptHook {
+                path: hook.clone(),
+                enabled: true,
+            },
+            crate::config::ScriptHook {
+                path: hook_dir.join("missing.dll"),
+                enabled: true,
+            },
+            crate::config::ScriptHook {
+                path: hook_dir.join("dependency.dll"),
+                enabled: false,
+            },
+        ];
+        f.config.validate()?;
+        assert_eq!(active_script_hooks(&f.config), vec![hook]);
+        let listed = list(&f.config).script_hooks.unwrap();
+        let problems: Vec<_> = listed.iter().map(|h| h.problem.is_some()).collect();
+        assert_eq!(problems, [false, true, false]);
+
+        for bad in [r"relative\hook.dll", r"C:\a;b\hook.dll", r"C:\hooks\hook.asi"] {
+            f.config.script_hooks[1].path = bad.into();
+            assert!(f.config.validate().is_err(), "{bad}");
+        }
+        f.config.script_hooks[1].path = f.config.script_hooks[0].path.clone();
+        assert!(f.config.validate().is_err());
         Ok(())
     }
 

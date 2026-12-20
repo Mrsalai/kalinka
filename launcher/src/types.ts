@@ -74,6 +74,11 @@ export interface LaunchOptions {
   mfgUnlocker: string
 }
 
+export interface ScriptHook {
+  path: string
+  enabled: boolean
+}
+
 export interface Theme {
   preset: string
   colors: Values
@@ -123,6 +128,7 @@ export interface Config {
   profiles: Record<string, { launch: LaunchOptions; settings: Values }>
   theme: Theme
   language: Language
+  scriptHooks: ScriptHook[]
 }
 
 export interface Definition {
