@@ -562,23 +562,13 @@ mod sampler {
     }
 
     fn sample_panels() {
-        let mut probe = crate::nvml::PanelProbe::default();
         loop {
             let figures = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut work = WAKE.wait_while(work, |w| w.pending.is_none()).unwrap_or_else(|e| e.into_inner());
                 work.pending.take().expect("waited for a snapshot")
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut view = figures.view();
-                let temp = overlay::hud(overlay::HudOption::Temperature) != 0;
-                let power = overlay::hud(overlay::HudOption::Power) != 0;
-                if (temp || power) && let Some(sensor) = crate::host::host().and_then(|host| probe.get(figures.toggles, host)) {
-                    if temp { view.temperature = sensor.celsius(); }
-                    if power { view.watts = sensor.watts().map(|w| w.round() as u32); }
-                }
-                view
-            }));
+            let result = std::panic::catch_unwind(|| figures.view());
             // Serialize publication with clear() so a slow query cannot
             // reopen the panel after F9 hid it or switched sessions.
             let mut work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -718,8 +708,6 @@ mod sampler {
             let full = Size::of(self.toggles) == Size::Full;
             let rate = self.rate();
             PerfView {
-                temperature: None,
-                watts: None,
                 version: overlay::version().into(),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),

@@ -288,7 +288,7 @@ fn main() {
     let mut ui: Vec<(&str, &str)> = locales[english]
         .messages
         .iter()
-        .filter(|(key, _)| key.starts_with("ui."))
+        .filter(|(key, _)| key.starts_with("ui.") || (key.starts_with("vsetting.") && key.ends_with(".label")))
         .map(|(key, text)| (text.as_str(), key.as_str()))
         .collect();
     ui.sort();

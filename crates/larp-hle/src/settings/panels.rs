@@ -72,18 +72,6 @@ pub(super) const EXTRA: &[Setting] = &[
         when: When::Now, env: None,
     },
     Setting {
-        key: "gpu_temp", page: Page::Picture, label: "GPU temperature",
-        about: "Show GPU temperature when available.", target: Target::PanelScale,
-        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
-        when: When::Now, env: None,
-    },
-    Setting {
-        key: "gpu_watts", page: Page::Picture, label: "GPU power",
-        about: "Show GPU power when available.", target: Target::PanelScale,
-        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
-        when: When::Now, env: None,
-    },
-    Setting {
         key: "perf_overlay", page: Page::Picture, label: "Performance overlay",
         about: "Press F9 to cycle overlay modes.", target: Target::PanelScale,
         choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "simple", value: 1.0 }, Choice { text: "full", value: 2.0 }],
@@ -102,8 +90,6 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
         "panel_opacity" => overlay::ask_hud_option(overlay::HudOption::PanelOpacity, value as u32),
         "menu_opacity" => overlay::ask_hud_option(overlay::HudOption::MenuOpacity, value as u32),
         "hud_colour" => overlay::ask_hud_option(overlay::HudOption::Accent, value as u32),
-        "gpu_temp" => overlay::ask_hud_option(overlay::HudOption::Temperature, value as u32),
-        "gpu_watts" => overlay::ask_hud_option(overlay::HudOption::Power, value as u32),
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),

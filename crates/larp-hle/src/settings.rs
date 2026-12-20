@@ -78,8 +78,6 @@ fn layer_default(def: &Setting) -> Option<&'static str> {
         "panel_opacity" => Some("auto"),
         "menu_opacity" => Some("auto"),
         "hud_colour" => Some("orange"),
-        "gpu_temp" => Some("on"),
-        "gpu_watts" => Some("on"),
         "perf_overlay" => Some("off"),
         "panel_position" => Some("top-left"),
         "overlay_opacity" => Some("80%"),

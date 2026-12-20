@@ -95,13 +95,10 @@ pub enum HudOption {
     PanelOpacity,
     MenuOpacity,
     Accent,
-    Temperature,
-    Power,
 }
 
-static HUD: [AtomicU32; 5] = [
+static HUD: [AtomicU32; 3] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(1), AtomicU32::new(1),
 ];
 
 pub fn ask_hud_option(option: HudOption, value: u32) {

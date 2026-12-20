@@ -13,8 +13,6 @@ use layout::Layout;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
-    pub temperature: Option<u32>,
-    pub watts: Option<u32>,
     /// The version of the `vodka.exe` that runs.
     pub version: String,
     /// The title's own frames a second, over the last second.
@@ -230,7 +228,6 @@ mod tests {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
             version: long.clone(),
-            temperature: Some(70), watts: Some(115),
             fps: Some(f32::MAX),
             frame_ms: Some(f32::INFINITY),
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),

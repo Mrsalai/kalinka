@@ -1463,7 +1463,7 @@ mod tests {
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),
             (
-                "nvml.rs",
+                "sharpen/replay/telemetry.rs",
                 "if crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Nvidia {",
             ),
         ];

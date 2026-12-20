@@ -271,8 +271,6 @@ options! {
         "panel_opacity" => row("F9 background opacity", "Set F9 opacity or inherit shared overlay opacity."),
         "menu_opacity" => row("F10 background opacity", "Set F10 opacity or inherit shared overlay opacity."),
         "hud_colour" => row("Accent colour", "Set the accent colour for F9 and F10."),
-        "gpu_temp" => row("GPU temperature", "Show GPU temperature when available."),
-        "gpu_watts" => row("GPU power", "Show GPU power when available."),
         "perf_overlay" => row("Performance overlay", "Press F9 to cycle overlay modes."),
         "panel_scale" => row("Performance overlay size",
             "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
@@ -499,7 +497,7 @@ pub(super) fn display_choice(key: &str, text: &'static str) -> Cow<'static, str>
         "perf_overlay" if text != "off" => "vmenu.perf",
         "panel_position" | "hud_colour" => "vmenu.hud",
         "perf_alerts" if text == "always" => "vmenu.choice",
-        "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts" | "gpu_temp" | "gpu_watts" => "menu.choice",
+        "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts" => "menu.choice",
         _ => return choice(key, text),
     };
     lookup(&format!("{prefix}.{}", text.replace('-', "_")))

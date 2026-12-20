@@ -78,12 +78,6 @@ impl<'a> Layout<'a> {
             let height = 9.0 + ROW * (heading.len() + tip.len()) as f32 + 10.0;
             layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
-        if let Some(value) = view.temperature {
-            layout.line(6.0, larp_core::i18n::text("vsetting.gpu_temp.label"), format!("{value} °C"), false);
-        }
-        if let Some(value) = view.watts {
-            layout.line(6.0, larp_core::i18n::text("vsetting.gpu_watts.label"), format!("{value} W"), false);
-        }
         if let Some(full) = full {
             layout.resources(full);
             if let Some(warp) = &full.frame_warp {
@@ -111,6 +105,7 @@ impl<'a> Layout<'a> {
     }
 
     fn line(&mut self, gap: f32, label: &'static str, value: String, warn: bool) {
+        let label = larp_core::i18n::ui(label);
         self.push(gap, ROW, Block::Line { label, value, warn });
     }
 

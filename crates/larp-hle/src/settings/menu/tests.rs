@@ -1054,8 +1054,6 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
             ("menu_opacity", "auto", "menu.choice.auto"),
             ("panel_position", "top-left", "vmenu.hud.top_left"),
             ("hud_colour", "blue", "vmenu.hud.blue"),
-            ("gpu_temp", "on", "menu.choice.on"),
-            ("gpu_watts", "off", "menu.choice.off"),
             ("perf_alerts", "always", "vmenu.choice.always"),
         ] {
             let value = catalog::display_choice(setting, raw);
