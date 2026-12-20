@@ -850,6 +850,8 @@ export default {
   "DLSS INT8 Accelerator": "Acceleratore DLSS INT8",
   "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker": "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker",
   "DLSS Ray Reconstruction": "DLSS Ray Reconstruction",
+  "Ray Reconstruction preset": "Preset di ricostruzione dei raggi",
+  "Selects the Ray Reconstruction model independently of DLSS upscaling and INT8.": "Sceglie il modello di ricostruzione dei raggi indipendentemente dall’upscaling DLSS e da INT8.",
   "DLSS model preset": "Modello DLSS",
   "DLSS and performance": "DLSS e prestazioni",
   "DLSS frame generation and NVIDIA Reflex.": "Generazione di fotogrammi DLSS e NVIDIA Reflex.",

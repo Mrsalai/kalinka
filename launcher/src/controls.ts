@@ -270,6 +270,13 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
+    key: 'rrPreset',
+    label: 'Ray Reconstruction preset',
+    description: 'Selects the Ray Reconstruction model independently of DLSS upscaling and INT8.',
+    control: 'select',
+    choices: [['default', 'Auto'], ...pairChoices('A', 'B', 'C', 'D', 'E', 'F', 'G', 'J', 'K', 'L', 'M')],
+  },
+  {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
     description: 'Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.',
@@ -543,6 +550,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 export const advancedEngineFields: string[] = [
   'rain_fix',
   'dlssPreset',
+  'rrPreset',
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',

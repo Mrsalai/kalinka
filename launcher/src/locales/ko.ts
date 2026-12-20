@@ -836,6 +836,8 @@ export default {
   "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker": "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker",
   "DLSS Ray Reconstruction": "DLSS 레이 리컨스트럭션",
   "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "GeForce RTX용 DLSS Ray Reconstruction 노이즈 제거기(nvngx_dlssd.dll)입니다.",
+  "Ray Reconstruction preset": "레이 재구성 프리셋",
+  "Selects the Ray Reconstruction model independently of DLSS upscaling and INT8.": "DLSS 업스케일링 및 INT8과 별도로 레이 재구성 모델을 선택합니다.",
   "DLSS model preset": "DLSS 모델 프리셋",
   "DLSS and performance": "DLSS 및 성능",
   "DLSS frame generation and NVIDIA Reflex.": "DLSS 프레임 생성과 NVIDIA Reflex를 지원합니다.",

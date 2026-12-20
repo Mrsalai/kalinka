@@ -528,8 +528,13 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
     }));
 
     config.launch.dlss_int8 = "m-int8".into();
+    config.launch.rr_preset = "E".into();
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new("LARP_RR_PRESET")],
+        Some(std::ffi::OsStr::new("E"))
+    );
     assert_eq!(
         env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
         Some(std::ffi::OsStr::new("m-int8"))
@@ -827,7 +832,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL", "LARP_RR_PRESET"];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.

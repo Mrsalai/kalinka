@@ -846,6 +846,8 @@ export default {
   "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker": "DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker",
   "DLSS Ray Reconstruction": "DLSS Ray Reconstruction",
   "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.": "Шумоподавление DLSS Ray Reconstruction (nvngx_dlssd.dll) для GeForce RTX.",
+  "Ray Reconstruction preset": "Пресет реконструкции лучей",
+  "Selects the Ray Reconstruction model independently of DLSS upscaling and INT8.": "Выбирает модель реконструкции лучей независимо от масштабирования DLSS и INT8.",
   "DLSS model preset": "Предустановка модели DLSS",
   "DLSS and performance": "DLSS и производительность",
   "DLSS frame generation and NVIDIA Reflex.": "Генерация кадров DLSS и NVIDIA Reflex.",

@@ -461,6 +461,10 @@ fn build_for_adapter(
         return Ok(child);
     }
 
+    // Auto preserves an existing runtime override.
+    if launch.rr_preset != DEFAULT {
+        child.env("LARP_RR_PRESET", &launch.rr_preset);
+    }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
