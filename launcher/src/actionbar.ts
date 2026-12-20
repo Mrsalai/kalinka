@@ -49,7 +49,7 @@ function statusText(): [string, string] {
   if (activity) return [activity, '']
   if (!firstRunReady()) return [firstRunPlayHint(), '']
   const warning = gameFileWarning()
-  if (warning) return [warning, '']
+  if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const preset = graphicsPresets().find(matchesPreset)
   return [t('Ready to play'), [preset ? t(preset.label) : t('Custom'), graphicsSummary()].join(listSeparator())]
 }

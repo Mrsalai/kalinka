@@ -7,11 +7,11 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
+const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'gameFileWarning', 'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
@@ -311,8 +311,8 @@ test('DLSS frame generation needs Streamline only with FSR or TAAU upscaling on 
 test('a failed game file check replaces idle readiness until the next successful check', () => {
   const s = fixture()
   s.setupChecks = [{ id: 'gamefiles', status: 'bad' }]
-  assert.equal(s.playHeading()[0], 'Game files · Fix needed')
-  assert.equal(s.statusText()[0], 'Game files · Fix needed')
+  assert.deepEqual([...s.playHeading()], ['Game files · Fix needed', 'System → Health'])
+  assert.deepEqual([...s.statusText()], ['Game files · Fix needed', 'System → Health'])
   assert.equal(s.firstRunReady(), true)
   s.process = { active: true, kind: 'play' }
   assert.match(s.statusText()[0], /^Running/)

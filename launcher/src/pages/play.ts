@@ -139,9 +139,11 @@ function playHeading(): [string, string] {
   if (state.process?.crash) {
     return [t('The game closed unexpectedly'), '']
   }
+  const warning = firstRunReady() && gameFileWarning()
+  if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const gpu = compactGpuName(state.hardware?.gpu)
   const vram = state.hardware?.vramBytes
-  return [firstRunReady() ? gameFileWarning() || t('Ready to play') : firstRunPlayHint(), vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
+  return [firstRunReady() ? t('Ready to play') : firstRunPlayHint(), vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
 }
 
 function renderFactsBarInner(): string {
