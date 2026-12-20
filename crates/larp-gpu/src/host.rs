@@ -13001,7 +13001,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -13064,19 +13064,25 @@ impl Host {
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
-    /// this one was not told to wait for (diagnostics).
+    /// this one was not told to wait for (diagnostics). With `display`, the
+    /// lists run on the swap chain's queue instead, the queue's fence still
+    /// behind them ([`FlipQueue`]).
     fn send_lists(
         &self,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        display: Option<&FlipQueue>,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            // SAFETY: closed lists and our queue (or the swap chain's).
+            match display {
+                Some(display) => unsafe { display.run(lists) }?,
+                None => unsafe { crate::residency::execute(&self.queues[queue], lists) },
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -13105,6 +13111,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        display: Option<&FlipQueue>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -13113,8 +13120,11 @@ impl Host {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    // SAFETY: closed lists and our queue (or the swap chain's).
+                    match display {
+                        Some(display) => unsafe { display.run(&lists[a..b]) }?,
+                        None => unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) },
+                    }
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -13129,7 +13139,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], display)?;
         Ok((marks, last))
     }
 
@@ -13454,7 +13464,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             // Every detached list occurs at least once in `order`. Any
             // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -13524,9 +13534,27 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
+        self.run_own_to(list, fence, value, None)
+    }
+
+    /// [`Host::run_own`] for a list that writes the swap chain's buffer:
+    /// run on the swap chain's queue where it has one of its own
+    /// (`display`, [`FlipQueue`]); `fence` is still signalled on the
+    /// graphics queue, behind the list.
+    pub(crate) fn run_own_to(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        display: Option<&FlipQueue>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our queue (or the swap chain's) and the caller's fence.
         unsafe {
-            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+            let lists = [Some(list.cast()?)];
+            match display {
+                Some(display) => display.run(&lists)?,
+                None => crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &lists),
+            }
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), value));
@@ -13565,10 +13593,12 @@ impl Host {
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
-    /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    /// it ran and was waited for after all. With `display`, on the swap
+    /// chain's queue ([`FlipQueue`]).
+    fn execute_own(&self, list: &HostList, display: Option<&FlipQueue>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let sent = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, display);
+        let Some((submitted, sent)) = sent else {
             return 0;
         };
         let number = sent.number;
@@ -13639,7 +13669,8 @@ impl Host {
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
     /// `after` names, and what is to be done once they have run comes back
-    /// with the submission lock still held.
+    /// with the submission lock still held. `display`: the lists write the
+    /// swap chain's buffer and run on its queue ([`FlipQueue`]).
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
@@ -13649,6 +13680,7 @@ impl Host {
         after: [u64; 2],
         unique: bool,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        display: Option<&FlipQueue>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
@@ -14248,7 +14280,7 @@ impl Host {
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
                 debug_assert!(runs.iter().all(|l| !matches!(*l.close_state(), closing::State::Closing(_))));
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, display)
             });
             cut_executed.fire();
             lists.clear();
@@ -14353,7 +14385,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, display).and_then(|value| {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -18042,7 +18074,63 @@ fn present_max_inflight_waits_for_oldest_unfinished_flight_in_reused_slots() {
     assert_eq!(oldest_excess_flight(&ahead, 14, 1), None);
 }
 
+/// The swap chain's own direct queue (`LARP_FG_PACING=adaptive`,
+/// [`crate::fgpacing`]): it runs every list that writes the swap chain's
+/// buffers, and the swap chain's presents queue behind those alone, not
+/// behind the title's next frame on the graphics queue. The graphics queue
+/// waits for each copy, never for a present, so its fences still cover
+/// the copies. Adapted from vodka-rdna (whisper612).
+pub(crate) struct FlipQueue {
+    graphics: ID3D12CommandQueue,
+    display: ID3D12CommandQueue,
+    written: ID3D12Fence,
+    copied: ID3D12Fence,
+    /// The last value signalled on both fences; held through a run so that
+    /// the values rise in the order the queues are told them.
+    serial: Mutex<u64>,
+}
+
+impl FlipQueue {
+    fn new(host: &Host) -> windows::core::Result<Self> {
+        // SAFETY: a direct queue and two private single-writer fences on this device.
+        unsafe {
+            Ok(Self {
+                graphics: host.queues[crate::queues::GRAPHICS].clone(),
+                display: host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })?,
+                written: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                copied: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                serial: Mutex::new(0),
+            })
+        }
+    }
+
+    /// Runs `lists` on the swap chain's queue behind everything sent to the
+    /// graphics queue so far, and puts the graphics queue behind them.
+    ///
+    /// # Safety
+    /// Closed direct lists whose resources outlive their run, as for
+    /// `ExecuteCommandLists` on the graphics queue.
+    unsafe fn run(&self, lists: &[Option<ID3D12CommandList>]) -> windows::core::Result<()> {
+        let mut serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
+        *serial += 1;
+        let id = *serial;
+        // SAFETY: our queues and single-writer fences; each wait follows its signal.
+        unsafe {
+            self.graphics.Signal(&self.written, id)?;
+            self.display.Wait(&self.written, id)?;
+            crate::residency::execute(&self.display, lists);
+            self.display.Signal(&self.copied, id)?;
+            self.graphics.Wait(&self.copied, id)
+        }
+    }
+}
+
 struct Presenter {
+    /// The swap chain's own queue, if it was made on one ([`FlipQueue`]).
+    flip_queue: Option<std::sync::Arc<FlipQueue>>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -18871,7 +18959,9 @@ impl Host {
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let own_queue = p.flip_queue.as_ref();
+        let dlssfg_presented =
+            !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, own_queue);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -19007,14 +19097,15 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let display = p.flip_queue.as_deref();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_own(copy, display);
                     p.ahead[i].1 = flown;
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, None, display);
                     0
                 }
             };
@@ -19089,9 +19180,11 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
+            let mut streamline_factory = false;
             if !crate::xefg::on() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
+                    streamline_factory = true;
                 }
             }
             // Presents that the screen's refresh does not hold, where the
@@ -19143,14 +19236,36 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let mut flip_queue = None;
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let make = |queue: &ID3D12CommandQueue| {
+                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()
+                };
+                // Manual FSR pacing on the card's clock: our plain swap
+                // chain on a queue of its own ([`FlipQueue`]).
+                let own = (crate::fgpacing::adaptive() && !streamline_factory && !crate::xefg::on()).then(|| {
+                    let queue = FlipQueue::new(self)?;
+                    Ok::<_, windows::core::Error>((make(&queue.display)?, queue))
+                });
+                match own {
+                    Some(Ok((swap_chain, queue))) => {
+                        tracing::info!("FSR pacing: adaptive; the swap chain presents from a queue of its own");
+                        flip_queue = Some(std::sync::Arc::new(queue));
+                        swap_chain
+                    }
+                    other => {
+                        if let Some(Err(error)) = other {
+                            tracing::warn!(%error, "FSR pacing: no swap chain queue of its own, default pacing");
+                        } else if crate::fgpacing::adaptive() {
+                            tracing::info!("FSR pacing: adaptive needs the layer's own swap chain, default pacing");
+                        }
+                        make(&self.queues[crate::queues::GRAPHICS])?
+                    }
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -19211,6 +19326,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                flip_queue,
                 swap_chain,
                 width,
                 height,
