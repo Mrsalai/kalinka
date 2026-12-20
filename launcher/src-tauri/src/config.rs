@@ -88,6 +88,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
@@ -169,6 +170,7 @@ impl Default for LaunchOptions {
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
@@ -392,6 +394,10 @@ impl Config {
         ensure!(
             DLSS_PRESETS.contains(&options.dlss_preset.as_str()),
             "Choose a supported DLSS preset"
+        );
+        ensure!(
+            matches!(options.rr_preset.as_str(), "default" | "A" | "B" | "C" | "D" | "E" | "F" | "G" | "J" | "K" | "L" | "M"),
+            "Choose a supported Ray Reconstruction preset"
         );
         ensure!(
             DLSS_INT8_MODES.contains(&options.dlss_int8.as_str()),
