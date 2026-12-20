@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -142,6 +143,43 @@ class VisualCompareTests(unittest.TestCase):
                 digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
                 meta["frames"][name] = dict(present=123 + i, event="turn", sha256=digest)
             (folder / "run.json").write_text(json.dumps(meta))
+
+    def test_standalone_cli_with_and_without_metadata(self):
+        script = self.root / "visual_compare.py"
+        script.write_bytes(Path(visual_compare.__file__).read_bytes())
+        plain_args = self.args.copy()
+        self.captures()
+        for name, args in (("plain", plain_args), ("metadata", self.args)):
+            with self.subTest(mode=name):
+                out = self.root / name
+                result = subprocess.run(
+                    [sys.executable, "-E", "-B", str(script), *args, "--out", str(out)],
+                    cwd=self.root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["capture_metadata"] is not None, name == "metadata")
+
+    def test_duplicate_ready_cannot_hide_incomplete_rendering(self):
+        self.captures()
+        path = self.root / "candidate" / "run.json"
+        path.write_text('{"ready": false, ' + path.read_text()[1:])
+        report = self.report(code=2)
+        error, = report["errors"]
+        self.assertEqual((error["flag"], error["role"]), ("invalid_capture", "candidate"))
+        self.assertIn("duplicate key", error["reason"])
+        self.assertNotIn("candidate", report["capture_metadata"])
+
+    def test_nonfinite_metadata_still_produces_a_report(self):
+        self.captures()
+        path = self.root / "control" / "run.json"
+        path.write_text('{"elapsed": 1e400, ' + path.read_text()[1:])
+        report = self.report(code=2)
+        error, = report["errors"]
+        self.assertEqual((error["flag"], error["role"]), ("invalid_capture", "control"))
+        self.assertIn("nonfinite number", error["reason"])
+        self.assertNotIn("control", report["capture_metadata"])
 
     def test_metadata_rejects_skipped_presents_and_incomplete_rendering(self):
         self.captures()
