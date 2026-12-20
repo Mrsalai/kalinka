@@ -2259,6 +2259,29 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     fail_hr(windows::Win32::Foundation::S_OK, what)
 }
 
+/// For the stall watchdog ([`crate::stall`]): if no frame has begun for `s`
+/// seconds and the device is already removed, the run ends here as a host
+/// GPU failure. Without this check, a removal that happens while the
+/// relay is blocked inside the D3D12 runtime is never reported, and the
+/// title's own 30 s watchdog ends the run instead.
+pub(crate) fn fail_if_removed_in_stall(s: u64, frame: u64) {
+    // The watchdog must not create (or block on creating) the device: with
+    // no published host nothing has been submitted that could be removed.
+    let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else { return };
+    // SAFETY: a plain query.
+    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+        fail(format_args!("{}", stall_removal_text(s, frame)));
+    }
+}
+
+fn stall_removal_text(s: u64, frame: u64) -> String {
+    format!(
+        "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+        started(),
+        finished(),
+    )
+}
+
 /// A failed operation or a fence reading UINT64_MAX can report removal
 /// before the device query does. Prefer the device's more specific reason.
 #[cold]
@@ -20097,6 +20120,21 @@ mod removal_tests {
 
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn stall_removal_names_the_stall_and_the_submissions() {
+        let text = stall_removal_text(20, 61700);
+        assert!(text.starts_with("host GPU device removed while no frame began for 20 s (frame 61700)"), "{text}");
+        assert!(text.contains("submissions started ") && text.contains(", finished "), "{text}");
+    }
+
+    #[test]
+    fn stall_removal_check_never_creates_the_host() {
+        // Library tests run without a hardware host (see the drawn-manifest
+        // test in pipeline/created.rs); the stall check must keep it so.
+        fail_if_removed_in_stall(20, 1);
+        assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+    }
 
     #[test]
     fn successful_signal_never_queries_or_reports() {

@@ -284,6 +284,10 @@ pub(crate) fn start() {
                         // process (#122).
                         stacks("no frame begun");
                     }
+                    // A removal that no other thread reports (the relay
+                    // blocked in the D3D12 runtime) ends the run here, as
+                    // a GPU failure, before the title's watchdog does.
+                    crate::host::fail_if_removed_in_stall(s, frame);
                 }
             }
         });
