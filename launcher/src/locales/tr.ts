@@ -1832,4 +1832,10 @@ export default {
   "Mods are off": "Modlar kapalı",
   "Add a mod": "Mod ekle",
   "Open mods folder": "Mod klasörünü aç",
+  "Compute {0}": "İşlem gücü {0}",
+  "Entry-level": "Giriş seviyesi",
+  "Mid-range": "Orta seviye",
+  "High-end": "Üst seviye",
+  "Enthusiast": "Tutkun seviyesi",
+  "RAM": "RAM",
 } satisfies Record<string, string>

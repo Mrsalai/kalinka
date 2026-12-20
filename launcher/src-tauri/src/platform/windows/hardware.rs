@@ -81,7 +81,7 @@ pub(crate) fn primary_display() -> Option<(u32, u32)> {
 pub fn detect() -> Hardware {
     use windows::{
         Wdk::System::SystemServices::RtlGetVersion,
-        Win32::System::SystemInformation::OSVERSIONINFOW,
+        Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW},
     };
     let mut version = OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
@@ -101,7 +101,19 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+    // SAFETY: GlobalMemoryStatusEx fills the sized MEMORYSTATUSEX structure.
+    let ram_bytes = unsafe {
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        GlobalMemoryStatusEx(&mut memory)
+            .ok()
+            .map(|()| memory.ullTotalPhys)
+    };
     let mut hw = describe(adapters(), os);
+    hw.ram_bytes = ram_bytes;
+    hw.cpu = Some(crate::hardware::cpu());
     (hw.display_width, hw.display_height) = primary_display().unzip();
     hw
 }
@@ -124,10 +136,12 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         arch: architecture(primary.as_ref().map(|card| card.gpu.as_str())),
         vendor_id: primary.as_ref().map(|card| card.vendor),
         vram_bytes: primary.as_ref().map(|card| card.vram),
+        ram_bytes: None,
         gpu: primary.map(|card| card.gpu),
         display_width: None,
         display_height: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: None,
         os,
     }
 }

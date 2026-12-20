@@ -1832,4 +1832,10 @@ export default {
   "Mods are off": "Mods sind aus",
   "Add a mod": "Mod hinzufügen",
   "Open mods folder": "Mod-Ordner öffnen",
+  "Compute {0}": "Rechenleistung {0}",
+  "Entry-level": "Einsteigerklasse",
+  "Mid-range": "Mittelklasse",
+  "High-end": "Oberklasse",
+  "Enthusiast": "Enthusiast",
+  "RAM": "RAM",
 } satisfies Record<string, string>

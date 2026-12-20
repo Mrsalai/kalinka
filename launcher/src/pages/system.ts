@@ -6,7 +6,9 @@ import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
 import {
+  compactCpuName,
   compactGpuName,
+  cpuTierLabel,
   el,
   formatBytes,
   isBulkSetupFix,
@@ -516,11 +518,15 @@ function renderHardware(): string {
   const driver = state.setupChecks.find(check => check.id === 'driver')
   // Older backends expose only the NVIDIA setup check with its recommendation.
   const version = hw?.driverVersion || driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
+  const cpuValue = hw?.cpu
+    ? [compactCpuName(hw.cpu.name), t('{0} threads', hw.cpu.threads), cpuTierLabel(hw.cpu.tier)].filter(Boolean).join(' · ')
+    : hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown
   const facts = [
     [t('Graphics'), compactGpuName(hw?.gpu)],
     [t('VRAM'), hw?.vramBytes ? t('{0} GB', Math.round(hw.vramBytes / 2 ** 30)) : unknown],
     [t('Driver'), version || (driver?.detail ? backendText(driver.detail) : state.setupLoading ? t('Checking…') : t('Not reported'))],
-    [t('CPU'), hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown],
+    [t('CPU'), cpuValue],
+    [t('RAM'), hw?.ramBytes ? t('{0} GB', Math.round(hw.ramBytes / 2 ** 30)) : unknown],
     [t('OS'), hw?.os || unknown],
   ]
   return `<dl class="system-hardware">${facts.map(([label, value]) =>

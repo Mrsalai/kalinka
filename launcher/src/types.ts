@@ -181,6 +181,16 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface CpuInfo {
+  name: string | null
+  arch: string
+  pCores: number
+  eCores: number
+  threads: number
+  compute: number
+  tier: 'low' | 'mid' | 'high' | 'enthusiast'
+}
+
 export interface Hardware {
   displayWidth?: number
   displayHeight?: number
@@ -188,9 +198,11 @@ export interface Hardware {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  ramBytes?: number | null
   driverVersion?: string
   additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
+  cpu?: CpuInfo | null
   os: string
 }
 

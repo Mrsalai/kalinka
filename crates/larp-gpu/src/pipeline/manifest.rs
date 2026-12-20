@@ -139,6 +139,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
+    "LARP_CPU_PROFILE",
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
     // How a submission is split for the queue (`host::sendprep`).
@@ -1203,6 +1204,7 @@ mod tests {
         // A warm start adds workers unless one of the first three asks for a
         // count. Asking must not itself make the next start a cold one.
         for name in [
+            "LARP_CPU_PROFILE",
             "LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PIPELINE_RECOVERY",
         ] {
