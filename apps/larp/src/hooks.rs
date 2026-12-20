@@ -569,8 +569,9 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
-/// the UI can have its own scale, and the leftover check is disabled.
+/// uses a 4K UI plane below 4K and none at 4K (one there too with
+/// `LARP_4K_UI_PLANE=1`). With VI-Ultrawide applied the UI can have its
+/// own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
     base: usize,
@@ -611,6 +612,18 @@ fn backbuffer_target(
     }
 }
 
+/// The UI plane the budget holds besides the title's own for the output:
+/// VI-Ultrawide's, else at 4K the one `LARP_4K_UI_PLANE` keeps
+/// (`larp_hle::settings` `ui_layout` leaves the title's flag on there).
+fn budget_ui(
+    w: u32,
+    h: u32,
+    ultrawide: Option<(u32, u32)>,
+    separate_4k_ui: bool,
+) -> Option<(u32, u32)> {
+    ultrawide.or_else(|| (separate_4k_ui && (w, h) == (3840, 2160)).then_some((3840, 2160)))
+}
+
 fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
@@ -633,7 +646,10 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
-    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    let separate_4k_ui = larp_gpu::dlssfg::separate_4k_ui();
+    let Some(size) = backbuffer_budget_for(w, h, budget_ui(w, h, ui, separate_4k_ui)) else {
+        return false;
+    };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -649,7 +665,7 @@ fn patch_backbuffer_budget(
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    tracing::info!(ultrawide_ui = ?ui, separate_4k_ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
     patched == sites.len()
 }
 
@@ -3637,7 +3653,7 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now, budget_ui};
     use crate::mods::UltrawideTarget;
 
     #[test]
@@ -3663,6 +3679,17 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
         assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
         assert_eq!(backbuffer_budget_for(0, 0, None), None);
+    }
+
+    #[test]
+    fn a_kept_4k_ui_plane_adds_one_pair_only_at_4k() {
+        let budget = |w, h, separate| backbuffer_budget_for(w, h, budget_ui(w, h, None, separate));
+        assert_eq!(budget(3840, 2160, true), Some(0x0800_0000));
+        for (w, h) in [(0, 0), (2560, 1440), (1920, 1080), (3840, 2400)] {
+            assert_eq!(budget(w, h, true), budget(w, h, false), "{w}x{h}");
+        }
+        // VI-Ultrawide's own UI target wins.
+        assert_eq!(budget_ui(3840, 2160, Some((6450, 2700)), true), Some((6450, 2700)));
     }
 
     #[test]

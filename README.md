@@ -130,6 +130,8 @@ With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Seri
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+At 3840×2160 the game draws its HUD into the scene, so FSR frame generation interpolates the minimap and text with it, which can make them distort when the camera moves. Set `$env:LARP_4K_UI_PLANE = '1'` before launching to keep the game's separate interface plane at 4K, as at every other output: FSR then interpolates the scene alone and the HUD is drawn over each frame afterwards. This reserves an additional 64 MiB for the game's back buffers, plus the presenter's copy of the plane, and stays in effect for the whole session. A 4K frame that arrives without the plane is shown without interpolation. Other output sizes are unaffected. Unset the variable and restart to restore the stock layout.
+
 ### PC recommendations and save imports
 
 Open **System → Health → PC recommendations** to check the page file, GPU selection, driver, NVIDIA shader cache profile, hardware-accelerated GPU scheduling, game files, controller remappers, overlays, RAM, disk space and VRAM settings. **Apply all recommended** applies eligible fixes together. Page file and GPU scheduling changes require administrator approval and a restart.

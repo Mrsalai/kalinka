@@ -416,6 +416,22 @@ pub(crate) fn dlss_wanted_count() -> u32 {
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
+/// `LARP_4K_UI_PLANE=1`: the title keeps its separate UI plane at 3840x2160
+/// too (`larp_hle::settings` `ui_layout`, `apps/larp` hooks' back-buffer
+/// budget), so frame generation interpolates the scene alone and the HUD
+/// goes over it afterwards, as at every other output. Read once: the
+/// budget and the layout have to agree for the whole run.
+pub fn separate_4k_ui() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_4K_UI_PLANE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A 4K picture with no plane over it while [`separate_4k_ui`] is on: its
+/// HUD is in the scene, which generation must not interpolate.
+fn missing_ui_plane(size: [u32; 2], planes: usize, separate: bool) -> bool {
+    separate && size == [3840, 2160] && planes == 0
+}
+
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
@@ -2072,6 +2088,16 @@ pub(crate) fn present(
             );
         }
     }
+    if missing_ui_plane(size, over.len(), separate_4k_ui()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "FSR frame generation: a 4K frame without the UI plane LARP_4K_UI_PLANE keeps; such frames are \
+                 presented as they are (said once; counted)"
+            );
+        }
+        return aside(p, &STEPPED_ASIDE);
+    }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
@@ -2226,6 +2252,15 @@ pub(crate) fn present(
     };
     if let Show::Called { returned, .. } = first {
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
+    }
+    if size == [3840, 2160] && separate_4k_ui() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                planes = over.len(),
+                "FSR frame generation: a 4K scene generated with the UI plane laid over it afterwards (said once)"
+            );
+        }
     }
     p.waiting = Some(due);
     // Before the pacer can take the kept picture and find its present failed.
@@ -2908,6 +2943,15 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn only_kept_4k_ui_planes_must_be_there() {
+        use super::missing_ui_plane;
+        assert!(missing_ui_plane([3840, 2160], 0, true));
+        assert!(!missing_ui_plane([3840, 2160], 1, true));
+        assert!(!missing_ui_plane([3840, 2160], 0, false));
+        assert!(!missing_ui_plane([2560, 1440], 0, true));
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {
