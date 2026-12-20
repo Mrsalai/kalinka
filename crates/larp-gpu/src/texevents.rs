@@ -1756,6 +1756,49 @@ fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharg
         }
         return Bytes::Read(None, 0);
     }
+    read_bytes_body(
+        late,
+        by_drain,
+        charged,
+        || late.shape.footprints(&late.hosted.desc).map(|f| f.total),
+        |len, may, on_reserve| {
+            upload_then(len, may, |q, cut| {
+                on_reserve(q);
+                cut
+            })
+        },
+        |(buffer, offset, at)| {
+            let f = late
+                .shape
+                .footprints
+                .get()
+                .and_then(Option::as_ref)
+                .expect("footprints cached when total is Some");
+            let mut hash = None;
+            let reader = if by_drain { Reader::Drain } else { Reader::Thread };
+            let (detiled, missing) =
+                with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+                    if check_on() {
+                        hash = Some(hash_runs(tiled, &late.shape.runs));
+                    }
+                    crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+                });
+            (detiled, missing, hash, Some((buffer, offset)))
+        },
+        #[cfg(feature = "diagnostics")]
+        began,
+    )
+}
+
+fn read_bytes_body<CutT>(
+    late: &Late,
+    by_drain: bool,
+    charged: &std::cell::Cell<UploadCharge>,
+    get_total: impl FnOnce() -> Option<u64>,
+    reserve: impl FnOnce(u64, &dyn Fn(&Queue) -> bool, &mut dyn FnMut(&mut Queue)) -> Option<CutT>,
+    detile: impl FnOnce(CutT) -> (bool, u64, Option<blake3::Hash>, Option<(ID3D12Resource, u64)>),
+    #[cfg(feature = "diagnostics")] began: std::time::Instant,
+) -> Bytes {
     if !matches!(*late.state(), Bytes::Reading) {
         // Released while the host texture was being made: skip view priming,
         // upload allocation and detiling.
@@ -1767,20 +1810,17 @@ fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharg
     if let Some(words) = late.hosted.views.as_ref().and_then(|v| v.first.get()) {
         crate::descriptor::host::preview(&late.hosted, words);
     }
-    let footprints = late.shape.footprints(&late.hosted.desc);
-    let memory = footprints.and_then(|f| {
-        upload_then(
-            f.total,
-            |q| may_upload(late, q, by_drain, f.total),
-            |q, cut| {
-                if !by_drain {
-                    charged.set(q.charge_bytes(f.total));
-                }
-                cut
-            },
-        )
+    let total = get_total();
+    let memory = total.and_then(|total| {
+        let may = |q: &Queue| may_upload(late, q, by_drain, total);
+        let mut on_reserve = |q: &mut Queue| {
+            if !by_drain {
+                charged.set(q.charge_bytes(total));
+            }
+        };
+        reserve(total, &may, &mut on_reserve)
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(total), Some(cut)) = (total, memory) else {
         if !matches!(*late.state(), Bytes::Reading) {
             add(READ_RELEASED, 1);
             return Bytes::Dropped;
@@ -1788,15 +1828,8 @@ fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharg
         // No upload memory: the drain's turn, which goes without the copy.
         return if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting };
     };
-    let mut hash = None;
-    let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
-        if check_on() {
-            hash = Some(hash_runs(tiled, &late.shape.runs));
-        }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
-    });
-    let counted = if by_drain { 0 } else { f.total };
+    let (detiled, _missing, hash, copy) = detile(cut);
+    let counted = if by_drain { 0 } else { total };
     if !matches!(*late.state(), Bytes::Reading) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
@@ -1808,7 +1841,7 @@ fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharg
         add(NOT_DETILED, 1);
         return Bytes::Read(None, counted);
     }
-    add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
+    add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, total);
     if by_drain {
         add(DEFERRED, 1);
     }
@@ -1833,7 +1866,7 @@ fn read_bytes(late: &Late, by_drain: bool, charged: &std::cell::Cell<UploadCharg
             }
         });
     }
-    Bytes::Read(Some((buffer, offset)), counted)
+    Bytes::Read(copy, counted)
 }
 
 // Each address has one reader. Producers enqueue under the registry lock,
@@ -7276,6 +7309,167 @@ mod registry_tests {
         *late.state() = Bytes::Cancelled;
         assert!(!may_upload(&late, &q, false, 4096));
         assert!(!may_upload(&late, &q, true, 4096));
+    }
+
+    #[test]
+    fn read_bytes_wiring_skips_detile_on_cancel_and_refunds_charged_queue_bytes() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let charge_size = 64 << 20;
+
+        // 1. Cancelled before `read_bytes_body` starts (e.g. during texture creation):
+        // neither reservation nor detiling runs.
+        {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let queue = Mutex::new(Queue::default());
+            lock(&queue).enqueue(late.clone(), 0, &[]);
+            let mut total_called = false;
+            let mut reserve_called = false;
+            let mut detile_called = false;
+            late.read_with_refund(
+                false,
+                |charged| {
+                    lock(&queue).cancel_range(0x1000, 0x2000);
+                    read_bytes_body(
+                        &late,
+                        false,
+                        charged,
+                        || {
+                            total_called = true;
+                            Some(charge_size)
+                        },
+                        |_, _, _| {
+                            reserve_called = true;
+                            Some(())
+                        },
+                        |()| {
+                            detile_called = true;
+                            (true, 0, None, None)
+                        },
+                        #[cfg(feature = "diagnostics")]
+                        std::time::Instant::now(),
+                    )
+                },
+                |charge| lock(&queue).refund_bytes(charge),
+            );
+            assert!(!total_called);
+            assert!(!reserve_called);
+            assert!(!detile_called);
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(lock(&queue).bytes, 0);
+        }
+
+        // 2. Cancelled mid-reservation (while waiting for an arena / making upload memory):
+        // `may` re-check inside `read_bytes_body` rejects the cut for both worker and drain.
+        for by_drain in [false, true] {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let queue = Mutex::new(Queue::default());
+            lock(&queue).enqueue(late.clone(), 0, &[]);
+            let mut detile_called = false;
+            late.read_with_refund(
+                by_drain,
+                |charged| {
+                    read_bytes_body(
+                        &late,
+                        by_drain,
+                        charged,
+                        || Some(charge_size),
+                        |_len, may, on_reserve| {
+                            // Allowed before cancellation, rejected after cancellation.
+                            assert!(may(&lock(&queue)));
+                            lock(&queue).cancel_range(0x1000, 0x2000);
+                            if !may(&lock(&queue)) {
+                                return None;
+                            }
+                            on_reserve(&mut lock(&queue));
+                            Some(())
+                        },
+                        |()| {
+                            detile_called = true;
+                            (true, 0, None, None)
+                        },
+                        #[cfg(feature = "diagnostics")]
+                        std::time::Instant::now(),
+                    )
+                },
+                |charge| lock(&queue).refund_bytes(charge),
+            );
+            assert!(!detile_called);
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(lock(&queue).bytes, 0);
+        }
+
+        // 3. Cancelled during detile after `read_bytes_body` charged `Queue::bytes`:
+        // `charged` is populated by `read_bytes_body` and refunded to 0 by `read_with_refund`.
+        {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let queue = Mutex::new(Queue::default());
+            lock(&queue).enqueue(late.clone(), 0, &[]);
+            late.read_with_refund(
+                false,
+                |charged| {
+                    read_bytes_body(
+                        &late,
+                        false,
+                        charged,
+                        || Some(charge_size),
+                        |_len, may, on_reserve| {
+                            let mut q = lock(&queue);
+                            assert!(may(&q));
+                            on_reserve(&mut q);
+                            assert_eq!(q.bytes, charge_size);
+                            Some(())
+                        },
+                        |()| {
+                            lock(&queue).cancel_range(0x1000, 0x2000);
+                            (true, 0, None, None)
+                        },
+                        #[cfg(feature = "diagnostics")]
+                        std::time::Instant::now(),
+                    )
+                },
+                |charge| lock(&queue).refund_bytes(charge),
+            );
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(lock(&queue).bytes, 0);
+        }
+
+        // 4. Negative control: uncancelled `read_bytes_body` keeps `Queue::bytes` until `cancel_range`.
+        {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape, 0x1000, ReadBy::Either);
+            let queue = Mutex::new(Queue::default());
+            lock(&queue).enqueue(late.clone(), 0, &[]);
+            late.read_with_refund(
+                false,
+                |charged| {
+                    read_bytes_body(
+                        &late,
+                        false,
+                        charged,
+                        || Some(charge_size),
+                        |_len, may, on_reserve| {
+                            let mut q = lock(&queue);
+                            assert!(may(&q));
+                            on_reserve(&mut q);
+                            Some(())
+                        },
+                        |()| (true, 0, None, None),
+                        #[cfg(feature = "diagnostics")]
+                        std::time::Instant::now(),
+                    )
+                },
+                |charge| lock(&queue).refund_bytes(charge),
+            );
+            assert!(matches!(*late.state(), Bytes::Read(None, n) if n == charge_size));
+            assert_eq!(lock(&queue).bytes, charge_size);
+            lock(&queue).cancel_range(0x1000, 0x2000);
+            assert!(matches!(*late.state(), Bytes::Dropped));
+            assert_eq!(lock(&queue).bytes, 0);
+        }
     }
 
     #[test]
