@@ -1,0 +1,143 @@
+name: Build deepsek menu (fixed)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep source line endings for patching
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          set-safe-directory: true
+      - name: Normalize patch and select compatible source
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+          plugin = Path('story-cheats/StoryCheats.cpp')
+          if plugin.exists() and b'VK_F11' in plugin.read_bytes():
+              print('F11 already installed')
+              raise SystemExit(0)
+          patch = Path('deepsek-update.patch' if plugin.exists() else 'deepsek-original.patch')
+          data = patch.read_bytes().removeprefix(b'\xef\xbb\xbf').replace(b'\r\n', b'\n')
+          def git(*args, **kwargs):
+              return subprocess.run(['git', *args], check=True, **kwargs)
+          def apply():
+              for line in data.splitlines():
+                  if line.startswith(b'--- a/launcher/'):
+                      path = Path(line[6:].decode())
+                      if path.is_file() and not path.is_symlink() and Path.cwd() in path.resolve().parents:
+                          raw = path.read_bytes()
+                          if b'\r\n' in raw:
+                              path.write_bytes(raw.replace(b'\r\n', b'\n'))
+              args = ['apply', '--exclude=README.md', '--exclude=.github/*']
+              check = subprocess.run(['git', *args, '--check', '-'], input=data, capture_output=True)
+              if check.returncode:
+                  print(check.stderr.decode(errors='replace'))
+                  return False
+              git(*args, '-', input=data)
+              return True
+          if not apply():
+              if plugin.exists():
+                  raise SystemExit('Incompatible update patch')
+              base = 'b41937665944205050d39aca516887a53b2796c9'
+              print('::warning::Fork differs from the patch. Building the original VODKA revision '+base)
+              url = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '.git'
+              git('fetch', '--no-tags', '--depth=1', url, base)
+              git('checkout', '--detach', '--force', base)
+              if not apply():
+                  raise SystemExit('Replace deepsek-original.patch with the original download')
+      - name: Test shield and ViceHook SDK calls
+        working-directory: story-cheats
+        run: |
+          g++ -std=c++17 test.cpp -o shield-test
+          ./shield-test
+          g++ -std=c++17 -Itests -Ivicehook/sdk/inc tests/integration.cpp -o sdk-test
+          ./sdk-test
+
+  windows:
+    needs: tests
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-launcher
+    steps:
+      - name: Keep source line endings for patching
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          set-safe-directory: true
+      - name: Normalize patch and select compatible source
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+          plugin = Path('story-cheats/StoryCheats.cpp')
+          if plugin.exists() and b'VK_F11' in plugin.read_bytes():
+              print('F11 already installed')
+              raise SystemExit(0)
+          patch = Path('deepsek-update.patch' if plugin.exists() else 'deepsek-original.patch')
+          data = patch.read_bytes().removeprefix(b'\xef\xbb\xbf').replace(b'\r\n', b'\n')
+          def git(*args, **kwargs):
+              return subprocess.run(['git', *args], check=True, **kwargs)
+          def apply():
+              for line in data.splitlines():
+                  if line.startswith(b'--- a/launcher/'):
+                      path = Path(line[6:].decode())
+                      if path.is_file() and not path.is_symlink() and Path.cwd() in path.resolve().parents:
+                          raw = path.read_bytes()
+                          if b'\r\n' in raw:
+                              path.write_bytes(raw.replace(b'\r\n', b'\n'))
+              args = ['apply', '--exclude=README.md', '--exclude=.github/*']
+              check = subprocess.run(['git', *args, '--check', '-'], input=data, capture_output=True)
+              if check.returncode:
+                  print(check.stderr.decode(errors='replace'))
+                  return False
+              git(*args, '-', input=data)
+              return True
+          if not apply():
+              if plugin.exists():
+                  raise SystemExit('Incompatible update patch')
+              base = 'b41937665944205050d39aca516887a53b2796c9'
+              print('::warning::Fork differs from the patch. Building the original VODKA revision '+base)
+              url = os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '.git'
+              git('fetch', '--no-tags', '--depth=1', url, base)
+              git('checkout', '--detach', '--force', base)
+              if not apply():
+                  raise SystemExit('Replace deepsek-original.patch with the original download')
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.21.0
+      - name: Configure ViceHook and StoryCheats
+        run: cmake -S story-cheats -B build-story -G "Visual Studio 17 2022" -A x64
+      - run: cmake --build build-story --config Release --parallel 2
+      - run: cmake --install build-story --config Release --prefix package
+      - working-directory: launcher
+        run: pnpm install --frozen-lockfile
+      - working-directory: launcher
+        run: pnpm test
+      - working-directory: launcher
+        run: pnpm run build
+      - working-directory: launcher/src-tauri
+        run: cargo test --locked --release
+      - working-directory: launcher/src-tauri
+        run: cargo build --locked --release
+      - name: Stage launcher and check files
+        run: |
+          Copy-Item "$env:CARGO_TARGET_DIR\release\larp-launcher.exe" package\vodka-launcher.exe
+          Copy-Item LICENSE,STORY-CHEATS.md package
+          foreach ($file in 'vodka-launcher.exe','mods\ViceHook.dll','mods\StoryCheats.asi') {
+            if ((Get-Item "package\$file" -ErrorAction Stop).Length -eq 0) { throw "Empty file $file" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VODKA-Story-Cheats-Windows-x64
+          path: package/
+          if-no-files-found: error
