@@ -72,12 +72,13 @@ On game version 1.0.2.1, turn on **First-person view** under **F10 → Display �
 
 ### HDR
 
-Turn on HDR in Windows, enable **HDR** in **Settings → Display**, then restart the game. Adjust the four sliders there or under **F10 → Display → Brightness and HDR** while playing. Each slider overrides the game’s HDR menu until you reset it to default.
+Turn on HDR in Windows, enable **HDR** in **Settings → Display**, then restart the game. Adjust the four sliders and **HDR tone mapping** there or under **F10 → Display → Brightness and HDR** while playing. Each slider overrides the game’s HDR menu until you reset it to default.
 
 - **Peak brightness** (`hdr_peak_brightness`) sets the brightest highlights. Match your display's peak brightness. Choose 400 to 2000 nits in steps of 100, or 2500, 3000 or 4000. The game defaults to 1000.
-- **Black level** (`hdr_black_level`) controls shadow depth. Lower values give deeper blacks.
-- **Picture brightness** (`hdr_brightness`) controls overall brightness within the peak limit. Both brightness and black level range from 0 to 100 in steps of 5 and default to 50.
+- **Black level** (`hdr_black_level`) controls shadow depth. Lower values give deeper blacks. With HDR tone mapping on, VODKA applies a fitted copy of the game's response.
+- **Picture brightness** (`hdr_brightness`) controls overall brightness. With HDR tone mapping on, increases that would push highlights past the target roll off near the peak. The peak is a target, not an exact limit on the encoded signal. Both brightness and black level range from 0 to 100 in steps of 5 and default to 50.
 - **HUD brightness** (`hdr_paper_white`) sets the brightness of the HUD, menus and overlays. Choose 80, 100, 120, 150 (default), 180, 203, 250, 300, 400 or 500 nits. Direct `vodka.exe` launches also accept `LARP_HDR_PAPER_WHITE` from 80 to 500. The launcher clears this variable, so use the slider when launching from there.
+- **HDR tone mapping** (`hdr_tone_mapping`) enables the experimental PsychoV35 tone mapper from sov87's hdr-larp for the game's final composite. It applies only with HDR active and with **Vignette** and **Dark screen edges** kept on under **Settings → Graphics → Effects**. It maps to your chosen **Peak brightness**, or Windows' reported display peak when that setting is **Default**; if Windows reports no peak, it uses 1000 nits. The target is clamped to 200–4000 nits. If a composite program can't be replaced, it stays off until the next start and F10 says why. Direct `vodka.exe` launches also accept `LARP_HDR_TONE_MAPPING=on` or `off`; the launcher clears this environment override, so use its switch when launching from there.
 
 If the picture starts dim, change **Picture brightness** under **F10 → Display** and change it back. The game normally gets a one-frame black level adjustment shortly after the world appears to refresh its HDR settings. Set `LARP_HDR_REFRESH=0` to disable this startup workaround for troubleshooting.
 

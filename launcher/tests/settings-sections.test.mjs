@@ -389,6 +389,19 @@ test('the F10 rain override is hidden at default, counted when set, and cleared 
   assert.ok(!changed().includes('rain_fix'))
 })
 
+test('HDR tone mapping follows the HDR sliders and is hidden until HDR is on', () => {
+  const { state } = resetFixture()
+  state.renderFieldByKey = key => key
+  state.hdrSliderFields = ['hdr_brightness']
+  const display = settingsSections(definitions).find(s => s.id === 'display').keys
+  assert.equal(display[display.indexOf('hdr_brightness') + 1], 'hdr_tone_mapping')
+  for (const hdr of ['default', 'off', 'on']) {
+    state.values.hdr = hdr
+    assert.equal(/hdr_tone_mapping/.test(state.fields(['hdr_tone_mapping'])), hdr === 'on', hdr)
+    assert.equal(/hdr_tone_mapping/.test(state.fields(['hdr_tone_mapping'], true)), true, hdr)
+  }
+})
+
 test('a malformed bindings file can be reset after confirmation, preserving the source revision', async () => {
   const { state, calls } = resetFixture()
   state.settingsTab = 'keybinds'

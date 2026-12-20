@@ -254,6 +254,10 @@ options! {
             .slider().when(|v| v("hdr") > 0.0),
         "hdr_paper_white" => row("HUD brightness", "Brightness of the HUD, the menus and these overlays.")
             .slider().when(|v| v("hdr") > 0.0),
+        "hdr_tone_mapping" => row("HDR tone mapping",
+            "Experimental. Maps the picture to your peak brightness with PsychoV35 from sov87's hdr-larp. \
+             Keep Vignette and Dark screen edges on.")
+            .when(|v| v("hdr") > 0.0),
     }
     CAMERA("Camera") {
         "first_person" => row("First-person view",
@@ -612,6 +616,7 @@ mod tests {
             ("hdr_brightness", "hdr", true),
             ("hdr_black_level", "hdr", true),
             ("hdr_paper_white", "hdr", true),
+            ("hdr_tone_mapping", "hdr", true),
             ("first_person_fov", "first_person", true),
             ("motion_blur_limit", "motion_blur", true),
             ("motion_blur_scale", "motion_blur", true),

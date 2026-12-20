@@ -145,6 +145,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
+  hdr_tone_mapping: {
+    label: 'HDR tone mapping',
+    description: 'Experimental PsychoV35 tone mapping for HDR10. Needs Vignette and Dark screen edges on.',
+    tag: 'Beta',
+  },
   perfOverlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
   perf_alerts: { label: 'Performance alerts' },
