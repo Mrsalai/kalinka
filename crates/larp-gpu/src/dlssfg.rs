@@ -38,6 +38,9 @@
 //! and the title's own picture, kept in a texture of ours, are shown at
 //! even steps of the title's frame time by a thread of ours ([`pacer`]).
 //! An early next present waits for the kept picture before reusing its textures.
+//! With `LARP_FG_PACING=adaptive` the swap chain presents from a queue of
+//! its own, the kept picture is copied into its buffer at once, and only its
+//! present waits, for a time taken from the card's clock ([`crate::fgpacing`]).
 //!
 //! Where the title presents more planes than its picture (`crate::planes`:
 //! its interface, of another size), frames are generated from the picture
@@ -1376,6 +1379,13 @@ fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
 struct Presenting {
     owner: Generator,
     swap_chain: IDXGISwapChain3,
+    /// The swap chain's own queue, with `LARP_FG_PACING=adaptive`: our
+    /// copies into its buffers run there ([`crate::host::FlipQueue`]).
+    flip_queue: Option<Arc<crate::host::FlipQueue>>,
+    /// With [`Presenting::flip_queue`]: the card's period, and whether the
+    /// kept picture of [`Presenting::waiting`] is in the swap chain's buffer
+    /// already, waiting only for its present.
+    adaptive: crate::fgpacing::Clock,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
@@ -1419,6 +1429,8 @@ impl Presenting {
         Some(Presenting {
             owner,
             swap_chain: swap_chain.clone(),
+            flip_queue: None,
+            adaptive: crate::fgpacing::Clock::default(),
             window,
             fence,
             sent: 0,
@@ -1487,12 +1499,15 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        self.run_if(host, record, |_| true)
+        self.run_if(host, false, record, |_| true)
     }
 
+    /// [`Presenting::run`] if `submit` still agrees once recorded; `back`:
+    /// the list writes the swap chain's buffer (on its own queue, if it has one).
     fn run_if(
         &mut self,
         host: &Host,
+        back: bool,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
@@ -1545,7 +1560,8 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        let display = if back { self.flip_queue.as_deref() } else { None };
+        if let Err(error) = host.run_own_to(&own.list, &self.fence, next, display) {
             crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1561,7 +1577,16 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool) -> Show {
-        let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
+        if !self.fill(host, shown) {
+            return Show::NotSubmitted;
+        }
+        self.flip(shown, mark_reflex)
+    }
+
+    /// Puts one of our pictures into the swap chain's current buffer, with
+    /// the planes over it. False if no list of ours ran.
+    fn fill(&mut self, host: &Host, shown: Shown) -> bool {
+        let Some(pictures) = self.pictures.clone() else { return false };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1571,13 +1596,15 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return Show::NotSubmitted };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run_if(host, |list| {
+        // On the card's clock the pair's spacing is the card's (`crate::fgpacing`).
+        let card_paced = self.flip_queue.is_some();
+        let ran = self.run_if(host, true, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1609,13 +1636,21 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
+        }, |cadence| {
+            shown == Shown::Kept || (card_paced && cadence.interval.is_some()) || cadence.permit(Instant::now(), false)
+        });
         if !ran {
-            return Show::NotSubmitted;
+            return false;
         }
         if let Some(panel) = panel {
             self.retire(Box::new(panel.submitted()));
         }
+        true
+    }
+
+    /// Presents the swap chain's current buffer, which a list of ours has
+    /// filled with `shown` ([`Presenting::fill`]).
+    fn flip(&mut self, shown: Shown, mark_reflex: bool) -> Show {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
@@ -1649,6 +1684,8 @@ impl Presenting {
     fn reset_cadence(&mut self) {
         self.cut();
         self.cadence = Cadence::default();
+        // (A kept picture already filled is then filled again by whoever shows it.)
+        self.adaptive = crate::fgpacing::Clock::default();
         self.kept_failures = 0;
     }
 
@@ -1662,9 +1699,14 @@ impl Presenting {
     }
 
     fn kept(&mut self, host: &Host, paired: bool) -> bool {
+        // Already in the swap chain's buffer: only its present waited.
+        let filled = paired && self.adaptive.pending();
+        self.adaptive.finish();
         // Paired pictures belong to an earlier frame, whether the pacer
         // delivers them or the title catches up during its next present.
-        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired)) {
+        match deliver_kept(paired, || {
+            if filled { self.flip(Shown::Kept, !paired) } else { self.show(host, Shown::Kept, !paired) }
+        }) {
             Show::Called { entered, hr, .. } => {
                 self.cadence.kept = Some(entered);
                 self.cadence.paired = paired && hr == 0;
@@ -1692,14 +1734,38 @@ impl Presenting {
 
     // Both claimants hold PRESENTING through the deadline and DXGI call.
     fn catch_up(&mut self, host: &Host) -> bool {
-        let Some(due) = self.waiting else { return false };
+        let Some(mut due) = self.kept_due() else { return false };
         self.reap();
+        // On the card's clock the time moves once the card has made the
+        // generated picture: asked again until it is reached.
+        while due > Instant::now() {
+            wait_for_picture(due);
+            due = self.kept_due().unwrap_or(due);
+        }
         self.waiting = None;
-        wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
         tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
         self.kept(host, true);
         true
+    }
+
+    /// When the kept picture that waits is due: at [`Presenting::waiting`],
+    /// or on the card's clock where it is in the swap chain's buffer already
+    /// (polled: the time is known once the card has made the generated
+    /// picture before it, [`crate::fgpacing::Clock::wait`]).
+    fn kept_due(&mut self) -> Option<Instant> {
+        let due = self.waiting?;
+        if !self.adaptive.pending() {
+            return Some(due);
+        }
+        let value = self.observe();
+        let Some(done) = completion(value) else {
+            crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
+                "FSR pacing: device removed, sent {}, observed {value}", self.sent
+            ));
+        };
+        let now = Instant::now();
+        Some(now + self.adaptive.wait(done.0, now).unwrap_or_default())
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1950,7 +2016,8 @@ fn selected((generator, count): (Generator, u32)) -> Option<Generator> {
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
-/// nothing of ours waits to be shown.
+/// nothing of ours waits to be shown. `flip_queue`: the swap chain's own
+/// queue, if it was made on one ([`crate::fgpacing`]).
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -1960,6 +2027,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    flip_queue: Option<&Arc<crate::host::FlipQueue>>,
 ) -> bool {
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
@@ -2008,6 +2076,9 @@ pub(crate) fn present(
         crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
     }
     let Some(p) = presenting.as_mut() else { return false };
+    if p.flip_queue.as_ref().map(Arc::as_ptr) != flip_queue.map(Arc::as_ptr) {
+        p.flip_queue = flip_queue.cloned();
+    }
     let caught_up = p.catch_up(host);
     if !caught_up {
         p.reap();
@@ -2207,7 +2278,11 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     debug_assert_eq!(each, 1);
-    if !p.cadence.permit(Instant::now(), caught_up) {
+    // On the card's clock the title waited for the kept picture's time on
+    // purpose, and the pair is spaced where the card shows it, not by the
+    // times of the presents called here (`crate::fgpacing`).
+    let card_paced = p.flip_queue.is_some();
+    if !card_paced && !p.cadence.permit(Instant::now(), caught_up) {
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
@@ -2226,6 +2301,20 @@ pub(crate) fn present(
     };
     if let Show::Called { returned, .. } = first {
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
+    }
+    if card_paced {
+        // The kept picture goes into the next buffer now, behind the
+        // generated one on the swap chain's queue; only its present waits,
+        // for the card to have made the generated one ([`Presenting::kept_due`]).
+        // Where it cannot be filled now, it is shown at `due` as without.
+        let generated = p.sent;
+        if reset {
+            p.adaptive = crate::fgpacing::Clock::default();
+        }
+        if p.fill(host, Shown::Kept) {
+            let interval = p.cadence.interval.unwrap_or(step);
+            p.adaptive.start(generated, Instant::now(), interval);
+        }
     }
     p.waiting = Some(due);
     // Before the pacer can take the kept picture and find its present failed.
@@ -2823,7 +2912,7 @@ fn pacer(host: &'static Host) {
     crate::host::frame_thread();
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting);
+        let due = presenting.as_mut().and_then(Presenting::kept_due);
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
