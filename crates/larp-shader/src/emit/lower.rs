@@ -8722,6 +8722,65 @@ impl<'a> Lower<'a> {
         mine
     }
 
+    /// Detects the 8bpp local-light shadow atlas unpack in `TL_PS_*` pixel
+    /// shaders: `v_mul[_legacy]_f32(1.0 / 255.0, v_cvt_f32_u32(raw))` where
+    /// `raw` comes from an `image_load` and is also unpacked as 4bpp nibbles
+    /// by a sibling `v_bfe_u32(raw, 4, 4)`. Returns `Some(raw)` so the caller
+    /// can mask out the low 2 temporal-class bits (`(raw >> 2) / 63.0`) while
+    /// keeping `Atlas B`'s `(val6 << 2) | class` layout intact for history.
+    fn local_shadow_atlas_8bpp_raw(&self, inst: &Inst) -> Option<Value> {
+        if self.x.native.stage != HwStage::Ps {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else { return None };
+        if v.src.len() < 2 {
+            return None;
+        }
+        const INV_255: u32 = 0x3b80_8081;
+        let is_inv_255 = |op: &Operand| matches!(*op, Operand::Literal(INV_255));
+        let cvt_reg = if is_inv_255(&v.src[0]) {
+            match v.src[1] {
+                Operand::Vector { reg, .. } => reg,
+                _ => return None,
+            }
+        } else if is_inv_255(&v.src[1]) {
+            match v.src[0] {
+                Operand::Vector { reg, .. } => reg,
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        let cvt_val = inst.read(Reg::V(cvt_reg))?;
+        let def_of = |val: Value| -> Option<&Inst> {
+            let &b = self.def_block.get(&val)?;
+            self.x.p.blocks.get(b)?.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == val))
+        };
+        let cvt = def_of(cvt_val)?;
+        if cvt.name() != "v_cvt_f32_u32" {
+            return None;
+        }
+        let Fields::Valu(cv) = &cvt.fields else { return None };
+        let &Operand::Vector { reg: raw_reg, .. } = cv.src.first()? else { return None };
+        let raw_val = cvt.read(Reg::V(raw_reg))?;
+        let load = def_of(raw_val)?;
+        if !load.name().starts_with("image_load") {
+            return None;
+        }
+        let is_four = |op: &Operand| {
+            matches!(*op, Operand::Literal(4))
+                || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(4))
+        };
+        let has_nibble_bfe = self.x.p.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                i.name() == "v_bfe_u32"
+                    && i.reads.iter().any(|r| r.1 == raw_val)
+                    && matches!(&i.fields, Fields::Valu(bv) if bv.src.len() >= 3 && is_four(&bv.src[1]) && is_four(&bv.src[2]))
+            })
+        });
+        has_nibble_bfe.then_some(raw_val)
+    }
+
     // Submerged volume partition from larp-more-better (GPL-3.0-or-later), #90.
     /// Traces a 3D volume coordinate `v_cvt_u32_f32(v_mul[_legacy]_f32(cols_scalar, uv))` back
     /// to its scalar column-count operand `cols_scalar`.
@@ -13836,6 +13895,18 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
+                if matches!(name, "v_mul_f32" | "v_mul_legacy_f32")
+                    && let Some(raw_val) = self.local_shadow_atlas_8bpp_raw(inst)
+                {
+                    let raw = self.i32_of(raw_val)?;
+                    let k2 = self.s.m.i32(2);
+                    let vis6 = self.s.m.bin(c, Bin::LShr, raw, k2);
+                    let fvis = self.s.m.cast(c, Cast::UiToFp, vis6, self.s.t.f32);
+                    let scale = self.s.m.f32((1.0f32 / 63.0f32).to_bits());
+                    let s = self.s.m.bin(c, Bin::Mul, fvis, scale);
+                    let r = self.s.m.bin(c, Bin::Mul, s, s);
+                    return float(self, r);
+                }
                 if matches!(name, "v_max_f32" | "v_min_f32") && v.clamp && self.same_fsrc(inst, 0, 1) {
                     // Output saturation already handles NaN and both zeros.
                     let a = f(self, 0)?;
