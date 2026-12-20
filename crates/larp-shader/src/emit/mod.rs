@@ -2297,8 +2297,6 @@ mod kills_go_on_tests {
         assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, B));
     }
 
-    /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and
-    /// `all` included, so the translations of that host are the ones it has without the form.
     #[test]
     fn helper_at_entry_reads_unset_as_the_rdna_programs() {
         let listed = super::RDNA_DISCARD_PROGRAMS[2];
@@ -2309,6 +2307,8 @@ mod kills_go_on_tests {
         assert!(super::helper_at_entry_reads(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234));
     }
 
+    /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and
+    /// `all` included, so the translations of that host are the ones it has without the form.
     #[test]
     fn kills_go_on_takes_programs_on_an_amd_host_only() {
         for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {

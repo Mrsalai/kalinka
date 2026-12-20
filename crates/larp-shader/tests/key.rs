@@ -637,6 +637,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/lower.rs", "tls", "LANE_PAIRS", ThreadScope),
     ("emit/lower.rs", "tls", "QUAD_MASK", ThreadScope),
     ("emit/lower.rs", "tls", "KILLS_GO_ON", ThreadScope),
+    ("emit/lower.rs", "tls", "HELPER_AT_ENTRY", ThreadScope),
     ("emit/lower.rs", "tls", "FORCED_WAVE32", ThreadScope),
     (
         "emit/lower.rs",
