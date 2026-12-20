@@ -493,6 +493,12 @@ export const graphicsTabFields: string[] = [
 /** HDR picture sliders, used only while HDR10 is on. The first and last are in nits. */
 export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
+/** Neural rendering's look strengths (live in F10 too). They snap to the runtime's choices. */
+export const neuralSliderFields: string[] = ['neural_intensity', 'neural_local_structure', 'neural_local_tone', 'neural_skin_structure']
+
+/** Every neural rendering look setting, which "Reset look" returns to its default. */
+export const neuralLookFields: string[] = ['neural_style', ...neuralSliderFields, 'neural_auto_mask']
+
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
@@ -583,6 +589,13 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
+  // The same text as their settingCopy descriptions.
+  neural_style: 'Standard, Natural (a softer grade) or Cinematic (a filmic grade). Changes at once, in F10 too.',
+  neural_intensity: 'How strongly the model changes the picture: 0 not at all, 1 its own strength, 2 twice as strong.',
+  neural_local_structure: 'Fine surface detail the model adds: lower is smoother, higher is more detailed.',
+  neural_local_tone: 'Local contrast and light the model adds: 0 adds none, higher values add more.',
+  neural_auto_mask: 'Finds skin and treats it on its own, so faces can keep their own detail.',
+  neural_skin_structure: 'Detail on skin while the skin mask is on: -1 like the rest of the picture, 0 smooth, 1 most detail.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -679,6 +692,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+  ],
+  neural_style: [
+    { value: 'default', label: 'Standard', matches: ['default', 'standard'] },
+    { value: 'natural', label: 'Natural' },
+    { value: 'cinematic', label: 'Cinematic' },
   ],
   neural_rendering_scale: [
     { value: 'default', label: '100%', matches: ['default', '100%'] },

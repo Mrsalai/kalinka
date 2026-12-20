@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { fovSlider, friendlyDescriptions, hdrSliderFields, neuralSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
@@ -31,7 +31,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    settingCopy, friendlyDescriptions, hdrSliderFields, neuralSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -365,6 +365,42 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('Neural Rendering look rows follow Neural Rendering and the skin mask, and their sliders use the runtime choices', () => {
+  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
+  const dim = (saved = {}) => {
+    const app = launcher(rtx, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { runnerChoices: [] } }
+    return key => app.getFieldDimState(key)
+  }
+  for (const key of ['neural_style', 'neural_auto_mask', ...neuralSliderFields]) {
+    assert.equal(dim()(key).disabled, true, key)
+    assert.equal(dim()(key).offHint, 'Turn on {0} first.', key)
+    assert.equal(dim({ neural_rendering: 'on' })(key).disabled, false, key)
+    assert.equal(dim({ neural_rendering: 'on', upscaler: 'off' })(key).disabled, true, key)
+  }
+  for (const [mask, disabled] of [['default', false], ['on', false], ['off', true]]) {
+    const on = dim({ neural_rendering: 'on', neural_auto_mask: mask })
+    assert.equal(on('neural_skin_structure').disabled, disabled, mask)
+    assert.equal(on('neural_local_tone').disabled, false, mask)
+  }
+  assert.deepEqual(segmentedTitleControls.neural_style.map(o => o.value), ['default', 'natural', 'cinematic'])
+  assert.equal(titleSwitchOff.neural_auto_mask, undefined)
+  const app = launcher(rtx, { neural_rendering: 'on' })
+  const choices = ['0', '0.25', '0.5', '0.75', '1.0', '1.25', '1.5', '1.75', '2.0']
+  Object.assign(app, {
+    fovSlider, percentageKeys,
+    t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
+  })
+  app.definitions.set('neural_local_tone', { choices, defaultDetail: '0' })
+  const reset = app.formatSliderReadout('neural_local_tone', 'default')
+  assert.deepEqual([reset.index, reset.text, reset.isDefault, reset.max], [0, 'Auto (0)', true, choices.length])
+  const strong = app.formatSliderReadout('neural_local_tone', '1.5')
+  assert.deepEqual([strong.index, strong.text, strong.isDefault], [7, '1.5', false])
+  app.saveTitleSetting('neural_style', 'cinematic')
+  assert.deepEqual(app.batch, { neural_style: 'cinematic' })
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

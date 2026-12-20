@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { hdrSliderFields } from '../src/controls.ts'
+import { hdrSliderFields, neuralSliderFields } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
@@ -26,7 +26,7 @@ function fixture(nvidia = true) {
   const state = {
     graphicsSummary: () => 'Series S, DLSS Quality, 1920×1080', listSeparator: () => ', ',
     graphicsPresets: () => [{ label: 'Balanced' }], matchesPreset: () => state.preset ?? true,
-    hdrSliderFields, elements, writes, hardware: { arch: 'ada' },
+    hdrSliderFields, neuralSliderFields, elements, writes, hardware: { arch: 'ada' },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },

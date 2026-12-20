@@ -1,7 +1,7 @@
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
-import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
+import { applyGraphicsPreset, resetExperimental, resetNeuralLook, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
@@ -824,6 +824,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'reset-experimental':
       resetExperimental()
+      break
+    case 'reset-neural-look':
+      resetNeuralLook()
       break
     case 'install-dlss-fg':
       await installRuntimeIds(dlssFgStackState().missingIds)

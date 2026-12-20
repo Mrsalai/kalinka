@@ -8,7 +8,7 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
   launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
-  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
+  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, neuralSliderFields, neuralLookFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -96,7 +96,7 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
   const values = { upscaler: 'fsr', upscaler_sharpening: '0.5' }
   const context = {
     config: { launch: {} }, definitions: new Map(),
-    settingValue: key => values[key], hdrSliderFields, renderChoices, t,
+    settingValue: key => values[key], hdrSliderFields, neuralSliderFields, renderChoices, t,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
   for (const nvidia of [false, true]) {
@@ -236,7 +236,7 @@ test('texture controls explain defaults and retain numeric values in every langu
     setLaunchOptionValue(key, value) { launch[key] = value },
     getFieldDimState: () => ({ disabled: false }), isLaunchModified: () => false,
     isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
-    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, decorationResolution, hdrSliderFields,
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, decorationResolution, hdrSliderFields, neuralSliderFields,
     t, esc, tx: (...args) => esc(t(...args)),
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
@@ -287,7 +287,7 @@ test('rendering thread choices save numeric overrides and return to Auto', async
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const config = { launch: { [key]: 0 } }
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields, neuralSliderFields,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
     isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
     saveConfig: async () => {},
@@ -320,7 +320,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields, neuralSliderFields,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, renderSwitch,
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
@@ -405,7 +405,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const state = {
     config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
     isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
-    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, TITLE_CASE: {}, icons: {},
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, neuralSliderFields, TITLE_CASE: {}, icons: {},
     t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
@@ -481,6 +481,21 @@ test('shader progress toggle and drawer messages are translated in all 13 locale
     }
   }
   await setLanguage('en', null)
+})
+
+test('neural rendering look rows, Reset look and the style names are translated in all 13 locales', async () => {
+  const rows = [...neuralLookFields, 'neuralReset']
+  assert.deepEqual(neuralSliderFields.filter(key => !neuralLookFields.includes(key)), [])
+  const copy = rows.flatMap(key => [settingCopy[key].label, settingCopy[key].description])
+  for (const key of neuralLookFields) assert.equal(friendlyDescriptions[key], settingCopy[key].description, key)
+  const styles = segmentedTitleControls.neural_style.map(option => option.label)
+  assert.deepEqual(styles, ['Standard', 'Natural', 'Cinematic'])
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of [...copy, ...styles]) assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+    for (const key of copy) assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+    assert.equal(new Set(styles.map(label => catalog[label])).size, 3, code)
+  }
 })
 
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {

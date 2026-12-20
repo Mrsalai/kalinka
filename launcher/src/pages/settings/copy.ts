@@ -117,6 +117,34 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Neural Rendering resolution',
     description: 'Lower values raise the frame rate, with softer lighting detail.',
   },
+  neural_style: {
+    label: 'Neural Rendering style',
+    description: 'Standard, Natural (a softer grade) or Cinematic (a filmic grade). Changes at once, in F10 too.',
+  },
+  neural_intensity: {
+    label: 'Neural Rendering intensity',
+    description: 'How strongly the model changes the picture: 0 not at all, 1 its own strength, 2 twice as strong.',
+  },
+  neural_local_structure: {
+    label: 'Neural Rendering local structure',
+    description: 'Fine surface detail the model adds: lower is smoother, higher is more detailed.',
+  },
+  neural_local_tone: {
+    label: 'Neural Rendering local tone',
+    description: 'Local contrast and light the model adds: 0 adds none, higher values add more.',
+  },
+  neural_auto_mask: {
+    label: 'Neural Rendering skin mask',
+    description: 'Finds skin and treats it on its own, so faces can keep their own detail.',
+  },
+  neural_skin_structure: {
+    label: 'Neural Rendering skin structure',
+    description: 'Detail on skin while the skin mask is on: -1 like the rest of the picture, 0 smooth, 1 most detail.',
+  },
+  neuralReset: {
+    label: 'Reset look',
+    description: 'Returns the style, the strengths and the skin mask to their defaults.',
+  },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {

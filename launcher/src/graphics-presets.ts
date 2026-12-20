@@ -1,3 +1,4 @@
+import { neuralLookFields } from './controls'
 import { t } from './i18n'
 import { flushSettingWrites, forkDefaultProfile, saveConfig } from './persistence'
 import { dlssFgStackState, isNvidiaGpu, settingValue } from './render'
@@ -236,5 +237,12 @@ export function experimentalOverrides(): string[] {
 export function resetExperimental(): void {
   const settings = Object.fromEntries(experimentalOverrides().map(key => [key, 'default']))
   applyPreset({ launch: {}, settings }, t('Reset'))
+  views.refreshSettingsViewPreservingFocus()
+}
+
+/** Returns every neural rendering look setting the runtime offers to its default, in one write. */
+export function resetNeuralLook(): void {
+  const settings = Object.fromEntries(neuralLookFields.filter(key => state.definitions.has(key)).map(key => [key, 'default']))
+  void applyPresetSettings(settings, t('Reset look'))
   views.refreshSettingsViewPreservingFocus()
 }
