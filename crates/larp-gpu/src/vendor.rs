@@ -180,6 +180,8 @@ pub(crate) struct HostPolicy {
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    /// The least level of the title's anisotropic samplers (`LARP_ANISOTROPY`).
+    pub anisotropy_floor: Option<u32>,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -255,6 +257,7 @@ impl HostPolicy {
             },
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
+            anisotropy_floor: anisotropy_floor_for(amd, setting("LARP_ANISOTROPY").as_deref()),
             bvh_fences: amd,
         }
     }
@@ -326,6 +329,7 @@ impl HostPolicy {
             device = format_args!("{:#06x}", self.device_id),
             driver = driver.as_deref(), quirks = %active.join(","),
             worker_cap = self.pipeline_worker_cap, LARP_AMD_GLASS_PREPASS = self.glass_setting,
+            anisotropy_floor = self.anisotropy_floor,
             kills_go_on = emit::kills_go_on_key().as_deref().unwrap_or("off"),
             shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
@@ -534,6 +538,26 @@ fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
     }
 }
 
+/// `LARP_ANISOTROPY=<2..16>`: the title's anisotropic samplers (2x to 8x on
+/// the console) filter at this level at least, for sharper ground and roads
+/// at flat angles. `0` or `off` keeps the title's levels. Unset or unreadable:
+/// 16 on AMD, the title's levels elsewhere. From SousaTrashBin/larp a46b0a1
+/// (larp-winner b615502) via VGLALALA/vodka-rdna abd7f39.
+fn anisotropy_floor_for(amd: bool, asked: Option<&str>) -> Option<u32> {
+    let default = amd.then_some(16);
+    let Some(asked) = asked.map(|v| v.trim().to_ascii_lowercase()) else {
+        return default;
+    };
+    match asked.trim_end_matches('x') {
+        "0" | "1" | "off" | "false" | "no" => None,
+        level => level
+            .parse()
+            .ok()
+            .filter(|n| (2..=16).contains(n))
+            .or(default),
+    }
+}
+
 fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &'static str) {
     match value.as_deref().map(str::trim) {
         Ok("1") => (Some(true), "1"),
@@ -594,6 +618,28 @@ mod tests {
         assert!(!drop_unbuilt_for(true, Some(" OFF ")));
         assert!(drop_unbuilt_for(false, Some("1")));
         assert!(!drop_unbuilt_for(false, Some("invalid")));
+    }
+
+    #[test]
+    fn anisotropy_floor_defaults_to_16_on_radeon_only() {
+        assert_eq!(anisotropy_floor_for(true, None), Some(16));
+        assert_eq!(anisotropy_floor_for(false, None), None);
+        for amd in [false, true] {
+            for off in ["0", " off ", "OFF", "1", "false", "no", "0x"] {
+                assert_eq!(anisotropy_floor_for(amd, Some(off)), None, "{off}");
+            }
+            assert_eq!(anisotropy_floor_for(amd, Some("8")), Some(8));
+            assert_eq!(anisotropy_floor_for(amd, Some(" 4x ")), Some(4));
+            assert_eq!(anisotropy_floor_for(amd, Some("16X")), Some(16));
+            assert_eq!(anisotropy_floor_for(amd, Some("2")), Some(2));
+            for unreadable in ["", "17", "32", "-4", "on", "max"] {
+                assert_eq!(
+                    anisotropy_floor_for(amd, Some(unreadable)),
+                    amd.then_some(16),
+                    "{unreadable}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -821,6 +867,7 @@ mod tests {
                 assert_eq!(p.tiled_alias_allowed, !wine && !amd);
                 assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
+                assert_eq!(p.anisotropy_floor, amd.then_some(16));
                 assert!(!p.shadow_od);
                 for flag in [
                     p.bvh_fences,
