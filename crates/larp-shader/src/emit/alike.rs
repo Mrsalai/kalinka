@@ -258,6 +258,29 @@ impl Alike {
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
 /// from lane to lane. `None` with an indirect exit.
 pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+    settle(p, st, own_reads, true).map(|(alike, _)| alike)
+}
+
+/// [`find`], and the passes over the program it took.
+///
+/// With `at_once`, a value is struck the moment its rule fails, so whatever is made of it
+/// later in the same pass (the blocks go in reverse postorder: a writer before its readers,
+/// but round a loop) is judged without it. Struck only after the pass, as before (`at_once`
+/// off: what the tests compare against), a chain of values each made of the one before
+/// loses one link a pass, and every pass walks the whole program: about twenty passes for a
+/// typical compute program of the title.
+///
+/// The order of striking does not change what is left. No rule relies on a value not
+/// being alike, on lanes parting at a branch, or on the wave not standing together, so a
+/// rule that fails with more taken as alike fails with less too: a value struck early would
+/// have been struck in a later pass. The passes end the same way, on one that strikes
+/// nothing, with the branches and blocks judged anew at its start.
+fn settle(
+    p: &Program,
+    st: &Structured,
+    own_reads: &[Value],
+    at_once: bool,
+) -> Option<(Alike, usize)> {
     let n = p.blocks.len();
     let regions = super::lower::branch_regions(st, true)?;
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -378,7 +401,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         all: vec![true; n],
         own: own_reads.to_vec(),
     };
+    let mut passes = 0;
     loop {
+        passes += 1;
         // the branches the whole wave takes one way, and where it stands together
         let bool_alike = |a: &Alike, b: Bool, at: usize| {
             st.bools.support(b).iter().all(|atom| match *atom {
@@ -429,6 +454,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                         && block.preds.iter().zip(&phi.args).all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
                     if !ok {
                         struck.push(phi.value);
+                        if at_once {
+                            a.same.remove(&phi.value);
+                        }
                     }
                 }
             }
@@ -448,6 +476,9 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                         };
                         if !ok && a.same.contains(&w) {
                             struck.push(w);
+                            if at_once {
+                                a.same.remove(&w);
+                            }
                         }
                     }
                     continue;
@@ -458,12 +489,15 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                     let ok = if compare { bits } else { numbers };
                     if !ok && a.same.contains(&w) {
                         struck.push(w);
+                        if at_once {
+                            a.same.remove(&w);
+                        }
                     }
                 }
             }
         }
         if struck.is_empty() {
-            return Some(a);
+            return Some((a, passes));
         }
         for v in struck {
             a.same.remove(&v);
@@ -645,4 +679,142 @@ fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
     let insts = &program.blocks[0].insts;
     assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
     assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn program(words: &[u32], wave64: bool, vgprs: u16) -> (Program, Structured) {
+        let code: Vec<_> = words
+            .iter()
+            .copied()
+            .chain([0xBF81_0000]) // s_endpgm
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let program = crate::ir::build(&code, wave64, vgprs).unwrap();
+        let structured = crate::structure::structure(&program).unwrap();
+        (program, structured)
+    }
+
+    /// `count` times: `v1` from the lane's own `v0`, then `links` times `v1` from itself.
+    /// Each value is made of the one before, and none is alike in every lane.
+    fn chains(count: usize, links: usize) -> Vec<u32> {
+        let mut words = Vec::new();
+        for _ in 0..count {
+            words.extend([0xD504_0001, 0x0000_1700]); // v_sub_f32 v1, v0, s11
+            for _ in 0..links {
+                words.extend([0xD504_0001, 0x0000_1701]); // v_sub_f32 v1, v1, s11
+            }
+        }
+        words
+    }
+
+    /// Both ways of striking, which must leave the same values, branches and blocks.
+    fn settled(p: &Program, st: &Structured) -> (Alike, usize, usize) {
+        let (at_once, passes) = settle(p, st, &[], true).unwrap();
+        let (after, passes_before) = settle(p, st, &[], false).unwrap();
+        assert_eq!(at_once.same, after.same);
+        assert_eq!(at_once.together, after.together);
+        assert_eq!(at_once.left_together, after.left_together);
+        assert_eq!(at_once.all, after.all);
+        (at_once, passes, passes_before)
+    }
+
+    #[test]
+    fn a_chain_of_values_is_struck_in_one_pass() {
+        let links = 64;
+        let mut words = chains(1, links);
+        words.extend([0xD504_0002, 0x0000_160F]); // v_sub_f32 v2, s15, s11
+        let (p, st) = program(&words, false, 3);
+        let (alike, passes, passes_before) = settled(&p, &st);
+        // One pass strikes the whole chain and the next finds nothing left to strike.
+        // Struck after each pass, the chain lost one link a pass.
+        assert_eq!(passes, 2);
+        assert_eq!(passes_before, links + 2);
+        let insts = &p.blocks[0].insts;
+        let written = |i: usize, reg| insts[i].writes.iter().find(|w| w.0 == reg).unwrap().1;
+        for i in 0..=links {
+            assert!(!alike.holds(written(i, Reg::V(1)), 0), "link {i}");
+        }
+        // (scalars alone: still alike)
+        assert!(alike.holds(written(links + 1, Reg::V(2)), 0));
+    }
+
+    /// A loop each lane leaves in its own round (`buffer_tests`' rank loop), then values
+    /// made of what it leaves and of scalars alone: branches at which lanes part, blocks
+    /// only some lanes run, joins and a loop's exits all take part.
+    #[test]
+    fn striking_at_once_leaves_what_striking_after_each_pass_left() {
+        let mut words = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // s_and_b64 exec, s[0:1], s[12:13]
+            0xD765_0008,
+            126 | 128 << 9, // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+            0xD766_0008,
+            127 | 264 << 9, // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+            0xD504_0009,
+            264 | 11 << 9, // v_sub_f32 v9, v8, s11
+            0xD504_000A,
+            15 | 11 << 9, // v_sub_f32 v10, s15, s11
+            0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128, // v_cmp_eq_u32 vcc, 0, v8
+            0xBE80_246A, // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C, // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF3, // s_cbranch_scc1 head
+            0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+            0xD504_000B,
+            265 | 11 << 9, // v_sub_f32 v11, v9, s11
+            0xD504_000C,
+            266 | 11 << 9, // v_sub_f32 v12, v10, s11
+            0x7E1A_050B, // v_readfirstlane_b32 s13, v11
+            0x7E18_050C, // v_readfirstlane_b32 s12, v12
+        ];
+        words.extend(chains(3, 5));
+        let (p, st) = program(&words, true, 16);
+        let (alike, passes, passes_before) = settled(&p, &st);
+        assert!(alike.together.iter().any(|&t| !t), "no branch at which lanes part");
+        assert!(alike.all.iter().any(|&a| !a), "no block only some lanes run");
+        assert!(passes <= passes_before, "{passes} > {passes_before}");
+
+        // The existing straight-line case too.
+        let (p, st) = program(
+            &[
+                0xD504_0089, 0x0000_160F, // v_sub_f32 v137, s15, s11
+                0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
+                0x7E18_058A, // v_readfirstlane_b32 s12, v138
+                0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
+                0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
+                0x7E1A_058B, // v_readfirstlane_b32 s13, v139
+            ],
+            false,
+            140,
+        );
+        settled(&p, &st);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_settling_chains() {
+        use std::time::Instant;
+        // One long chain, and the shape of the title's compute programs: tens of thousands
+        // of instructions in chains about twenty values long.
+        for (count, links) in [(1, 2_000), (2_000, 20)] {
+            let (p, st) = program(&chains(count, links), false, 2);
+            let t0 = Instant::now();
+            let (after, passes_before) = settle(&p, &st, &[], false).unwrap();
+            let old_dt = t0.elapsed();
+            let t1 = Instant::now();
+            let (at_once, passes) = settle(&p, &st, &[], true).unwrap();
+            let new_dt = t1.elapsed();
+            assert_eq!(at_once.same, after.same);
+            eprintln!(
+                "alike::settle ({count} x {links}-link chains): {passes_before} passes {:.2} ms -> {passes} passes {:.2} ms, speedup={:.1}x",
+                old_dt.as_secs_f64() * 1e3,
+                new_dt.as_secs_f64() * 1e3,
+                old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+            );
+        }
+    }
 }
