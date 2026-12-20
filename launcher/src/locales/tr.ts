@@ -1,4 +1,12 @@
 export default {
+  "Playtime": "Oyun süresi",
+  "Total time open": "Toplam açık kalma süresi",
+  "Active gameplay (est.)": "Etkin oynama süresi (tahmini)",
+  "Current session": "Geçerli oturum",
+  "Last session": "Son oturum",
+  "{0} open · {1} active": "{0} açık · {1} etkin",
+  "Playtime unavailable": "Oyun süresi kullanılamıyor",
+  "Tracking playtime": "Oyun süresi kaydediliyor",
   "Launcher and core builds differ. Shader preparation may fail.": "Başlatıcı ve çekirdek farklı derlemelerden. Shader hazırlığı başarısız olabilir.",
   "No matching bundled vodka.exe found.": "Pakette eşleşen bir vodka.exe bulunamadı.",
   "Use bundled vodka.exe": "Paketteki vodka.exe dosyasını kullan",

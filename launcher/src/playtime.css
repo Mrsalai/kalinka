@@ -1,0 +1,14 @@
+.playtime-panel {
+  margin: 0 16px 8px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font-size: 13px;
+}
+.pt-heading { display: grid; min-width: 95px; }
+.playtime-panel small, .playtime-panel dt { opacity: .75; font-size: .76rem; }
+.playtime-panel dl { display: flex; flex-wrap: wrap; gap: 8px clamp(12px, 4vw, 46px); margin: 0; }
+.playtime-panel dd { margin: 1px 0 0; font-weight: 750; font-variant-numeric: tabular-nums; }

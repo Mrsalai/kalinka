@@ -12,6 +12,7 @@ mod mods;
 mod pcsetup;
 mod platform;
 mod process;
+mod playtime;
 mod profiles;
 mod quick_play;
 mod runtimes;
@@ -995,6 +996,7 @@ fn main() {
             window_state::event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            playtime::playtime_stats,
             bootstrap,
             finish_close,
             platform::check_setup,

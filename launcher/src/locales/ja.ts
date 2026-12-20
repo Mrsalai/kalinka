@@ -1,6 +1,14 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Playtime": "プレイ時間",
+  "Total time open": "合計起動時間",
+  "Active gameplay (est.)": "実プレイ時間（推定）",
+  "Current session": "現在のセッション",
+  "Last session": "前回のセッション",
+  "{0} open · {1} active": "起動 {0} · 実プレイ {1}",
+  "Playtime unavailable": "プレイ時間を取得できません",
+  "Tracking playtime": "プレイ時間を記録中",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

@@ -355,8 +355,7 @@ pub fn run(
     }));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
-    let code = main
-        .join()
+    let code = larp_hle::playtime::observe(|| main.join())
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.

@@ -1,6 +1,14 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Playtime": "遊玩時間",
+  "Total time open": "總執行時間",
+  "Active gameplay (est.)": "實際遊玩時間（估算）",
+  "Current session": "目前工作階段",
+  "Last session": "上次工作階段",
+  "{0} open · {1} active": "執行 {0} · 遊玩 {1}",
+  "Playtime unavailable": "無法讀取遊玩時間",
+  "Tracking playtime": "正在記錄遊玩時間",
   "Launcher and core builds differ. Shader preparation may fail.": "啟動器與核心的組建版本不同，著色器準備可能失敗。",
   "No matching bundled vodka.exe found.": "找不到相符的隨附 vodka.exe。",
   "Use bundled vodka.exe": "使用隨附的 vodka.exe",

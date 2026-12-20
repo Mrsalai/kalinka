@@ -1,5 +1,13 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Playtime": "Время игры",
+  "Total time open": "Общее время работы",
+  "Active gameplay (est.)": "Активная игра (оценка)",
+  "Current session": "Текущий сеанс",
+  "Last session": "Последний сеанс",
+  "{0} open · {1} active": "{0} работы · {1} активной игры",
+  "Playtime unavailable": "Время игры недоступно",
+  "Tracking playtime": "Идёт учёт времени игры",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

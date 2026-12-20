@@ -65,6 +65,7 @@ import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
 import { connectViews, type Page } from './views'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { playtimePanel } from './playtime'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
@@ -1020,6 +1021,7 @@ function mountShell(): void {
         </div>
       </main>
 
+      ${playtimePanel()}
       ${actionbar()}
       <div class="update-banner" id="update-progress" role="status" hidden></div>
     </div>

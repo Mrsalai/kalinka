@@ -25,6 +25,7 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod playtime;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

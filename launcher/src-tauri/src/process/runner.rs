@@ -372,7 +372,19 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let track = output.status.kind == Kind::Play && !crate::platform::WRAPPED;
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
+        let mut playtime = if track {
+            match crate::playtime::Session::start(&output.app.state::<crate::Launcher>().base) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    output.note(format!("Playtime could not be loaded: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // The Unix wrapper's PID cannot identify a guest crash record.
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
@@ -426,6 +438,9 @@ impl Runner {
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            lines.retain(|line| {
+                !(line.source == "stdout" && playtime.as_mut().is_some_and(|session| session.observe(&line.text)))
+            });
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
@@ -479,6 +494,17 @@ impl Runner {
                     exited_at = Some(Instant::now());
                 }
             }
+            if let Some(session) = &mut playtime
+                && exit.is_none()
+            {
+                let (stats, saved) = session.tick(Instant::now(), false);
+                if let Err(error) = saved {
+                    output.note(format!("Playtime checkpoint failed: {error}"));
+                }
+                if let Some(stats) = stats {
+                    let _ = output.app.emit("playtime", (stats, true));
+                }
+            }
             if lines.is_empty()
                 && exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1))
             {
@@ -487,6 +513,13 @@ impl Runner {
             if disconnected && exit.is_none() {
                 thread::sleep(Duration::from_millis(60));
             }
+        }
+        if let Some(session) = &mut playtime {
+            let (stats, saved) = session.tick(exited_at.unwrap_or_else(Instant::now), true);
+            if let Err(error) = saved {
+                output.note(format!("Playtime could not be saved: {error}"));
+            }
+            let _ = output.app.emit("playtime", (stats, false));
         }
         Ok(RunReport {
             exit: exit.unwrap(),

@@ -68,6 +68,7 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 #[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    "LARP_PLAYTIME_TELEMETRY",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -231,6 +232,10 @@ fn build_for_adapter(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    #[cfg(windows)]
+    if kind == Kind::Play {
+        child.env("LARP_PLAYTIME_TELEMETRY", "1");
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }

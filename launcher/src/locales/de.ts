@@ -1,4 +1,12 @@
 export default {
+  "Playtime": "Spielzeit",
+  "Total time open": "Gesamte Laufzeit",
+  "Active gameplay (est.)": "Aktive Spielzeit (geschätzt)",
+  "Current session": "Aktuelle Sitzung",
+  "Last session": "Letzte Sitzung",
+  "{0} open · {1} active": "{0} Laufzeit · {1} aktiv",
+  "Playtime unavailable": "Spielzeit nicht verfügbar",
+  "Tracking playtime": "Spielzeit wird erfasst",
   "Launcher and core builds differ. Shader preparation may fail.": "Launcher und Core haben unterschiedliche Builds. Die Shader-Vorbereitung kann fehlschlagen.",
   "No matching bundled vodka.exe found.": "Keine passende mitgelieferte vodka.exe gefunden.",
   "Use bundled vodka.exe": "Mitgelieferte vodka.exe verwenden",
