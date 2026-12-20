@@ -19568,4 +19568,173 @@ mod pr3145_tests {
             }
         }
     }
+
+    #[test]
+    fn wave_uniformity_phi_region_cache_handles_escape_backedge_key_and_reset() {
+        // 1. False-arm escape (`can_escape[f]`): divergent branch `mid -> (ok_arm, esc_arm)`
+        // where `ok_arm` stays inside `(join, pred)` and `esc_arm` can escape to `outside`
+        // via a uniform branch. Removing `can_escape[f]` would falsely mark `phi` uniform.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let mid = s.m.new_block();
+            let ok_arm = s.m.new_block();
+            let esc_arm = s.m.new_block();
+            let pred_b = s.m.new_block();
+            let outside = s.m.new_block();
+            let alt = s.m.new_block();
+            let join = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(entry, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let uf0 = s.m.extract(entry, cb, 0);
+            let uf1 = s.m.extract(entry, cb, 1);
+            let uv0 = s.m.cast(entry, Cast::Bitcast, uf0, s.t.i32);
+            let uv1 = s.m.cast(entry, Cast::Bitcast, uf1, s.t.i32);
+            let tid = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+            let u_cond0 = s.m.cmp(entry, pred::EQ, uv0, k0);
+            let u_cond1 = s.m.cmp(entry, pred::EQ, uv1, k0);
+            let div_cond = s.m.cmp(entry, pred::EQ, tid, k0);
+            s.m.terminate(entry, Term::CondBr(u_cond0, mid, alt));
+            s.m.terminate(mid, Term::CondBr(div_cond, ok_arm, esc_arm));
+            s.m.terminate(ok_arm, Term::Br(pred_b));
+            s.m.terminate(esc_arm, Term::CondBr(u_cond1, pred_b, outside));
+            s.m.terminate(outside, Term::Ret);
+            s.m.terminate(pred_b, Term::Br(join));
+            s.m.terminate(alt, Term::Br(join));
+            let phi = s.m.phi(join, s.t.i32);
+            s.m.set_phi(phi, vec![(k1, pred_b), (k2, alt)]);
+            let ptr = s.m.global("out", s.t.i32, 3);
+            s.m.store(join, ptr, phi);
+            s.m.terminate(join, Term::Ret);
+
+            let V::Inst(phi_id) = phi else { unreachable!() };
+            assert!(!s.m.wave_uniformity().uni[phi_id as usize], "false-arm escape must make phi non-uniform");
+        }
+
+        // 2. Loop back-edge (`stop == b`): divergent branch inside loop body jumps back
+        // to loop header `hdr` (`stop == b`), while both `hdr` and `latch` are visited and
+        // neither escapes. Removing `stop == b` would falsely mark the loop phi uniform.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let hdr = s.m.new_block();
+            let mid = s.m.new_block();
+            let latch = s.m.new_block();
+            let exit = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(entry, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let uf0 = s.m.extract(entry, cb, 0);
+            let uv0 = s.m.cast(entry, Cast::Bitcast, uf0, s.t.i32);
+            let tid = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+            let u_cond = s.m.cmp(entry, pred::EQ, uv0, k0);
+            let div_cond = s.m.cmp(entry, pred::EQ, tid, k0);
+            s.m.terminate(entry, Term::Br(hdr));
+            let phi = s.m.phi(hdr, s.t.i32);
+            s.m.set_phi(phi, vec![(k0, entry), (k1, latch)]);
+            s.m.terminate(hdr, Term::Br(mid));
+            s.m.terminate(mid, Term::CondBr(div_cond, latch, hdr));
+            s.m.terminate(latch, Term::CondBr(u_cond, hdr, exit));
+            let ptr = s.m.global("out", s.t.i32, 3);
+            s.m.store(exit, ptr, phi);
+            s.m.terminate(exit, Term::Ret);
+
+            let V::Inst(phi_id) = phi else { unreachable!() };
+            assert!(!s.m.wave_uniformity().uni[phi_id as usize], "divergent branch to loop header must make phi non-uniform");
+        }
+
+        // 3. Cache key distinguishes `(b, pred)` per predecessor: `pred1` has a purely
+        // uniform incoming region, while `pred2` has a divergent escaping branch.
+        // Keying by `(b, 0)` would reuse `pred1`'s empty guards for `pred2`.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let p1 = s.m.new_block();
+            let p2_pre = s.m.new_block();
+            let p2 = s.m.new_block();
+            let early = s.m.new_block();
+            let join = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(entry, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let uf0 = s.m.extract(entry, cb, 0);
+            let uv0 = s.m.cast(entry, Cast::Bitcast, uf0, s.t.i32);
+            let tid = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+            let u_cond = s.m.cmp(entry, pred::EQ, uv0, k0);
+            let div_cond = s.m.cmp(entry, pred::EQ, tid, k0);
+            s.m.terminate(entry, Term::CondBr(u_cond, p1, p2_pre));
+            s.m.terminate(p1, Term::Br(join));
+            s.m.terminate(p2_pre, Term::CondBr(div_cond, p2, early));
+            s.m.terminate(early, Term::Ret);
+            s.m.terminate(p2, Term::Br(join));
+            let phi = s.m.phi(join, s.t.i32);
+            s.m.set_phi(phi, vec![(k1, p1), (k2, p2)]);
+            let ptr = s.m.global("out", s.t.i32, 3);
+            s.m.store(join, ptr, phi);
+            s.m.terminate(join, Term::Ret);
+
+            let V::Inst(phi_id) = phi else { unreachable!() };
+            assert!(!s.m.wave_uniformity().uni[phi_id as usize], "second predecessor divergence must not be masked by first predecessor cache entry");
+        }
+
+        // 4. Scratch `can_escape` reset between cached edge queries: `phi1` (lower id)
+        // marks `r_mid` as escaping its smaller region `(mid, r_pred)`, then `phi2`
+        // queries the enclosing region `(join_all, merge_all)` where `r_mid` reconverges
+        // cleanly. Without resetting `can_escape[r_mid] = false`, `phi2` turns non-uniform.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let split = s.m.new_block();
+            let left = s.m.new_block();
+            let r_mid = s.m.new_block();
+            let r_pred = s.m.new_block();
+            let mid = s.m.new_block();
+            let side = s.m.new_block();
+            let merge_all = s.m.new_block();
+            let alt = s.m.new_block();
+            let join_all = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(entry, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let uf0 = s.m.extract(entry, cb, 0);
+            let uf1 = s.m.extract(entry, cb, 1);
+            let uv0 = s.m.cast(entry, Cast::Bitcast, uf0, s.t.i32);
+            let uv1 = s.m.cast(entry, Cast::Bitcast, uf1, s.t.i32);
+            let tid = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+            let u_cond0 = s.m.cmp(entry, pred::EQ, uv0, k0);
+            let u_cond1 = s.m.cmp(entry, pred::EQ, uv1, k0);
+            let div_cond = s.m.cmp(entry, pred::EQ, tid, k0);
+            s.m.terminate(entry, Term::CondBr(u_cond0, split, alt));
+            s.m.terminate(split, Term::CondBr(div_cond, left, r_mid));
+            s.m.terminate(left, Term::Br(mid));
+            s.m.terminate(r_mid, Term::CondBr(u_cond1, r_pred, side));
+            s.m.terminate(r_pred, Term::Br(mid));
+            // Put `r_pred` first so `phi1` evaluates `(mid, r_pred)` before failing on `split`.
+            let phi1 = s.m.phi(mid, s.t.i32);
+            s.m.set_phi(phi1, vec![(k2, r_pred), (k1, left)]);
+            s.m.terminate(mid, Term::Br(merge_all));
+            s.m.terminate(side, Term::Br(merge_all));
+            s.m.terminate(merge_all, Term::Br(join_all));
+            s.m.terminate(alt, Term::Br(join_all));
+            let phi2 = s.m.phi(join_all, s.t.i32);
+            s.m.set_phi(phi2, vec![(k1, merge_all), (k2, alt)]);
+            let ptr = s.m.global("out", s.t.i32, 3);
+            s.m.store(join_all, ptr, phi2);
+            s.m.terminate(join_all, Term::Ret);
+
+            let facts = s.m.wave_uniformity();
+            let V::Inst(phi1_id) = phi1 else { unreachable!() };
+            let V::Inst(phi2_id) = phi2 else { unreachable!() };
+            assert!(!facts.uni[phi1_id as usize], "inner phi1 sees r_mid escaping to side");
+            assert!(facts.uni[phi2_id as usize], "outer phi2 must stay uniform after resetting scratch can_escape");
+        }
+    }
 }
