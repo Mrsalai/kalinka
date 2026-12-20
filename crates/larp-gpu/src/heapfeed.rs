@@ -63,10 +63,6 @@ use crate::staging::{Made, Piece, Staging, Want};
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
 
-// Most announcements cover a single range. Spill only when the card's
-// own ranges split a write into more than four pieces.
-type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
-
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
 pub(crate) fn direct_wanted() -> bool {
@@ -327,7 +323,7 @@ fn staged_offset(at: u64, len: u64, room: u64, next: u64, bytes: u64) -> Option<
 }
 
 /// Extending into staging padding bypasses push_queued. Protect the new
-/// tail too, since its destination can be in the next 64 KiB stripe.
+/// tail too, since its destination can cross into the next tracking stripe.
 fn extend_staged(
     at: u64,
     len: &mut u64,
@@ -817,8 +813,11 @@ struct Feed {
     block_buf: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
-    /// ([`cards_own`]).
+    /// ([`cards_own`]), plus the matching snapshot and generation so `drain()`
+    /// never acquires `CARDS_OWN` while holding `FEED` / `SUBMIT_COALESCE`.
     cards_own: Vec<(usize, usize)>,
+    cards_own_arc: Option<Arc<Vec<(usize, usize)>>>,
+    cards_own_gen: u64,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -845,6 +844,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    cards_own_arc: None,
+    cards_own_gen: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -911,6 +912,10 @@ fn published_range(range: &[AtomicU64; 2]) -> (usize, usize) {
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// True while `Feed::pending_small` holds buffered fallback writes.
+/// Checked by `written_direct_fast` so gap-bridging flushes never race
+/// parallel lock-striped direct writes.
+static HAS_PENDING_SMALL: AtomicBool = AtomicBool::new(false);
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -1060,6 +1065,7 @@ impl Feed {
         }
         let Some(heap) = &self.heap else {
             self.pending_small.clear();
+            HAS_PENDING_SMALL.store(false, Ordering::Release);
             self.reset_pending_bounds();
             self.scratch.clear();
             return Ok(());
@@ -1107,6 +1113,13 @@ impl Feed {
                 }
             };
             let data = piece.data;
+            if self.direct != 0 {
+                // Mark the entire coalesced block (including any bridged gaps)
+                // PENDING under its stripe locks BEFORE reading title memory,
+                // so any in-flight fast-path writer finishes first and later
+                // fast-path writers see PENDING and fall back to `FEED`.
+                direct::queued(block.start as usize, block.end as usize);
+            }
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
                 // Non-overlapping writes are already sorted by `w.at`: stream
@@ -1139,13 +1152,14 @@ impl Feed {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.push_queued(piece, block.start, block_len as u64);
+            self.push_queued_inner(piece, block.start, block_len as u64, false);
         }
         writes.clear();
         if writes.capacity() > 65536 {
             writes.shrink_to(65536);
         }
         self.pending_small = writes;
+        HAS_PENDING_SMALL.store(false, Ordering::Release);
         self.reset_pending_bounds();
         blocks.clear();
         if blocks.capacity() > 65536 {
@@ -1167,10 +1181,15 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
+        self.push_queued_inner(piece, at, len, true);
+    }
+
+    fn push_queued_inner(&mut self, piece: Piece, at: u64, len: u64, mark_direct: bool) {
         let Piece { buffer, offset, data, arena } = piece;
         // An appended piece may cross into a new stripe. Mark every
-        // piece, even if it won't get its own queue entry.
-        if self.direct != 0 {
+        // piece unless the caller (`flush_pending`) already marked the
+        // full block PENDING before reading title gaps.
+        if mark_direct && self.direct != 0 {
             direct::queued(at as usize, (at + len) as usize);
         }
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
@@ -1212,12 +1231,18 @@ impl Feed {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
+            let at = (from - start) as u64;
+            if self.direct != 0 {
+                // Stamp PENDING under the stripe locks BEFORE snapshotting title
+                // memory so a concurrent fast-path writer cannot interleave a
+                // newer direct write between `append_taken` and `direct::queued`.
+                direct::queued(at as usize, (at + byte_len as u64) as usize);
+            }
             let scratch_off = append_taken(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
-            let at = (from - start) as u64;
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
             self.pending_small.push(SmallWrite {
@@ -1226,6 +1251,7 @@ impl Feed {
                 len: byte_len as u32,
             });
             if self.pending_small.len() == 1 {
+                HAS_PENDING_SMALL.store(true, Ordering::Release);
                 QUEUED.store(true, Ordering::Release);
             }
             return Ok(());
@@ -1277,48 +1303,95 @@ impl Feed {
         Ok(())
     }
 
-    /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
-    /// in place into the card buffer, where [`direct::may`] allows it. The
-    /// decision and the stripes' marks are made in this section of the
-    /// feed's lock, so in order with the copies queued around it (never the
-    /// shard path: announcements travel the feed's lock while in use); the bytes
-    /// themselves are written by the caller once the lock is let go
-    /// (`later`, counted in [`direct::writing`] so a cut waits for them).
-    /// With the check they are written here, through the model. False: not
-    /// taken (always, with the switch off); the caller queues the range.
+    /// `LARP_HEAP_DIRECT` slow-path fallback (called under `FEED` lock):
+    /// flushes any buffered `pending_small`, then tries a stripe-locked
+    /// direct write into the `GPU_UPLOAD` card buffer. Lock order:
+    /// `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS`. Returns a deferred WC
+    /// copy so the caller releases `FEED` before executing `take()` while
+    /// keeping `CARDS_OWN.read()` and `STRIPE_LOCKS` held.
     fn put_direct(
         &mut self,
         start: usize,
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut InPlace,
-    ) -> Result<bool, Want> {
+    ) -> Result<DirectWrite, Want> {
+        self.put_direct_with(start, from, to, made, direct::try_begin_slow)
+    }
+
+    fn put_direct_with(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        try_begin: impl FnOnce(usize, usize) -> Option<(direct::StripeGuards, u64)>,
+    ) -> Result<DirectWrite, Want> {
         if self.direct == 0 {
-            return Ok(false);
+            return Ok(DirectWrite::Queued);
         }
         // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
+        // pending, so `try_begin_slow` below holds the stripe if they overlap).
         self.flush_pending(made)?;
-        if !direct::may(from - start, to - start) {
-            return Ok(false);
-        }
         let dst = (self.direct + (from - start)) as *mut u8;
-        direct::wrote(from - start, to - start);
         // With the check: take into the model first, then the card buffer
         // (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
+            if !direct::may(from - start, to - start) {
+                return Ok(DirectWrite::Queued);
+            }
+            direct::wrote(from - start, to - start);
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
             // heap's range lies in it), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
-            return Ok(true);
+            return Ok(DirectWrite::Done);
         }
-        later.push((from, dst, to - from));
-        Ok(true)
+        let Some((guards, epoch)) = try_begin(from - start, to - start) else {
+            return Ok(DirectWrite::Queued);
+        };
+        Ok(DirectWrite::Deferred(DeferredDirect {
+            from,
+            dst,
+            len: to - from,
+            guards,
+            epoch,
+        }))
     }
+}
+
+/// Executes a deferred slow-path WC copy after `FEED` is released, keeping
+/// `STRIPE_LOCKS` and `CARDS_OWN.read()` held until after `direct::written` so
+/// `cards_own()` cannot flip ownership mid-copy.
+fn finish_deferred_direct(
+    d: DeferredDirect,
+    cards_own_guard: std::sync::RwLockReadGuard<'_, Option<Arc<Vec<(usize, usize)>>>>,
+    copy: impl FnOnce(usize, *mut u8, usize),
+) {
+    copy(d.from, d.dst, d.len);
+    direct::written(d.epoch, 1);
+    drop(d.guards);
+    drop(cards_own_guard);
+}
+
+/// A stripe-locked direct WC copy prepared under `CARDS_OWN.read()` + `FEED`
+/// to execute after `FEED` is dropped. `CARDS_OWN.read()` and `STRIPE_LOCKS`
+/// remain held until after `direct::written`.
+struct DeferredDirect {
+    from: usize,
+    dst: *mut u8,
+    len: usize,
+    guards: direct::StripeGuards,
+    epoch: u64,
+}
+
+enum DirectWrite {
+    Queued,
+    #[cfg(feature = "diagnostics")]
+    Done,
+    Deferred(DeferredDirect),
 }
 
 /// Cache-line-isolated counter for cross-shard copy ordering so hot `SEQ`
@@ -2296,14 +2369,14 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         // has no copy in flight (submission 0) and a real first-use mark.
         if let Some(mapped) = shadow.fed_mapping() {
             feed.direct = mapped as usize;
-            direct::start(end - start);
+            direct::start(end - start, mapped as usize);
             if filled {
                 direct::sent(std::iter::once((0, len)), 0);
                 direct::wrote(0, end - start);
             }
             tracing::info!(
                 mapped_fill = filled,
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
+                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT, 64-way striped parallel fast path)"
             );
         }
         // (Before the range: a caller that finds the range finds the copy.)
@@ -2433,6 +2506,66 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+/// Parallel lock-striped fast path for `LARP_HEAP_DIRECT`: bypasses the
+/// global `FEED` mutex and streams disjoint 64 KiB lock buckets (FrameHeaps
+/// 1-3, TransientPool pages, Material CBs) concurrently from recording/update
+/// threads directly into persistent-mapped `GPU_UPLOAD` VRAM. Falls back
+/// cleanly to the slow `FEED` path on `post_cut`, buffered `pending_small`,
+/// `CopyPending`, `InFlight`, or `LARP_HEAP_CHECK=1`.
+fn written_direct_fast(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
+    let direct_base = direct::base();
+    if direct_base == 0 || HAS_PENDING_SMALL.load(Ordering::Acquire) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    let (from, to) = (address.max(start), end.min(stop));
+    if from >= to {
+        return true;
+    }
+    let mut pieces: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
+    // Hold the shared `CARDS_OWN` read lock across `try_begin_fast` and the WC
+    // memcpy so `cards_own()` cannot flip GPU-owned ranges mid-write. Lock order:
+    // `CARDS_OWN.read()` -> `CUT_GATE.read()` -> `STRIPE_LOCKS` (never acquires
+    // `FEED`; `CARDS_OWN.write()` is a leaf lock that acquires no other lock).
+    let cards_own_guard = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    let skip = cards_own_guard.as_deref().map_or(&[][..], Vec::as_slice);
+    if skip.is_empty() {
+        pieces.push((from, to));
+    } else {
+        pieces.extend(outside(from, to, skip));
+    }
+    if pieces.is_empty() {
+        drop(cards_own_guard);
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from) as u64);
+        return true;
+    }
+    let Some((guards, epoch)) = direct::try_begin_fast(&pieces, start) else {
+        return false;
+    };
+    let mut kept = 0usize;
+    for &(a, b) in &pieces {
+        let dst = (direct_base + (a - start)) as *mut u8;
+        let n = b - a;
+        take(a, dst, n);
+        kept += n;
+    }
+    direct::written(epoch, pieces.len());
+    drop(guards);
+    drop(cards_own_guard);
+    count(2 * event as usize, pieces.len() as u64);
+    count(2 * event as usize + 1, kept as u64);
+    let passed = to - from;
+    if kept < passed {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (passed - kept) as u64);
+    }
+    true
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -2443,9 +2576,14 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
-    // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
-    if stop != 0 && written_sharded(address, end, start, stop, event) {
-        return;
+    if stop != 0 {
+        if direct::in_use() {
+            if written_direct_fast(address, end, start, stop, event) {
+                return;
+            }
+        } else if written_sharded(address, end, start, stop, event) {
+            return;
+        }
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -2453,14 +2591,17 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
-    // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place = InPlace::new();
     loop {
+        // Global lock order: `CARDS_OWN` -> `FEED` -> `SUBMIT_COALESCE` -> `CUT_GATE` -> `STRIPE_LOCKS`.
+        // Keep `CARDS_OWN.read()` across any deferred direct WC copy after `FEED` drops so
+        // `cards_own()` cannot complete an ownership flip in that gap.
+        let cards_own_guard = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
         let mut feed = feed();
         let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
+            drop(cards_own_guard);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
@@ -2469,24 +2610,34 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // A deferred direct WC copy to perform after `feed` is released, plus
+        // the end offset of the covered piece.
+        let mut deferred: Option<(DeferredDirect, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+            let pieces = outside(from, to, skip);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
-                    Ok(direct) => direct,
-                    Err(want) => {
-                        wanted = Some((want, a));
+                match feed.put_direct(start, a, b, &mut made) {
+                    Ok(DirectWrite::Deferred(d)) => {
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        deferred = Some((d, b));
                         break;
                     }
-                };
-                if !direct {
-                    match feed.queue(start, a, b, &mut made) {
+                    #[cfg(feature = "diagnostics")]
+                    Ok(DirectWrite::Done) => {}
+                    Ok(DirectWrite::Queued) => match feed.queue(start, a, b, &mut made) {
                         Ok(()) => {}
                         Err(want) => {
                             wanted = Some((want, a));
                             break;
                         }
+                    },
+                    Err(want) => {
+                        wanted = Some((want, a));
+                        break;
                     }
                 }
                 {
@@ -2501,7 +2652,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             }
             // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+            let covered_end = deferred
+                .as_ref()
+                .map(|(_, b)| *b)
+                .or_else(|| wanted.as_ref().map(|w| w.1))
+                .unwrap_or(to);
+            let passed = covered_end - from;
             if kept < passed {
                 if !refused {
                     count(REFUSED, 1);
@@ -2510,29 +2666,21 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
-        // is still held (P1: concurrent announcements' bytes land in
-        // decision order, never interleaved), the epoch entered under it
-        // too so the cut waits for these bytes.
-        let direct = if in_place.is_empty() {
-            None
-        } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
-        };
         drop(feed);
         held.finish();
-        // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
-        // held but serialized against each other in announcement order.
-        if let Some((order, direct_epoch)) = direct {
-            for &(from, dst, len) in &in_place {
-                take(from, dst, len);
-            }
-            direct::written(direct_epoch, in_place.len());
-            drop(order);
-            in_place.clear();
-        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
+        if let Some((d, next_at)) = deferred {
+            // Execute WC memcpy after releasing `FEED`, while `CARDS_OWN.read()`
+            // and `STRIPE_LOCKS` stay held.
+            finish_deferred_direct(d, cards_own_guard, take);
+            if next_at >= end {
+                return;
+            }
+            at = next_at;
+            continue;
+        }
+        drop(cards_own_guard);
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -2575,26 +2723,41 @@ fn canonical_card_ranges(ranges: &[(usize, usize)]) -> OutsidePieces {
 /// The set of title address ranges `[from, to)` the card alone writes (the
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
-pub fn cards_own(ranges: &[(usize, usize)]) {
+fn cards_own_update(
+    shared_lock: &std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>>,
+    own_gen: &std::sync::atomic::AtomicU64,
+    own_any: &AtomicBool,
+    feed_lock: &Mutex<Feed>,
+    ranges: &[(usize, usize)],
+) {
     let joined = canonical_card_ranges(ranges);
     {
         // Told at every frame flip, mostly unchanged: avoid taking the write
         // lock and `FEED` mutex when the canonicalized ranges match.
-        let shared = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_lock.read().unwrap_or_else(|e| e.into_inner());
         if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
             return;
         }
     }
-    {
-        let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
-            return;
-        }
-        *shared = Some(Arc::new(joined.to_vec()));
-        CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+    let mut shared = shared_lock.write().unwrap_or_else(|e| e.into_inner());
+    if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
+        return;
     }
-    CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
-    feed().cards_own = joined.into_vec();
+    let arc = Arc::new(joined.to_vec());
+    *shared = Some(Arc::clone(&arc));
+    let generation = own_gen.fetch_add(1, Ordering::Release) + 1;
+    own_any.store(!joined.is_empty(), Ordering::Release);
+    // Lock order: `CARDS_OWN` -> `FEED`. Keep `CARDS_OWN.write()` held until
+    // `FEED` reflects the new ownership so no in-flight deferred writer can
+    // observe the flip mid-copy.
+    let mut f = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+    f.cards_own = joined.into_vec();
+    f.cards_own_arc = Some(arc);
+    f.cards_own_gen = generation;
+}
+
+pub fn cards_own(ranges: &[(usize, usize)]) {
+    cards_own_update(&CARDS_OWN, &CARDS_OWN_GEN, &CARDS_OWN_ANY, &FEED, ranges);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3679,6 +3842,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+    if !sc.writes.is_empty() && sc.cards_own_gen != guard.cards_own_gen {
+        sc.cards_own = guard.cards_own_arc.clone();
+        sc.cards_own_gen = guard.cards_own_gen;
+    }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
@@ -3694,11 +3861,6 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     };
     let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
-        let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
-        if sc.cards_own_gen != own_gen {
-            sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
-            sc.cards_own_gen = own_gen;
-        }
         let SubmitCoalescer {
             staging,
             writes,
@@ -4617,6 +4779,107 @@ mod tests {
     }
 
     #[test]
+    fn deferred_slow_path_blocks_cards_own_flip_until_copy_finishes() {
+        use std::sync::{Barrier, RwLock};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+        let shared_lock: RwLock<Option<Arc<Vec<(usize, usize)>>>> = RwLock::new(None);
+        let own_gen = AtomicU64::new(0);
+        let own_any = AtomicBool::new(false);
+        let mut dst = [0u8; 256];
+        let src = [0xA5u8; 256];
+        let start = src.as_ptr() as usize;
+        let end = start + src.len();
+        let feed_lock = Mutex::new(Feed {
+            heap: None,
+            before_fill: 0,
+            direct: dst.as_mut_ptr() as usize,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("deferred test", |_, _| {}),
+            cards_own: Vec::new(),
+            cards_own_arc: None,
+            cards_own_gen: 0,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        });
+
+        let marks = direct::Marks::new(4 * direct::SPAN);
+        marks.sent([(0, (4 * direct::SPAN) as u64)].into_iter(), 0);
+
+        let paused_before_copy = Barrier::new(3);
+        let resume_copy = Barrier::new(2);
+        let seq = AtomicUsize::new(0);
+        let copy_order = AtomicUsize::new(0);
+        let flip_order = AtomicUsize::new(0);
+        let flip_done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let cards_own_guard = shared_lock.read().unwrap_or_else(|e| e.into_inner());
+                let mut feed = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+                let pieces = outside(start, end, skip);
+                assert_eq!(pieces.len(), 1);
+                let mut made = None;
+                let deferred = match feed.put_direct_with(start, start, end, &mut made, |f, t| {
+                    direct::try_begin_slow_on(&marks, f, t, || false)
+                }) {
+                    Ok(DirectWrite::Deferred(d)) => d,
+                    _ => panic!("expected deferred slow-path direct write"),
+                };
+                drop(feed);
+                finish_deferred_direct(deferred, cards_own_guard, |from, out, len| {
+                    // Confirm `FEED` is already dropped when pausing before the copy.
+                    assert!(feed_lock.try_lock().is_ok(), "FEED must be dropped before deferred copy");
+                    paused_before_copy.wait();
+                    resume_copy.wait();
+                    // SAFETY: `from..from+len` is `src` and `out..out+len` is `dst`.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, out, len) };
+                    copy_order.store(seq.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+                });
+            });
+
+            let flipper = s.spawn(|| {
+                paused_before_copy.wait();
+                cards_own_update(&shared_lock, &own_gen, &own_any, &feed_lock, &[(start, end)]);
+                flip_order.store(seq.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+                flip_done.store(true, Ordering::Release);
+            });
+
+            // Wait until writer is paused after dropping `FEED` and flipper is ready.
+            paused_before_copy.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !flip_done.load(Ordering::Acquire),
+                "cards_own() completed ownership flip before deferred slow-path copy finished"
+            );
+            resume_copy.wait();
+            writer.join().unwrap();
+            flipper.join().unwrap();
+        });
+
+        assert!(flip_done.load(Ordering::Acquire));
+        assert!(copy_order.load(Ordering::Acquire) < flip_order.load(Ordering::Acquire));
+        assert_eq!(dst, src);
+
+        // Once the flip completes, a subsequent slow-path attempt skips the claimed range.
+        let cards_own_guard = shared_lock.read().unwrap_or_else(|e| e.into_inner());
+        let feed = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+        assert!(outside(start, end, skip).is_empty());
+    }
+
+    #[test]
     fn card_reads_use_half_open_ranges_and_reject_overflow() {
         let ranges = &[(100, 200), (300, 400)];
         assert!(!touches_card_ranges(220, 16, ranges));
@@ -5470,5 +5733,16 @@ mod tests {
         let mut multi = vec![(10, 1), (30, 3)];
         merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
         assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
+    #[test]
+    fn written_direct_fast_bails_when_base_unset_or_pending_small() {
+        let prev = HAS_PENDING_SMALL.swap(true, Ordering::AcqRel);
+        assert!(!written_direct_fast(0, 64, 0, 1024, Event::WriteBack));
+        HAS_PENDING_SMALL.store(false, Ordering::Release);
+        // With direct::base() == 0, fast path also returns false cleanly.
+        assert_eq!(direct::base(), 0);
+        assert!(!written_direct_fast(0, 64, 0, 1024, Event::WriteBack));
+        HAS_PENDING_SMALL.store(prev, Ordering::Release);
     }
 }
