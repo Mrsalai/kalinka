@@ -29,7 +29,7 @@ function fixture(storage = new Map()) {
     reportSaveFailure(error) { s.error = error },
     setNotice(error) { s.error = error }, updateSetupBadge() {}, settingValue() {}, updateSyncPill() {}, flashSaved() {},
     updateFactsBar() {}, updateQuickGraphics() {}, updateChrome() {}, renderPane() {},
-    runtimeAuto: { changed() {}, settled() {} }, offer: mismatch,
+    runtimeAuto: { changed() {}, settled() {} }, offer: mismatch, async refreshAmdNrStatus() {},
     async open() { s.calls.push('picker'); return s.choice },
     async invoke(command, args) {
       s.calls.push(command)

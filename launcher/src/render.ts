@@ -311,10 +311,15 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.boot?.platform?.runnerChoices?.length !== 0) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
-    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
+    if (vendor(state.hardware) === 'amd') {
+      // RX 7000/9000 run the network after FSR or XeSS (amdNeuralRenderingProblems in runtimePlan.ts).
+      if (!['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')) {
+        return { disabled: true, offHint: t('Needs an AMD Radeon RX 7000 or RX 9000 card.') }
+      }
+      if (!['default', 'fsr', 'xess'].includes(up)) return { disabled: true, offHint: t('Choose FSR, XeSS or Auto as the upscaler.') }
+    } else if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
-    }
-    if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
+    } else if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
     if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
@@ -510,7 +515,9 @@ function renderTitleSettingRow(def: Definition): string {
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
+      : def.key === 'neural_rendering' && ['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')
+        ? 'Experimental AI lighting on RX 7000 and RX 9000, after FSR or XeSS. Uses a lot of performance and VRAM.'
+        : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'

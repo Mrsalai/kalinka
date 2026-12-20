@@ -1459,6 +1459,18 @@ mod tests {
             ),
             ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
             (
+                "dlss/nr/amd.rs",
+                "crate::vendor::policy().vendor == crate::vendor::Vendor::Amd",
+            ),
+            (
+                "dlss/nr/amd.rs",
+                "if vendor != crate::vendor::Vendor::Amd {",
+            ),
+            (
+                "dlss/nr/amd.rs",
+                "if larp_shader::emit::rdna2_device(device) {",
+            ),
+            (
                 "reflex.rs",
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),

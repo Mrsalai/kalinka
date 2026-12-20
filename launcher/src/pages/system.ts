@@ -18,6 +18,7 @@ import {
   tx,
 } from '../render'
 import { state } from '../state'
+import { refreshAmdNrStatus } from '../amd-nr'
 import { updateCoreMismatch } from '../core-pairing'
 import { type Package, type RuntimeStatus, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
 import { esc } from '../ui'
@@ -205,6 +206,8 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       if (next.mismatch || state.coreMismatch) updateCoreMismatch(next.mismatch)
       state.runtimesChecked = true
     }
+    // The model is the player's: no package lists it. Graphics redraws when it is known.
+    void refreshAmdNrStatus(true)
   } catch (error) {
     if (request === state.runtimeRequest && rerender) setNotice(error, true)
   } finally {

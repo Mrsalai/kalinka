@@ -27,7 +27,7 @@ async function open(startupStatus, duringLoad = []) {
     mountShell() {}, startBootSplash() {}, playBrandIntro() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
     renderPane() { mounted = true }, syncWindowMaxState() {}, drawUpdateUi() {},
     refreshReady() {}, refreshSettings() {}, refreshBindings() {}, refreshSetup() {},
-    async detectHardware() {}, resetLiveMetrics() {},
+    async detectHardware() {}, async refreshAmdNrStatus() {}, resetLiveMetrics() {},
     setNotice(text, error, actions) { notices.push({ text, error, actions }) },
     updateChrome() {
       assert.ok(mounted && listeners.has('update-progress'))

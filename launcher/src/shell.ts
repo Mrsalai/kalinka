@@ -4,6 +4,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
+import { confirmAmdNeuralRendering, extractAmdNrModel } from './amd-nr'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
@@ -571,6 +572,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
       if (requiredSetupFailure() || state.process?.active || state.runtimeBusy || state.setupBusy || state.updateInstalling ||
           edit !== state.cacheEdit || revision !== state.updateRevision || !pathsReady(kind, state.pathStates)) return
     }
+    if (kind === 'play' && !await confirmAmdNeuralRendering()) return
     if (kind === 'shaders') setPlayWhenDone(playAfter)
     await invoke<void>('start_process', { config: state.config, kind, changes: {} })
   } catch (error) {
@@ -744,6 +746,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'notice-open-graphics':
       selectSettingsSection('graphics', selectTab)
+      break
+    case 'amd-nr-extract':
+      if (!isBusyProcess() && !state.runtimeBusy) await extractAmdNrModel()
       break
     case 'prepare-play':
       if (!state.ready || isBusyProcess()) return

@@ -20,6 +20,11 @@ const NR_DLL: &str = "nvngx_dlssnr.dll";
 const NR_ARCHIVE_SIZE: u64 = 745_405_590;
 const NR_MAX_MEMBER: u64 = 276_162_560;
 
+/// Neural rendering for Radeon RX 7000/9000: vodka_nr.dll, a C ABI over
+/// DLSSNR-AMD (MIT) built by VGLALALA/vodka-rdna, with the network's machine
+/// code, the model extractor and their licences. No model or NVIDIA file.
+const AMD_NR: &str = "amd-nr";
+
 #[cfg(windows)]
 const NR_ARCHIVE: Source = Source::Archive {
     url: "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip",
@@ -72,6 +77,12 @@ struct Package {
 impl Package {
     fn is_nr(&self) -> bool {
         matches!(self.id, "dlss-nr" | "dlss-nr-compat")
+    }
+
+    /// A package installed whole from its pinned archive: every file under
+    /// this folder of it, the members' hashes checked as well.
+    fn tree(&self) -> Option<&'static str> {
+        (self.id == AMD_NR).then_some("nr/")
     }
 
     fn download_limit(&self) -> u64 {
@@ -197,6 +208,36 @@ const PACKAGES: &[Package] = &[
             NR_DLL,
             "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed",
         )],
+    },
+    // The player makes the model from their own nvngx_dlssnr.dll with the
+    // extractor (`amd_nr.rs`). Its ABI must match the core's (`dlss/nr/amd.rs`).
+    #[cfg(windows)]
+    Package {
+        id: AMD_NR,
+        title: "Neural Rendering for AMD (vodka_nr, ABI 3)",
+        detail: "Experimental",
+        folder: crate::amd_nr::FOLDER,
+        source: Source::Archive {
+            url: "https://github.com/VGLALALA/vodka-rdna/releases/download/v1.5.0-pre.1/vodka-nr-win64.zip",
+            pin: Some("858f34cdb6ec7d95635bd367aa1d4f84d3a98e164cc57b1e725190b1a1c7813b"),
+        },
+        members: &[
+            Member::new(
+                crate::amd_nr::LIBRARY,
+                "nr/vodka_nr.dll",
+                "b5421322859f9b5b414dc16203a74eba3cad9b80a857bcfcb8a6203a0115e19a",
+            ),
+            Member::new(
+                crate::amd_nr::EXTRACTOR,
+                "nr/dlssnr_extract_model.exe",
+                "e7f0278265b4485ee860312fd22ea70207184fa656542ac10cccab2c312ac6be",
+            ),
+            Member::new(
+                "licenses/DLSSNR-AMD.txt",
+                "nr/licenses/DLSSNR-AMD.txt",
+                "729c77c3b5ca38587835df4c18803dcfa1dff7ab5c207e22d88aa333a5703592",
+            ),
+        ],
     },
     Package {
         id: "dlss-int8",
@@ -678,6 +719,73 @@ fn extract<'a>(
         .collect()
 }
 
+/// Files of a [`Package::tree`] package, relative to its folder.
+type StagedTree = Vec<(PathBuf, NamedTempFile)>;
+
+/// Every file under the package's tree folder of the pinned archive, staged
+/// in `parent`. The members are checked against their own pins too, and
+/// each must be there; no path may leave the folder.
+fn extract_tree(
+    mut archive: impl Read + Seek,
+    parent: &Path,
+    package: &Package,
+) -> Result<StagedTree> {
+    let prefix = package.tree().context("Not a whole-archive runtime")?;
+    let Source::Archive { pin: Some(pin), .. } = package.source else {
+        bail!("{} has no pinned archive", package.title);
+    };
+    verify(
+        &hash(&mut archive, package.download_limit())?,
+        pin,
+        "the runtime archive",
+    )?;
+    archive.seek(SeekFrom::Start(0))?;
+    let mut zip = ZipArchive::new(archive).context("Opening the runtime archive")?;
+    let mut staged = Vec::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index)?;
+        let name = entry.name().replace('\\', "/");
+        let Some(relative) = name.strip_prefix(prefix).filter(|_| !entry.is_dir()) else {
+            continue;
+        };
+        let mut clean = PathBuf::new();
+        for part in Path::new(relative).components() {
+            match part {
+                std::path::Component::Normal(part) => clean.push(part),
+                _ => bail!("Unexpected path in the runtime archive: {name}"),
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        let file = match package
+            .members
+            .iter()
+            .find(|member| member.in_archive == name)
+        {
+            Some(member) => stage(&mut entry, parent, member)?,
+            None => {
+                let mut output = NamedTempFile::new_in(parent)?;
+                let bytes = std::io::copy(&mut entry.by_ref().take(MAX_MEMBER + 1), &mut output)?;
+                ensure!(bytes <= MAX_MEMBER, "{name} exceeds the file size limit");
+                output.as_file().sync_all()?;
+                output
+            }
+        };
+        staged.push((clean, file));
+    }
+    for member in package.members {
+        ensure!(
+            staged
+                .iter()
+                .any(|(path, _)| Path::new(member.name) == path),
+            "Finding {} in the runtime archive",
+            member.in_archive
+        );
+    }
+    Ok(staged)
+}
+
 struct InstalledFile {
     destination: PathBuf,
     backup: Option<tempfile::TempPath>,
@@ -742,7 +850,24 @@ fn guarded_commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) 
     commit(dir, staged, batch)
 }
 
+fn guarded_commit_files(
+    dir: &Path,
+    staged: StagedTree,
+    batch: Option<&InstallBatch>,
+) -> Result<()> {
+    let _transaction = crate::updater::begin_file_transaction()?;
+    commit_files(dir, staged, batch)
+}
+
 fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Result<()> {
+    let files = staged
+        .into_iter()
+        .map(|(member, file)| (PathBuf::from(member.name), file))
+        .collect();
+    commit_files(dir, files, batch)
+}
+
+fn commit_files(dir: &Path, staged: StagedTree, batch: Option<&InstallBatch>) -> Result<()> {
     // Check cancellation/deadline once before committing any file so a batch
     // cannot stop midway through a multi-DLL package (e.g. Streamline) and
     // leave a presence marker on disk without its companion DLLs.
@@ -751,8 +876,8 @@ fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Resul
     }
     let automatic = batch.is_some_and(|batch| batch.automatic);
     let mut journal = Vec::with_capacity(staged.len());
-    for (member, file) in staged {
-        let destination = dir.join(member.name);
+    for (name, file) in staged {
+        let destination = dir.join(name);
         if let Err(error) = install_member(&destination, file, automatic, &mut journal) {
             let mut error = error.context(format!("Installing {}", destination.display()));
             for installed in journal.into_iter().rev() {
@@ -847,6 +972,13 @@ fn install_one(
     let (dir, _guard) = prepare_dir(root, package)?;
     let report = |message: &str, bytes, total| progress(app, package, message, bytes, total);
     let missing = batch.automatic.then_some(current.missing.as_slice());
+    if let (Some(_), Source::Archive { url, .. }) = (package.tree(), &package.source) {
+        let file = download(report, client, package, &dir, url, "Downloading…", batch)?;
+        progress(app, package, "Verifying archive files", 0, None);
+        let staged = extract_tree(file, &dir, package)?;
+        progress(app, package, "Installing verified files", 0, None);
+        return guarded_commit_files(&dir, staged, Some(batch));
+    }
     let staged = match package.source {
         Source::Archive { url, .. } => {
             let file = download(
@@ -889,7 +1021,7 @@ fn install_one(
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
     PACKAGES
         .iter()
-        .filter(|p| !p.is_nr() && crate::platform::runtime_allowed(p.id))
+        .filter(|p| !p.is_nr() && p.tree().is_none() && crate::platform::runtime_allowed(p.id))
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBatch) -> Result<()> {
@@ -944,6 +1076,16 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             .to_string_lossy();
         progress(app, package, &format!("Verifying {display}"), 0, None);
         let mut source = File::open(file).with_context(|| format!("Opening {}", file.display()))?;
+        if package.tree().is_some() {
+            let tree = extract_tree(source, &dir, package).with_context(|| {
+                format!(
+                    "{} is not the verified archive for {}",
+                    display, package.title
+                )
+            })?;
+            guarded_commit_files(&dir, tree, None)?;
+            continue;
+        }
         let actual = hash(&mut source, package.download_limit())?;
         source.seek(SeekFrom::Start(0))?;
         if let Some(member) = package
@@ -1182,6 +1324,88 @@ mod tests {
         let installed = status(temp.path(), sdl);
         assert!(installed.missing.is_empty());
         assert!(installed.mismatched.contains(&"sdl3-license.txt"));
+    }
+
+    #[test]
+    fn a_whole_archive_package_installs_only_its_folder_after_every_pin() {
+        let zip_of = |entries: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, data) in entries {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let pinned = |archive: &[u8]| -> &'static str {
+            Box::leak(hash(archive, MAX_DOWNLOAD).unwrap().into_boxed_str())
+        };
+        const TREE_MEMBERS: &[Member] = &[Member::new(
+            "missing.dll",
+            "nr/missing.dll",
+            TEST_MEMBERS[1].sha256,
+        )];
+        let package = |pin| Package {
+            id: AMD_NR,
+            title: "fixture",
+            detail: "",
+            folder: "nr",
+            source: Source::Archive {
+                url: "",
+                pin: Some(pin),
+            },
+            members: TREE_MEMBERS,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = &temp.path().join("nr");
+        fs::create_dir(dir).unwrap();
+        let good = zip_of(&[
+            ("nr/missing.dll", b"abc"),
+            ("nr/dlssnr-amd/aco/rdna3/net.spv", b"spv"),
+            ("nr/licenses/", b""),
+            ("vodka.exe", b"outside the folder"),
+        ]);
+        let staged =
+            extract_tree(std::io::Cursor::new(&good), dir, &package(pinned(&good))).unwrap();
+        let names: Vec<_> = staged.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("missing.dll"),
+                Path::new("dlssnr-amd/aco/rdna3/net.spv").to_owned()
+            ]
+        );
+        commit_files(dir, staged, None).unwrap();
+        assert_eq!(
+            fs::read(dir.join("dlssnr-amd/aco/rdna3/net.spv")).unwrap(),
+            b"spv"
+        );
+        assert!(!dir.join("vodka.exe").exists());
+        assert!(status(temp.path(), &package(pinned(&good))).status == State::Verified);
+
+        let error = |archive: &[u8], pin| {
+            extract_tree(std::io::Cursor::new(archive), dir, &package(pin))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            error(&good, pinned(b"other")).contains("SHA-256"),
+            "the archive's pin"
+        );
+        let tampered = zip_of(&[("nr/missing.dll", b"abd")]);
+        assert!(
+            error(&tampered, pinned(&tampered)).contains("missing.dll"),
+            "a member's pin"
+        );
+        let escaping = zip_of(&[("nr/missing.dll", b"abc"), ("nr/../vodka.exe", b"x")]);
+        assert!(error(&escaping, pinned(&escaping)).contains("Unexpected path"));
+        let incomplete = zip_of(&[("nr/dlssnr-amd/net.spv", b"spv")]);
+        assert!(error(&incomplete, pinned(&incomplete)).contains("nr/missing.dll"));
+        assert_eq!(
+            fs::read_dir(dir).unwrap().count(),
+            2,
+            "nothing staged is left behind"
+        );
     }
 
     #[test]

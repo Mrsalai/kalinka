@@ -86,6 +86,7 @@ import {
 import { editProfile, profileEditBlocked, showProfileEditor } from './profiles'
 import { state } from './state'
 import { createRuntimeAuto } from './runtime-auto'
+import { refreshAmdNrStatus } from './amd-nr'
 import {
   type Bootstrap,
   type Hardware,
@@ -619,6 +620,8 @@ async function main(): Promise<void> {
   void refreshSetup()
 
   const hardware = detectHardware().catch(error => setNotice(error, true))
+  // The AMD neural rendering checks need the card as well as the installation.
+  void hardware.then(() => refreshAmdNrStatus(true))
   // runtime_status includes the build comparison. Publish the choice before
   // auto-install can target the old installation (including on a Play request).
   state.runtimeAuto?.start(Promise.all([settings, runtimes, hardware]))

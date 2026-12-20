@@ -46,6 +46,44 @@ export function warnNeuralRendering(neuralRendering: boolean, provider: ReturnTy
   return unlocker || multiplier === '3x' || multiplier === '4x'
 }
 
+// AMD neural rendering (dlss/nr/amd.rs in the core) runs on RX 7000 and RX 9000, after FSR or
+// XeSS. Auto is FSR on AMD. The library comes from the amd-nr package, the model from the player.
+export const AMD_NR_PACKAGE = 'amd-nr'
+
+export function amdNeuralRenderingCard(gpu?: Hardware): boolean {
+  return vendor(gpu) === 'amd' && (gpu?.arch === 'rdna3' || gpu?.arch === 'rdna4')
+}
+
+export function amdNeuralRenderingUpscaler(upscaler: string): boolean {
+  return ['default', 'fsr', 'xess'].includes(upscaler)
+}
+
+/** What the model row needs of `amd_nr_status`. */
+export interface AmdNrFiles {
+  library: boolean
+  extractor: boolean
+  model: boolean
+  supportedDlls: string[]
+}
+
+/** Why AMD neural rendering would not run, as catalog keys and their arguments; empty when it would. */
+export function amdNeuralRenderingProblems(gpu: Hardware | undefined, upscaler: string, pkg: Package | undefined,
+  files: AmdNrFiles | undefined): [string, ...string[]][] {
+  const problems: [string, ...string[]][] = []
+  if (!amdNeuralRenderingCard(gpu)) problems.push(['Needs an AMD Radeon RX 7000 or RX 9000 card.'])
+  if (!amdNeuralRenderingUpscaler(upscaler)) problems.push(['Choose FSR, XeSS or Auto as the upscaler.'])
+  if (!pkg || pkg.status === 'Missing' || (files && !files.library)) {
+    problems.push(['Install Neural Rendering for AMD in System → Runtimes.'])
+  } else if (pkg.status === 'Installed') {
+    problems.push(['Neural Rendering for AMD does not match this VODKA version. Install it again in System → Runtimes.'])
+  }
+  if (files && !files.model) {
+    problems.push(['No model yet. Extract it from your own nvngx_dlssnr.dll ({0}). Nothing from NVIDIA is downloaded.',
+      files.supportedDlls.join(', ')])
+  }
+  return problems
+}
+
 interface Selection {
   upscaler: string
   generator: string
