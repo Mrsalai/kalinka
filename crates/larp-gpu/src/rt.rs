@@ -2776,7 +2776,7 @@ impl Lease {
     /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool, compacted: bool) -> Option<Lease> {
         Self::take_with(size, title, compacted, segregate_slabs(), slab_size(tight_vram()), |whole, own| {
-            let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
+            let StructureBuffer { resource, .. } = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
             crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
             Some(resource)
         })
@@ -2987,7 +2987,28 @@ const ASIDE_MOST: usize = 16;
 
 enum Backing {
     Block,
+    /// A block whose bytes nothing on the card touches ([`block_backing`]): where no reserved
+    /// buffer of `crate::sparse` can be made, a reserved one into which nothing is mapped
+    /// (`crate::sparse::unmapped`) before a whole one.
+    Unmapped,
     Slab { own: bool },
+}
+
+/// How a block of the title's structure memory is made. Under `LARP_RT=off` ([`off`]) nothing
+/// on the card reads or writes its bytes: builds, rehydrates and copies record nothing
+/// ([`built`], [`rehydrated`], [`copied`]), and a view of a top level in it is bound as the
+/// empty top level or dropped ([`structure`], [`show`]), which [`in_structure_memory`] decides
+/// by the block's address range alone. The title's programs that walk by address read title
+/// memory through `crate::memory`, never a host buffer. So only the address range is needed.
+fn block_backing(off: bool) -> Backing {
+    if off { Backing::Unmapped } else { Backing::Block }
+}
+
+/// Keep reserved address space distinct from backed allocations in the block counters.
+struct StructureBuffer {
+    resource: ID3D12Resource,
+    sparse: Option<Arc<Sparse>>,
+    whole: bool,
 }
 
 /// A device-local buffer of `size` bytes in the structures' state (`what` it is for, as
@@ -2999,24 +3020,33 @@ enum Backing {
 /// level's view address (`xmem_bvh_tlas_srv_init_q`, which rebases an address inside window
 /// A) is never true. With `Backing::Block`, a reserved buffer ([`Sparse`], chunks of
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
-/// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
-/// met the range.
-fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+/// one can be made, else a whole one; with `Backing::Unmapped` as `Backing::Block`, with an
+/// unmapped reserved buffer before a whole one. `None` when no buffer could be made,
+/// or every one tried met the range.
+fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<StructureBuffer> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
         let sparse = match backing {
-            Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
+            Backing::Block | Backing::Unmapped => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
             Backing::Slab { .. } => None,
         };
-        let made = match sparse {
-            Some(s) => {
+        let bare = match (&sparse, &backing) {
+            (None, Backing::Unmapped) => crate::sparse::unmapped(size, STATE),
+            _ => None,
+        };
+        let made = match (sparse, bare) {
+            (Some(s), _) => {
                 crate::host::note_buffer(what, s.resource(), size);
-                (s.resource().clone(), Some(s))
+                StructureBuffer { resource: s.resource().clone(), sparse: Some(s), whole: false }
             }
-            None => {
+            (None, Some(resource)) => {
+                crate::host::note_buffer(what, &resource, size);
+                StructureBuffer { resource, sparse: None, whole: false }
+            }
+            (None, None) => {
                 let kind = match backing {
-                    Backing::Block => {
+                    Backing::Block | Backing::Unmapped => {
                         crate::sparse::whole(Class::Structures);
                         Some(crate::heaps::Kind::Card)
                     }
@@ -3031,11 +3061,11 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
                     Some(kind) => buffer_in(size, STATE, what, kind)?,
                     None => committed(size, STATE, what)?,
                 };
-                (resource, None)
+                StructureBuffer { resource, sparse: None, whole: true }
             }
         };
         // SAFETY: a live buffer.
-        let (gpu, width) = unsafe { (made.0.GetGPUVirtualAddress(), made.0.GetDesc().Width) };
+        let (gpu, width) = unsafe { (made.resource.GetGPUVirtualAddress(), made.resource.GetDesc().Width) };
         if !crate::pager::meets_window(gpu, width) {
             return Some(made);
         }
@@ -3062,7 +3092,9 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
-    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", Backing::Block) else {
+    let backing = block_backing(off());
+    let Some(StructureBuffer { resource, sparse, whole }) = structure_buffer(size, "ray tracing structure memory", backing)
+    else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -3081,7 +3113,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     crate::host::name(&resource, || format!("host ray tracing: structure memory, {size} bytes"));
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
-    let whole = sparse.is_none().then(|| CountedBytes::new(&WHOLE_BLOCKS, width));
+    let whole = whole.then(|| CountedBytes::new(&WHOLE_BLOCKS, width));
     blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false, whole });
     C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
@@ -3201,6 +3233,13 @@ fn needs_blas_slab(top: bool, range: u64, need: u64) -> bool {
 fn build_write_size(flags: u32, full: u64, standing: Option<u64>, capacity: u64) -> Option<u64> {
     let size = if flags & PERFORM_UPDATE != 0 { standing? } else { full };
     (size <= capacity).then_some(size)
+}
+
+#[cfg(test)]
+#[test]
+fn blocks_try_unmapped_memory_only_with_ray_tracing_off() {
+    assert!(matches!(block_backing(true), Backing::Unmapped));
+    assert!(matches!(block_backing(false), Backing::Block));
 }
 
 #[cfg(test)]
