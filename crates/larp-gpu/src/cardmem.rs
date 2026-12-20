@@ -598,6 +598,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_ram_free_mb,
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
+        // Residual card usage after accounting for pools and free heap space (#3255).
+        unpooled_mb = mb(unpooled(f.used, &a)),
         placed_card_free_mb,
         placed_fixed_tiles_free_mb,
         placed_geometry_tiles_free_mb,
@@ -652,6 +654,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // pressure diagnostics without changing the pressure policy.
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
+}
+
+/// Card use past what the layer's pools and heaps hold.
+fn unpooled(used: u64, a: &crate::hostmem::Account) -> u64 {
+    used.saturating_sub(a.total(crate::hostmem::Place::Card))
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -936,6 +943,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpooled_is_card_use_past_pools_and_free_heap_space() {
+        let mut a = crate::hostmem::Account { pools: Default::default(), free: [0; 2], streamed_free: 0 };
+        let card = crate::hostmem::Place::Card as usize;
+        a.pools[0][card] = 6 << 30;
+        a.pools[1][1 - card] = 3 << 30;
+        a.free[card] = 1 << 30;
+        assert_eq!(unpooled(10 << 30, &a), 3 << 30);
+        assert_eq!(unpooled(5 << 30, &a), 0);
+    }
 
     #[test]
     fn pool_free_space_preserves_all_five_indices_and_saturates() {
