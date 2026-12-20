@@ -383,19 +383,19 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
-    // A text editor may add a UTF-8 signature, but only at byte zero.
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
     const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
     let mut first = true;
     let mut keys = HashSet::new();
-    let mut buf = Vec::with_capacity(MAX_LINE + BOM.len());
+    let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
         let at_start = std::mem::take(&mut first);
-        let limit = if at_start { MAX_LINE + BOM.len() } else { MAX_LINE };
-        match (&mut reader).take(limit as u64).read_until(b'\n', &mut buf) {
+        match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(n) if n == limit => {
+            Ok(MAX_LINE) => {
                 if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
                     break;
                 }
@@ -1257,6 +1257,17 @@ mod tests {
         for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
             let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
             assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
         }
     }
 
