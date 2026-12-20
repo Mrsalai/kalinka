@@ -303,8 +303,11 @@ options! {
     SHADOWS("Shadows and ray tracing") {
         "directional_shadow_quality" => row("Sun shadows", "Quality of the sun's shadows."),
         "local_shadow_quality" => row("Local light shadows", "Quality of shadows cast by nearby lights."),
-        "rt_directional_shadows" => row("Ray-traced sun shadows", "Quality of ray-traced shadows cast by the sun."),
-        "rt_local_shadows" => row("Ray-traced local shadows", "Quality of ray-traced shadows cast by nearby lights."),
+        "rt_directional_shadows" => row("Ray-traced sun shadows",
+            "Quality of ray-traced shadows cast by the sun. Kept at Low by default: above it, hair glows in sunlight."),
+        "rt_local_shadows" => row("Ray-traced local shadows",
+            "Quality of ray-traced shadows cast by nearby lights. Kept at or below the game's own setting by \
+             default: above it, nearby lights cast blocky tiles."),
         "rt_lod_light_shadows" => row("Ray-traced distant lights",
             "Uses ray tracing for shadows cast by distant lights."),
         "rt_dynamic_shadows" => row("Ray-traced moving shadows", "Uses ray tracing for shadows of moving objects."),
@@ -330,7 +333,8 @@ options! {
         "volumetrics_raymarch_resolution_unclamped" => row("Uncapped fog resolution",
             "Removes the resolution limit when tracing light through fog and similar effects."),
         "alpha_transmission" => row("Light through thin surfaces",
-            "Quality of light passing through leaves, cloth and other thin surfaces."),
+            "Quality of light passing through leaves, cloth and other thin surfaces. Kept at or below the game's \
+             own setting by default: above it, faces fill with colored noise."),
         "subsurface_scatter_quality" => row("Light under the skin",
             "Quality of light scattered just below surfaces such as skin."),
         "lens_flares_screen_res_div_exponent" => row("Lens flare resolution",
@@ -394,13 +398,17 @@ options! {
             "Resolution of decoration textures as a fraction of their full size.").reverse(),
         "small_cull_threshold" => row("Small object cutoff",
             "Objects smaller than this are hidden, so lower values keep more objects visible.").reverse(),
-        "imposter_quality" => row("Distant stand-ins", "Quality of the flat images that stand in for distant objects."),
+        "imposter_quality" => row("Distant stand-ins",
+            "Quality of the flat images that stand in for distant objects. Kept at or below the game's own \
+             setting by default: above it, trees vanish."),
         "sharpen_intensity" => row("Engine sharpening",
             "No part of the game is known to read this extra sharpening strength.").slider(),
     }
     WORLD("World, vehicles and people") {
         "particle_quality" => row("Particles", "Quality of particles such as smoke, sparks and dust."),
-        "tree_quality" => row("Trees", "Quality of the trees in the scene."),
+        "tree_quality" => row("Trees",
+            "Quality of the trees in the scene. Kept at or below the game's own setting by default: above it, \
+             trees vanish."),
         "vehicle_hd_count" => row("High-detail vehicles",
             "How many vehicles can appear in high detail at once.").slider(),
         "vehicle_lod_bias" => row("Vehicle detail bias", "Adjusts the level of detail the game chooses for vehicles."),
@@ -414,7 +422,8 @@ options! {
         "hair_simulation_quality" => row("Hair movement", "Quality of the hair simulation."),
         "fur_display_quality" => row("Fur", "Quality of the fur the game draws."),
         "tree_tessellation_enabled" => row("Extra tree geometry",
-            "Divides tree surfaces into smaller shapes for finer detail."),
+            "Divides tree surfaces into smaller shapes for finer detail. Off unless you turn it on: it can make trees \
+             flicker and adds heavy GPU load."),
         "tessellation" => row("Surface detail", "How finely the game divides surfaces into smaller shapes."),
         "pom_quality" => row("Surface depth", "Quality of the depth effect that makes flat textures look uneven."),
         "decal_quality" => row("Decals", "Quality of markings applied to surfaces."),

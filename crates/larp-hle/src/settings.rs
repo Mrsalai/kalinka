@@ -27,6 +27,7 @@
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
 mod file;
+mod held;
 mod menu;
 mod panels;
 
@@ -1030,11 +1031,27 @@ pub unsafe fn applying(block: *mut u8) {
                 {
                     o.title = Some(was);
                 }
+                // A retail value that breaks the picture is held (`held`).
+                if let Some(v) = held::value(o.def.key, None, o.title)
+                    && v != was
+                {
+                    // SAFETY: as above, and writable (the caller).
+                    unsafe { put(block, o.def.target, v) };
+                    if first {
+                        ours.push(format!(
+                            "{} {} (held; the title's {})",
+                            o.def.key,
+                            o.number(v),
+                            o.number(was)
+                        ));
+                    }
+                }
             }
             Some(v) => {
                 if first {
                     o.title = Some(was);
                 }
+                let v = held::value(o.def.key, Some(v), o.title).unwrap_or(v);
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 if first {
