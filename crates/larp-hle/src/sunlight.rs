@@ -24,8 +24,10 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// The name table held something else than the variables looked for.
 static UNKNOWN: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU32 = AtomicU32::new(0);
-/// Addresses of the variables; 0 until the game's table has named them.
-static VARIABLES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+/// The variables' places in the frame's array; [`UNSET`] until the game's table
+/// has named them. Places, not addresses: each call adds them to its own image.
+static VARIABLES: [AtomicUsize; 8] = [const { AtomicUsize::new(UNSET) }; 8];
+const UNSET: usize = usize::MAX;
 
 /// More names than this is no name table (the game has 1,407).
 const MOST_NAMES: u16 = 8192;
@@ -89,7 +91,8 @@ fn places(names: &[[u32; 2]], wanted: [u32; 8]) -> Option<[usize; 8]> {
     Some(found)
 }
 
-/// The variables, looked up once in the game's table.
+/// The variables of the image at `base`, their places looked up once in the
+/// game's table.
 ///
 /// # Safety
 /// As [`after_update`].
@@ -97,7 +100,7 @@ unsafe fn variables(base: usize, at: &Sunlight) -> Option<[&'static AtomicU32; 8
     if UNKNOWN.load(Ordering::Relaxed) {
         return None;
     }
-    if VARIABLES[7].load(Ordering::Acquire) == 0 {
+    if VARIABLES[7].load(Ordering::Acquire) == UNSET {
         // SAFETY: by contract these are the game's table and its count, which
         // it fills before the update first runs.
         let found = unsafe {
@@ -118,12 +121,14 @@ unsafe fn variables(base: usize, at: &Sunlight) -> Option<[&'static AtomicU32; 8
             return None;
         };
         for (slot, index) in VARIABLES.iter().zip(found) {
-            slot.store(base + at.frame + index * 4, Ordering::Release);
+            slot.store(index, Ordering::Release);
         }
     }
     // SAFETY: aligned floats of the game's array, which lives as long as the
     // image and which other threads read a word at a time.
-    Some(VARIABLES.each_ref().map(|slot| unsafe { AtomicU32::from_ptr(slot.load(Ordering::Acquire) as *mut u32) }))
+    Some(VARIABLES.each_ref().map(|slot| unsafe {
+        AtomicU32::from_ptr((base + at.frame + slot.load(Ordering::Acquire) * 4) as *mut u32)
+    }))
 }
 
 fn read(cell: &AtomicU32) -> f32 {
@@ -182,9 +187,29 @@ pub unsafe fn after_update(pass: u32, base: usize, at: &Sunlight) {
     }
 }
 
-/// Held by each test that changes the shared strength.
+/// Held by each test that changes the state above. Dropping it puts the state
+/// back as at startup while the lock is still held, also when the test fails.
 #[cfg(test)]
-static STRENGTH_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct Alone(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+fn alone() -> Alone {
+    static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Alone(IN_USE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+impl Drop for Alone {
+    fn drop(&mut self) {
+        set(None);
+        mark_hooked(false);
+        UNKNOWN.store(false, Ordering::Relaxed);
+        FRAMES.store(0, Ordering::Relaxed);
+        for slot in &VARIABLES {
+            slot.store(UNSET, Ordering::Release);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -223,49 +248,117 @@ mod tests {
         assert_eq!(places(&names[..7], wanted), None);
     }
 
-    #[test]
-    fn both_hooks_write_the_games_array() {
-        #[repr(C)]
-        struct Image {
-            names: *const [u32; 2],
-            count: u16,
-            frame: [f32; 8],
+    /// What the hooks read of the game's image.
+    #[repr(C)]
+    struct Image {
+        names: *const [u32; 2],
+        count: u16,
+        frame: [f32; 8],
+    }
+
+    impl Image {
+        fn new(names: &[[u32; 2]; 8]) -> Self {
+            Image { names: names.as_ptr(), count: 8, frame: START }
         }
-        let _alone = STRENGTH_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        let names: [[u32; 2]; 8] = std::array::from_fn(|i| [i as u32 + 1, i as u32]);
-        let start = [0.89, 0.675, 0.392, 0.2, 0.3, 0.6, 0.62, 0.5];
-        let mut image = Image { names: names.as_ptr(), count: 8, frame: start };
+    }
+
+    const START: [f32; 8] = [0.89, 0.675, 0.392, 0.2, 0.3, 0.6, 0.62, 0.5];
+
+    /// Where [`Image`] has things; its variables are named 1 to 8.
+    fn layout() -> Sunlight {
         let none = larp_game::hooks::Function { rva: 0, entry: &[], rip_relative: &[] };
-        let at = Sunlight {
+        Sunlight {
             layers: none,
             grade: none,
             names: std::mem::offset_of!(Image, names),
             name_count: std::mem::offset_of!(Image, count),
             frame: std::mem::offset_of!(Image, frame),
             variables: std::array::from_fn(|i| i as u32 + 1),
-        };
-        let image = &raw mut image;
-        // SAFETY: the image above, laid out as `at` says.
-        let run = |percent| unsafe {
+        }
+    }
+
+    /// The array after one frame's update of `image`, filled with `start` before it.
+    ///
+    /// # Safety
+    /// `image` is live, and so are its names.
+    unsafe fn update(image: *mut Image, start: [f32; 8]) -> [f32; 8] {
+        let at = layout();
+        // SAFETY: by contract, laid out as `at` says.
+        unsafe {
             (&raw mut (*image).frame).write_volatile(start);
-            set(percent);
             after_update(0, image as usize, &at);
             assert_eq!((&raw const (*image).frame).read_volatile(), start, "the first pass is not the last");
             before_grade(image as usize, &at);
             after_update(1, image as usize, &at);
             (&raw const (*image).frame).read_volatile()
+        }
+    }
+
+    #[test]
+    fn both_hooks_write_the_games_array() {
+        let _alone = alone();
+        let names: [[u32; 2]; 8] = std::array::from_fn(|i| [i as u32 + 1, i as u32]);
+        let mut image = Image::new(&names);
+        let image = &raw mut image;
+        let run = |percent| {
+            set(percent);
+            // SAFETY: the image and the names above.
+            unsafe { update(image, START) }
         };
         mark_hooked(false);
-        assert_eq!(run(Some(100.0)), start, "one hook of the two changes nothing");
+        assert_eq!(run(Some(100.0)), START, "one hook of the two changes nothing");
         mark_hooked(true);
-        assert_eq!(run(None), start);
+        assert_eq!(run(None), START);
         let half = run(Some(50.0));
         assert_eq!(half[6..], [0.31, 0.25]);
         let full = run(Some(100.0));
         assert_eq!(full[..3], whiter(NOON, 1.0));
-        assert_eq!(full[3..6], start[3..6]);
+        assert_eq!(full[3..6], START[3..6]);
         assert_eq!(full[6..], [0.0, 0.0]);
-        set(None);
-        mark_hooked(false);
+    }
+
+    /// Both images live throughout, so a write to the wrong one is seen.
+    #[test]
+    fn a_second_image_is_written_at_its_own_place() {
+        let names: [[u32; 2]; 8] = std::array::from_fn(|i| [i as u32 + 1, i as u32]);
+        let (mut first, mut second) = (Image::new(&names), Image::new(&names));
+        let (first, second) = (&raw mut first, &raw mut second);
+        let frame = |image: *mut Image| {
+            // SAFETY: one of the two images above.
+            unsafe { (&raw const (*image).frame).read_volatile() }
+        };
+        let _alone = alone();
+        mark_hooked(true);
+        set(Some(100.0));
+        // SAFETY: the images and the names above.
+        let changed = unsafe { update(first, START) };
+        assert_ne!(changed, START);
+        // SAFETY: as above.
+        assert_eq!(unsafe { update(second, START) }, changed, "the second image is changed as the first was");
+        assert_eq!(frame(first), changed, "and the first is left alone");
+    }
+
+    /// A test leaves nothing looked up behind for the next one's image.
+    #[test]
+    fn the_next_test_looks_its_variables_up_again() {
+        let names: [[u32; 2]; 8] = std::array::from_fn(|i| [i as u32 + 1, i as u32]);
+        let reversed: [[u32; 2]; 8] = std::array::from_fn(|i| [i as u32 + 1, 7 - i as u32]);
+        let unnamed = [[0, 0]; 8];
+        let full = |names: &[[u32; 2]; 8], start| {
+            let _alone = alone();
+            mark_hooked(true);
+            set(Some(100.0));
+            let mut image = Image::new(names);
+            // SAFETY: the image above; the names outlive the call.
+            let now = unsafe { update(&raw mut image, start) };
+            (now, status().is_empty())
+        };
+        let (mut now, known) = full(&names, START);
+        assert!(known);
+        assert_eq!(full(&unnamed, START), (START, false), "no such names: nothing is written");
+        let mut start = START;
+        start.reverse();
+        now.reverse();
+        assert_eq!(full(&reversed, start), (now, true));
     }
 }
