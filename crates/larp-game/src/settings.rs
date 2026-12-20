@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
+    AntiLag,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -125,6 +127,7 @@ impl Target {
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -154,6 +157,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -703,6 +707,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The Radeon driver starts each game tick as late as the card can take its frame, so input shows sooner. Radeon, Adrenalin 24 or newer.",
+        target: Target::AntiLag,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_ANTI_LAG"),
     },
     Setting {
         key: "frame_warp",
@@ -1318,6 +1332,22 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn anti_lag_is_a_live_switch_on_by_default_beside_reflex() {
+        let def = SETTINGS.iter().find(|s| s.key == "anti_lag").unwrap();
+        assert_eq!(
+            (def.page, def.target, def.when),
+            (Page::Picture, Target::AntiLag, When::Now)
+        );
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.target.layer_default(), Some("on"));
+        assert_eq!(def.env, Some("LARP_ANTI_LAG"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32);
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("anti_lag"), at("reflex") + 1);
     }
 
     #[test]

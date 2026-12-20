@@ -13,7 +13,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Preset', ['preset', 'console']],
     ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
-    ['Input delay', ['reflex', 'frame_warp']],
+    ['Input delay', ['reflex', 'anti_lag', 'frame_warp']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
     ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
     ['Experimental', ['neural_rendering', 'neural_rendering_scale']],

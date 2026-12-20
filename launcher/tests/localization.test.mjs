@@ -438,6 +438,33 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   }
 })
 
+test('AMD Anti-Lag 2 sits with Reflex, lowers input delay and needs a Radeon GPU', async () => {
+  assert.deepEqual(groups.graphics.find(([title]) => title === 'Input delay')[1], ['reflex', 'anti_lag', 'frame_warp'])
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf('reflex') + 1], 'anti_lag')
+  assert.equal(titleSwitchOff.anti_lag, undefined, 'Auto is on, so Auto and Off are not one position')
+  assert.equal(settingCopy.anti_lag.impact.Latency, 3)
+  const { vendor } = await import('../src/runtimePlan.ts')
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getFieldDimState')
+  const context = {
+    config: { launch: {} }, definitions: new Map(), settingValue: () => 'default', hdrSliderFields,
+    friendlyDescriptions, isNvidiaGpu: () => false, vendor, t,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const hint = t(friendlyDescriptions.anti_lag)
+    assert.notEqual(hint, friendlyDescriptions.anti_lag, code)
+    assert.ok(hint.includes('Radeon') && hint.includes('24'), code)
+    for (const [vendorId, disabled] of [[0x1002, false], [0x10de, true], [0x8086, true], [undefined, true]]) {
+      context.hardware = vendorId ? { vendorId } : undefined
+      const dim = context.getFieldDimState('anti_lag')
+      assert.equal(dim.disabled, disabled, code + ' ' + vendorId)
+      if (disabled) assert.equal(dim.offHint, hint, code)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('the shared shell keeps preparation results and cancellation available during setup', () => {
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'launchNotices')
   const state = { tx: esc, icons: {}, updateMenu: () => '' }
