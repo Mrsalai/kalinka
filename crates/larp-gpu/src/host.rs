@@ -14129,13 +14129,6 @@ impl Host {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
         copy_batch.flush(self, this_submission);
-        // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
-        // queued heap copies and object uploads, cut this submission so writes
-        // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
-        // P0: `EXECUTED` must reach this cut on every path past it; fired
-        // after the execute below, with the drop as backstop.
-        let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -14210,6 +14203,18 @@ impl Host {
         } else {
             None
         };
+        // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: cut right before
+        // handing lists to the card so the post-cut fallback window (`CUT >
+        // EXECUTED`, P0 #5707) spans only the execute itself instead of tile
+        // mapping, card_before, pending closes, and cross-queue flight scans.
+        // Any stripe or object already taken by `heap_send`/`small_send` carries
+        // `copy == this_submission > finished`, so concurrent writes to it still
+        // queue for `this_submission + 1`, while clean stripes finish their
+        // in-place copy before `wait_written` returns ahead of `send_groups`.
+        crate::heapfeed::cut(this_submission);
+        // P0: `EXECUTED` must reach this cut on every path past it; fired
+        // after the execute below, with the drop as backstop.
+        let mut cut_executed = CutExecuted::executed(this_submission);
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let mut split_prelude = false;
