@@ -257,8 +257,8 @@ options! {
     }
     CAMERA("Camera") {
         "first_person" => row("First-person view",
-            "Shows your character's view on foot and in vehicles. F7 switches views while you play. \
-             Requires game version 1.0.2.1."),
+            "Shows your character's view on foot and in vehicles. F7 or the camera menu's \
+             first-person prompt switches views while you play. Requires game version 1.0.2.1."),
         "first_person_fov" => row("First-person field of view",
             "How wide the view is, measured horizontally at 16:9. Zoom still works.")
             .slider().when(|v| v("first_person") > 0.0),
