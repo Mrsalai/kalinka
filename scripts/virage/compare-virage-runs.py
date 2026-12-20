@@ -328,14 +328,14 @@ def delta(base, candidate, policy):
     for key in ("p95", "p99", "p999"):
         result[key] = 100 * (candidate[key] - base[key]) / base[key]
     result["fpsDrop"] = 100 * (base["fps"] - candidate["fps"]) / base["fps"]
+    result["descriptor"] = candidate["descriptor"]
+    require(set(policy) == set(result) | {"seconds"} and all(type(x) in (int, float) and x >= 0
+            for x in policy.values()), "invalid budget")
     # Subtracting rounded times or rates can put an exact boundary just over
     # budget (40 ms to 43.2 ms gives 8.000000000000007 percentage points).
     for key in ("p95", "p99", "p999", "fpsDrop"):
         if math.isclose(result[key], policy[key], rel_tol=0, abs_tol=1e-13):
             result[key] = float(policy[key])
-    result["descriptor"] = candidate["descriptor"]
-    require(set(policy) == set(result) | {"seconds"} and all(type(x) in (int, float) and x >= 0
-            for x in policy.values()), "invalid budget")
     return result
 
 
