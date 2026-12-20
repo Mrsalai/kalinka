@@ -120,7 +120,7 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
         Id::VehicleAutoCenter => (
             "Camera auto-center",
             "When the vehicle camera moves back behind you. Auto waits 1.5 seconds after you move the mouse. \
-             Once active, press F8 to switch modes.",
+             Once active, press F8 to switch modes. Default: Auto (1.5 s hold after mouse motion).",
             Stepper {
                 names: &["Off", "Auto", "Original"],
                 default: AutoCenterMode::default() as usize,
