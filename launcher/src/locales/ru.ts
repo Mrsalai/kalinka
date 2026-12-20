@@ -391,6 +391,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "Прежде чем продолжить, ознакомьтесь с лицензией Microsoft Windows SDK.",
   "Runner": "Слой совместимости",
   "Runner paths": "Пути слоя совместимости",
+  "Environment variables": "Переменные окружения",
   "Select an absolute installation path": "Укажите абсолютный путь к папке установки",
   "Select the Wine executable": "Выберите исполняемый файл Wine",
   "Shader compiler installed.": "Компилятор шейдеров установлен.",

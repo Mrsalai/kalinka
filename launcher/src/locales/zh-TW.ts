@@ -396,6 +396,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "繼續前請先閱讀 Microsoft Windows SDK 授權條款。",
   "Runner": "相容層",
   "Runner paths": "相容層路徑",
+  "Environment variables": "環境變數",
   "Select an absolute installation path": "請選擇安裝目錄的絕對路徑",
   "Select the Wine executable": "選擇 Wine 執行檔",
   "Shader compiler installed.": "已安裝著色器編譯器。",

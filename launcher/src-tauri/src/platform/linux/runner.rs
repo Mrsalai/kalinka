@@ -38,6 +38,9 @@ pub(crate) struct Options {
     pub wine_prefix: PathBuf,
     pub fsr: PathBuf,
     pub game_file: PathBuf,
+    /// Additional KEY=VALUE environment variables passed to the Linux runner.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra_env: String,
     /// Effective automatic paths shown to shared UI consumers. Cleared on disk.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub automatic: std::collections::BTreeMap<String, PathBuf>,
@@ -54,6 +57,7 @@ impl Default for Options {
             wine_prefix: Default::default(),
             fsr: Default::default(),
             game_file: Default::default(),
+            extra_env: Default::default(),
             automatic: Default::default(),
             pins: Values::from([("frame_generation".into(), "off".into())]),
         }
@@ -110,12 +114,69 @@ impl Options {
         };
         env.resolved(&path)
     }
+    pub(crate) fn extra_env_vars(&self) -> Result<Vec<(String, String)>> {
+        parse_extra_env(&self.extra_env)
+    }
     pub(crate) fn prefixes(&self, env: &Environment) -> Result<[PathBuf; 2]> {
         Ok([
             self.prefix(env, Runner::Proton)?,
             self.prefix(env, Runner::Wine)?,
         ])
     }
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+pub(crate) fn parse_extra_env(input: &str) -> Result<Vec<(String, String)>> {
+    let mut vars = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut token = String::new();
+        let mut quote: Option<char> = None;
+        while let Some(c) = chars.next() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some('"') if c == '\\' => {
+                    let escaped = chars
+                        .next()
+                        .context("Trailing backslash in environment variables")?;
+                    token.push(escaped);
+                }
+                Some(_) => token.push(c),
+                None if c.is_whitespace() => break,
+                None if c == '\'' || c == '"' => quote = Some(c),
+                None if c == '\\' => {
+                    let escaped = chars
+                        .next()
+                        .context("Trailing backslash in environment variables")?;
+                    token.push(escaped);
+                }
+                None => token.push(c),
+            }
+        }
+        ensure!(quote.is_none(), "Unclosed quote in environment variables");
+        let (key, value) = token
+            .split_once('=')
+            .with_context(|| format!("Invalid environment entry '{token}' (expected KEY=VALUE)"))?;
+        ensure!(
+            is_valid_env_key(key),
+            "Invalid environment variable name '{key}'"
+        );
+        ensure!(
+            !value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n'),
+            "Invalid control character in value for '{key}'"
+        );
+        vars.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(vars)
 }
 
 impl Environment {
@@ -182,6 +243,9 @@ impl LaunchContext {
                 let path = env.expand(path)?;
                 env.0.insert(name.into(), path.into());
             }
+        }
+        for (key, value) in opts.extra_env_vars()? {
+            env.0.insert(key.into(), value.into());
         }
         env.0
             .insert("VODKA_RUNNER".into(), opts.runner.name().into());
@@ -360,5 +424,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_extra_env_handles_pairs_quotes_and_errors() {
+        let parsed = parse_extra_env(
+            r#"PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 VKD3D_CONFIG="nodxr,force_static_cbv" EMPTY= SINGLE='a b'"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("PROTON_ENABLE_WAYLAND".into(), "1".into()),
+                ("PROTON_ENABLE_HDR".into(), "1".into()),
+                ("VKD3D_CONFIG".into(), "nodxr,force_static_cbv".into()),
+                ("EMPTY".into(), "".into()),
+                ("SINGLE".into(), "a b".into()),
+            ]
+        );
+        assert!(parse_extra_env("   \n\t ").unwrap().is_empty());
+        assert!(parse_extra_env("MISSING_EQUALS").is_err());
+        assert!(parse_extra_env("1BAD=value").is_err());
+        assert!(parse_extra_env("FOO=\"unclosed").is_err());
+    }
+
+    #[test]
+    fn launch_forwards_extra_env_without_overriding_managed_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = Config::default();
+        config.paths.game_dir = root.join("game");
+        std::fs::create_dir(&config.paths.game_dir).unwrap();
+        std::fs::write(config.paths.game_dir.join(crate::config::GAME_EXE), b"").unwrap();
+        config.linux.extra_env =
+            "PROTON_ENABLE_WAYLAND=1 MANGOHUD=1 VODKA_RUNNER=wine LARP_FRAME_GENERATION=2x".into();
+        let install = Install {
+            scripts: root.join("linux"),
+            core: root.join("vodka.exe"),
+            shaders: root.join("shader-replace"),
+        };
+        let env = Environment([("HOME".into(), root.as_os_str().to_owned())].into());
+        let ctx = LaunchContext::resolve(&mut config, env, install).unwrap();
+        assert_eq!(ctx.inherited("PROTON_ENABLE_WAYLAND"), Some(OsStr::new("1")));
+        assert_eq!(ctx.inherited("MANGOHUD"), Some(OsStr::new("1")));
+        // Launcher-managed runner selection and explicit pins still take precedence.
+        assert_eq!(ctx.inherited("VODKA_RUNNER"), Some(OsStr::new("proton")));
+        assert_eq!(
+            ctx.inherited("LARP_FRAME_GENERATION"),
+            Some(OsStr::new("off"))
+        );
     }
 }

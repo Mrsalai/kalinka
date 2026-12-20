@@ -395,6 +395,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "계속하기 전에 Microsoft Windows SDK 라이선스를 검토하세요.",
   "Runner": "호환성 계층",
   "Runner paths": "호환성 계층 경로",
+  "Environment variables": "환경 변수",
   "Select an absolute installation path": "설치 폴더의 절대 경로를 지정하세요",
   "Select the Wine executable": "Wine 실행 파일 선택",
   "Shader compiler installed.": "셰이더 컴파일러를 설치했습니다.",

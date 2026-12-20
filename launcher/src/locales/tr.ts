@@ -395,6 +395,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "Devam etmeden önce Microsoft Windows SDK lisansını inceleyin.",
   "Runner": "Uyumluluk katmanı",
   "Runner paths": "Uyumluluk katmanı yolları",
+  "Environment variables": "Ortam değişkenleri",
   "Select an absolute installation path": "Mutlak bir kurulum yolu seçin",
   "Select the Wine executable": "Wine'ın çalıştırılabilir dosyasını seçin",
   "Shader compiler installed.": "Shader derleyicisi yüklendi.",

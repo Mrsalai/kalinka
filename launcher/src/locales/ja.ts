@@ -391,6 +391,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "続行する前に Microsoft Windows SDK のライセンスを確認してください。",
   "Runner": "互換レイヤー",
   "Runner paths": "互換レイヤーのパス",
+  "Environment variables": "環境変数",
   "Select an absolute installation path": "インストール先の絶対パスを選択してください",
   "Select the Wine executable": "Wine の実行ファイルを選択",
   "Shader compiler installed.": "シェーダーコンパイラーをインストールしました。",

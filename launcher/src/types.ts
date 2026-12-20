@@ -87,6 +87,7 @@ export interface LinuxOptions {
   winePrefix: string
   fsr: string
   gameFile: string
+  extraEnv?: string
   automatic?: Partial<Record<'gameDir' | 'dataDir' | 'cacheDir', string>>
   pins: Partial<Record<'frame_rate' | 'display_mode' | 'upscaler' | 'upscaler_mode' | 'frame_generation', string>>
 }
