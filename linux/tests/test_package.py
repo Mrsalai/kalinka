@@ -198,3 +198,26 @@ class PackageTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
                 src.unlink()
                 outside.rename(src)
+
+    def test_rejects_output_overwriting_native_launcher(self):
+        original = self.launcher.read_bytes()
+        self.output = self.launcher
+        self.package(success=False)
+        self.assertEqual(self.launcher.read_bytes(), original)
+
+    def test_rejects_output_inside_portable_directory(self):
+        self.output = self.portable / "vodka-linux.tar.gz"
+        self.package(success=False)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_empty_required_file_and_preserves_previous_archive(self):
+        self.output.write_bytes(b"previous")
+        target = self.portable / "linux/run.sh"
+        original = target.read_bytes()
+        try:
+            target.write_bytes(b"")
+            self.package(success=False)
+            self.assertEqual(self.output.read_bytes(), b"previous")
+        finally:
+            target.write_bytes(original)
+
