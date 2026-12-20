@@ -171,6 +171,7 @@ fn large_buffer_bytes() -> u64 {
     })
 }
 /// The units of a large buffer pieces may take.
+#[cfg(test)]
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
 pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
@@ -380,6 +381,7 @@ fn is_all_free(free: Option<&BTreeMap<u32, u32>>, total_units: u32) -> bool {
 /// occupy their units until settlement. Placement never needs the sparse lock.
 struct Space {
     free: BTreeMap<u32, u32>,
+    total_units: u32,
     chunk_units: u32,
     chunk_used: Vec<u32>,
     chunk_emptied_ms: Vec<u64>,
@@ -388,8 +390,10 @@ struct Space {
 impl Space {
     fn new_sized(size: u64, chunk: u64) -> Self {
         let count = (size / chunk) as usize;
+        let total_units = units_for(size);
         Self {
-            free: BTreeMap::from([(0, units_for(size))]),
+            free: BTreeMap::from([(0, total_units)]),
+            total_units,
             chunk_units: (chunk / UNIT) as u32,
             chunk_used: vec![0; count],
             chunk_emptied_ms: vec![0; count],
@@ -403,7 +407,7 @@ impl Space {
 
     fn chunk_range(&self, c: usize) -> (u32, u32) {
         let start = c as u32 * self.chunk_units;
-        (start, (start + self.chunk_units).min(UNITS))
+        (start, (start + self.chunk_units).min(self.total_units))
     }
 
     fn chunk_cap(&self, c: usize) -> u32 {
@@ -482,6 +486,10 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Live count of whole-committed (`sparse.is_none()`) large geometry buffers.
+/// Lets `trim_idle()` return immediately without locking when none exist (e.g.
+/// native Windows sparse mode).
+static WHOLE_LARGE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Only publication nests locks, always STATE then PENDING. In particular
 /// a host drain never waits for the piece table to become available.
 static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
@@ -669,7 +677,11 @@ impl State {
         }
         let total_units = if large { units_for(size) } else { 0 };
         let space = large.then(|| Space::new_sized(size, chunk));
+        let is_whole_large = large && sparse.is_none();
         self.buffers.insert(slot, Buffer { resource, slots, size, total_units, space, sparse, empty_since: None });
+        if is_whole_large {
+            WHOLE_LARGE_COUNT.fetch_add(1, Relaxed);
+        }
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -777,24 +789,39 @@ impl State {
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
     /// Releases `slot` from `self.buffers` and clears its address slots and
-    /// staged descriptor views. Caller drops or retires the returned buffer
-    /// outside `STATE`.
-    fn remove_buffer(&mut self, slot: u32) -> Option<Buffer> {
-        let b = self.buffers.remove(&slot)?;
+    /// staged descriptor views only if no external `Arc<Shadow>` or COM
+    /// `ID3D12Resource` reference is still held. Caller drops or retires the
+    /// returned buffer outside `STATE`.
+    fn remove_buffer_if_idle(&mut self, slot: u32) -> Option<Buffer> {
         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        {
+            let b = self.buffers.get(&slot)?;
+            let only_slot_shadows = shadows
+                .get(slot as usize)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|sh| Arc::strong_count(sh) == b.slots as usize);
+            if !only_slot_shadows || crate::host::references(&b.resource) != 2 {
+                return None;
+            }
+        }
+        let b = self.buffers.remove(&slot)?;
+        if b.space.is_some() && b.sparse.is_none() {
+            WHOLE_LARGE_COUNT.fetch_sub(1, Relaxed);
+        }
         for s in slot..slot + b.slots {
             self.taken[s as usize] = false;
             if let Some(e) = shadows.get_mut(s as usize) {
                 *e = None;
             }
         }
+        drop(shadows);
         let start = slot_address(slot);
         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * SLOT);
         Some(b)
     }
 }
 
-/// How many empty whole-committed `256 MiB` geometry buffers to keep as warm
+/// How many empty whole-committed large geometry buffers to keep as warm
 /// spares and how long an empty buffer must sit idle before release.
 fn large_trim_policy(
     figures: Option<crate::cardmem::Figures>,
@@ -833,33 +860,32 @@ fn pick_empty_slots_to_trim(empty_slots: &[(u32, u64)], keep_spares: usize, now:
 /// settled and sat idle for the VRAM-aware grace period. Called once a second
 /// from `host::sweep()`.
 pub(crate) fn trim_idle() {
-    if RANGE[1].load(Relaxed) == 0 {
+    if RANGE[1].load(Relaxed) == 0 || WHOLE_LARGE_COUNT.load(Relaxed) == 0 {
         return;
     }
+    let Ok(mut g) = STATE.try_lock() else { return };
+    let Some(s) = g.as_mut() else { return };
     let now = crate::host::now_ms().max(1);
     let figures = crate::cardmem::figures();
     let pressure = crate::cardmem::pressure_level();
     let (keep_spares, idle_ms) = large_trim_policy(figures, pressure);
 
     let mut retired: Vec<Buffer> = Vec::new();
-    {
-        let mut g = state();
-        let Some(s) = g.as_mut() else { return };
-        s.settle();
-        let mut empty_slots: Vec<(u32, u64)> = Vec::new();
-        for (&slot, b) in &mut s.buffers {
-            if !b.is_empty_whole_large() {
-                continue;
-            }
-            let since = *b.empty_since.get_or_insert(now);
-            empty_slots.push((slot, since));
+    s.settle();
+    let mut empty_slots: Vec<(u32, u64)> = Vec::new();
+    for (&slot, b) in &mut s.buffers {
+        if !b.is_empty_whole_large() {
+            continue;
         }
-        for slot in pick_empty_slots_to_trim(&empty_slots, keep_spares, now, idle_ms) {
-            if let Some(b) = s.remove_buffer(slot) {
-                retired.push(b);
-            }
+        let since = *b.empty_since.get_or_insert(now);
+        empty_slots.push((slot, since));
+    }
+    for slot in pick_empty_slots_to_trim(&empty_slots, keep_spares, now, idle_ms) {
+        if let Some(b) = s.remove_buffer_if_idle(slot) {
+            retired.push(b);
         }
     }
+    drop(g);
     if !retired.is_empty() {
         let retired_bytes: u64 = retired.iter().map(|b| b.size).sum();
         tracing::debug!(
@@ -867,7 +893,9 @@ pub(crate) fn trim_idle() {
             mb = retired_bytes >> 20,
             "pieces: released empty whole-committed geometry buffer(s)"
         );
-        crate::host::retire(retired);
+        for b in retired {
+            crate::host::retire(b.resource);
+        }
     }
 }
 
@@ -954,6 +982,42 @@ mod trim_tests {
         assert_eq!(pick_empty_slots_to_trim(&empty, 0, 20_000, 5_000), vec![8, 5, 2, 0]);
         // Never trims when empty count <= keep_spares.
         assert!(pick_empty_slots_to_trim(&[(0, 0)], 1, 100_000, 1_000).is_empty());
+    }
+
+    #[test]
+    fn space_new_sized_clamps_last_chunk_to_buffer_units_for_pick_place() {
+        let size = 64u64 << 20;
+        let expected_total = units_for(size);
+        for chunk_mib in [1u64, 2, 4] {
+            let chunk = chunk_mib << 20;
+            let mut space = Space::new_sized(size, chunk);
+            let chunks = (size / chunk) as usize;
+            let last = chunks - 1;
+            let (start, end) = space.chunk_range(last);
+            assert_eq!(end, expected_total, "chunk_mib={chunk_mib}");
+            assert_eq!(space.chunk_cap(last), expected_total - start, "chunk_mib={chunk_mib}");
+            let sum_caps: u32 = (0..chunks).map(|c| space.chunk_cap(c)).sum();
+            assert_eq!(sum_caps, expected_total, "chunk_mib={chunk_mib}");
+
+            // Verify the last chunk never reports phantom capacity inside TAIL.
+            if chunk_mib == 1 {
+                assert_eq!(space.chunk_cap(last), 0, "chunk_mib={chunk_mib}");
+            }
+            // Fill the last usable chunk and confirm pick_place respects total_units.
+            let target = if space.chunk_cap(last) > 0 { last } else { last - 1 };
+            let (t_start, t_end) = space.chunk_range(target);
+            let n = (t_end - t_start).min(2);
+            space.take(t_start, n);
+            assert!(space.chunk_used[target] <= space.chunk_cap(target), "chunk_mib={chunk_mib}");
+            let placed = pick_place(std::iter::once((0u32, &space)), 1, 100);
+            assert_eq!(placed, Some((0u32, t_start + n)), "chunk_mib={chunk_mib}");
+            // Filling the rest of the last usable chunk must never spill into TAIL.
+            let rest = (t_end - t_start) - n;
+            space.take(t_start + n, rest);
+            assert_eq!(space.chunk_used[target], space.chunk_cap(target), "chunk_mib={chunk_mib}");
+            let placed_after = pick_place(std::iter::once((0u32, &space)), 1, 100);
+            assert_eq!(placed_after, Some((0u32, 0)), "chunk_mib={chunk_mib}");
+        }
     }
 }
 
