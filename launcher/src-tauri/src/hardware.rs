@@ -62,6 +62,8 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
         .unwrap()
         .choices
         .iter()
+        // Extra ultrawide presets require explicit selection or Ultrawide Auto.
+        .filter(|choice| !matches!(choice.text, "5120x1440" | "3840x1080" | "2560x1080"))
         .filter_map(|choice| {
             let (w, h) = choice.text.split_once('x')?;
             let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);

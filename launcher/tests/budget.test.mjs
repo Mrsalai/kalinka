@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { fitBadges, outputSize } from '../src/controls.ts'
+import { fitBadges, outputSize, resolutionChoices } from '../src/controls.ts'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 
 registerHooks({
@@ -488,6 +488,21 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
       assert.equal(outputSize(console, '3840x2400', hw), '3840x2400')
       assert.deepEqual(evaluateConfigFit(hw, config({ console }), {}), evaluateConfigFit(hw, config({ console, resolution }), {}))
     }
+  }
+})
+
+test('manual ultrawide modes work without changing regular Auto', () => {
+  for (const [displayWidth, displayHeight, ordinary] of [
+    [2560, 1080, '1920x1080'],
+    [3840, 1080, '1920x1080'],
+    [5120, 1440, '3440x1440'],
+  ]) {
+    const display = { displayWidth, displayHeight }
+    const mode = `${displayWidth}x${displayHeight}`
+    assert.ok(resolutionChoices.includes(mode))
+    assert.equal(outputSize('series-x', mode, display, false), mode)
+    assert.equal(outputSize('series-x', 'default', display, false), ordinary)
+    assert.equal(outputSize('series-x', 'default', display, true), mode)
   }
 })
 
