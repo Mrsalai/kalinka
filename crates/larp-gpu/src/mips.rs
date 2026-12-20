@@ -2869,12 +2869,11 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_KEPT_MIPS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .and_then(|mb| mb.checked_shl(20))
-    })
+    *CAP.get_or_init(|| std::env::var("LARP_KEPT_MIPS_MB").ok().and_then(|v| parse_kept_cap(&v)))
+}
+
+fn parse_kept_cap(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
@@ -5195,6 +5194,19 @@ mod kept_limit_tests {
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
         assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn overflowing_mib_caps_use_auto_instead_of_wrapping_to_small_limits() {
+        let max = u64::MAX >> 20;
+        assert_eq!(super::parse_kept_cap("0"), Some(0));
+        assert_eq!(super::parse_kept_cap(" 512 "), Some(512 << 20));
+        assert_eq!(super::parse_kept_cap(&max.to_string()), Some(max << 20));
+        for mib in [max + 1, max + 2, u64::MAX] {
+            let cap = super::parse_kept_cap(&mib.to_string());
+            assert_eq!(cap, None);
+            assert_eq!(kept_limit(12 << 30, cap), 512 << 20);
+        }
     }
 
     #[test]
