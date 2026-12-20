@@ -123,11 +123,18 @@ static LAST_SHOT_CUT_MS: AtomicU64 = AtomicU64::new(0);
 static CAMERA_CUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn parse_enabled(val: Option<&str>) -> bool {
-    val.map(str::trim) != Some("0")
+    matches!(
+        val.map(str::trim),
+        Some(v) if v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    )
 }
 
-/// Opt-out switch: `LARP_CUTSCENE_MEM=0` disables all cutscene/camera-cut
-/// host-eviction alignment and upscaler/FG camera-cut detection (enabled by default).
+/// Opt-in switch: `LARP_CUTSCENE_MEM=1` (or `on`/`true`/`yes`) enables
+/// cutscene/camera-cut host-eviction alignment and upscaler/FG camera-cut
+/// resets (default off).
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| parse_enabled(std::env::var("LARP_CUTSCENE_MEM").ok().as_deref()))
@@ -144,7 +151,7 @@ fn publish_camera_cut(stamp: u64) {
 /// Call once after the build hash is confirmed and before the title runs.
 pub fn install(title: Title) {
     if !enabled() {
-        tracing::info!("cutscene: host eviction alignment disabled (LARP_CUTSCENE_MEM=0)");
+        tracing::debug!("cutscene: host eviction alignment disabled (set LARP_CUTSCENE_MEM=1 to enable)");
         return;
     }
     if title.prestream_flags == 0
@@ -187,14 +194,23 @@ pub(crate) fn poll(now_ms: u64) {
         return;
     }
     LAST_FRAME.fetch_max(frame, Relaxed);
-    // SAFETY: `install` is only called after verifying the build's BLAKE3 hash
-    // and natural alignment of all four globals in the mapped title image.
-    let (flags, shot, cut_until, loading_all) = unsafe {
+    let (flags, shot, cut_until, loading_all) = {
+        let mut flags_b = [0u8; 4];
+        let mut shot_b = [0u8; 8];
+        let mut cut_b = [0u8; 4];
+        let mut load_b = [0u8; 1];
+        if !crate::host::read_title(t.prestream_flags as *const u8, &mut flags_b)
+            || !crate::host::read_title(t.active_shot as *const u8, &mut shot_b)
+            || !crate::host::read_title(t.camera_cut_until as *const u8, &mut cut_b)
+            || !crate::host::read_title(t.loading_all_requested as *const u8, &mut load_b)
+        {
+            return;
+        }
         (
-            (t.prestream_flags as *const u32).read_volatile(),
-            (t.active_shot as *const u64).read_volatile(),
-            (t.camera_cut_until as *const i32).read_volatile(),
-            (t.loading_all_requested as *const u8).read_volatile(),
+            u32::from_le_bytes(flags_b),
+            u64::from_le_bytes(shot_b),
+            i32::from_le_bytes(cut_b),
+            load_b[0],
         )
     };
     let ev = tracker.observe(flags, shot, cut_until, loading_all);
@@ -335,12 +351,19 @@ mod tests {
     }
 
     #[test]
-    fn enabled_switch_defaults_on_and_honors_zero_opt_out() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
+    fn enabled_switch_defaults_off_and_honors_opt_in_values() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some(" 0 ")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some(" 1 ")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("ON")));
+        assert!(parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("yes")));
     }
 
     #[test]

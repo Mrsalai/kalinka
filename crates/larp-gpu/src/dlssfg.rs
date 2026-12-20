@@ -1205,29 +1205,27 @@ impl View {
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
-    /// Detects discontinuous single-frame camera cuts (e.g., cutscene shot /
-    /// reverse-shot transitions where the title omitted FSR2's `reset` bit).
-    /// Smooth panning and high-speed car-chase cutscenes stay continuous via
-    /// velocity-continuity checks (`prev_step`).
+    /// Detects discontinuous single-frame camera cuts strictly during cutscene
+    /// Prestream (`in_cutscene == true`) where the title omitted FSR2's `reset`
+    /// bit. Outside cutscenes this always returns `false` so gameplay
+    /// look-behind snaps, fast mouse flicks, aircraft rolls, and hitches never
+    /// spuriously reset temporal history; gameplay `>300m` teleports use the
+    /// title's exact `g_camera_cut_until_frame` edge via `camera_cut_epoch()`.
     fn is_camera_cut(&self, earlier: &View, prev_step: Option<[f64; 3]>, in_cutscene: bool) -> bool {
+        if !in_cutscene {
+            return false;
+        }
         let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let row3 = |v: &View, i: usize| [v.to_world[i][0], v.to_world[i][1], v.to_world[i][2]];
         let fwd_dot = dot3(row3(self, 2), row3(earlier, 2));
         let up_dot = dot3(row3(self, 1), row3(earlier, 1));
         let delta = self.step_from(earlier);
         let dist_sq = dot3(delta, delta);
-        // Hard global thresholds (impossible without a cut/teleport in gameplay):
-        // >12 m/frame (~1,300 km/h @ 30 fps) or >60° instantaneous orientation/roll snap.
-        if dist_sq > 12.0 * 12.0 || fwd_dot < 0.5 || up_dot < 0.5 {
-            return true;
-        }
-        if !in_cutscene {
-            return false;
-        }
-        // Cutscene shot-cut thresholds: >31.8° angle cut, >4.6° instantaneous focal-length
-        // switch, or >1.5 m/frame acceleration jump (ignores constant-velocity car chases).
+        // Cutscene shot-cut thresholds: >12 m/frame jump, >60° roll snap,
+        // >31.8° angle cut, >4.6° instantaneous focal-length switch, or
+        // >1.5 m/frame acceleration jump (ignores constant-velocity car chases).
         let fov_diff = (self.fov - earlier.fov).abs();
-        if fwd_dot < 0.85 || fov_diff > 0.08 {
+        if dist_sq > 12.0 * 12.0 || up_dot < 0.5 || fwd_dot < 0.85 || fov_diff > 0.08 {
             return true;
         }
         match prev_step {
@@ -1264,17 +1262,33 @@ impl View {
 }
 
 /// Tracks camera continuity across consecutive frames so discontinuous cutscene
-/// shot cuts trigger temporal resets even when the title omits FSR2's reset bit.
+/// shot cuts and title-confirmed `>300m` teleports trigger temporal resets even
+/// when the title omits FSR2's reset bit.
 #[derive(Default)]
 struct CameraHistory {
     earlier: Option<View>,
     prev_step: Option<[f64; 3]>,
+    last_title_cut_epoch: u64,
 }
 
 impl CameraHistory {
+    const fn new() -> Self {
+        Self { earlier: None, prev_step: None, last_title_cut_epoch: 0 }
+    }
+
     fn clear(&mut self) {
         self.earlier = None;
         self.prev_step = None;
+    }
+
+    fn take_title_cut(&mut self, epoch: u64) -> bool {
+        if self.earlier.is_none() {
+            self.last_title_cut_epoch = epoch;
+            return false;
+        }
+        let cut = epoch != 0 && epoch != self.last_title_cut_epoch;
+        self.last_title_cut_epoch = epoch;
+        cut
     }
 
     fn is_cut(&self, view: &View, in_cutscene: bool) -> bool {
@@ -1288,24 +1302,28 @@ impl CameraHistory {
 }
 
 /// Called from `dlss::dispatch` before DLSS SR / Ray Reconstruction evaluation
-/// so unflagged cutscene camera cuts reset both the upscaler and frame generation.
+/// so unflagged cutscene camera cuts and title-confirmed `>300m` teleports reset
+/// both the upscaler and frame generation.
 pub(crate) fn detect_upscaler_camera_cut(planes: [f32; 2], fov: f32, depth_inverted: bool, title_reset: bool) -> bool {
     if !crate::cutscene::enabled() {
         return false;
     }
-    static TRACKER: Mutex<CameraHistory> = Mutex::new(CameraHistory { earlier: None, prev_step: None });
+    static TRACKER: Mutex<CameraHistory> = Mutex::new(CameraHistory::new());
     let camera = CAMERA_SOURCE.get().and_then(|read| read());
     let view = camera.as_ref().and_then(|c| View::of_projection(c, planes, fov, depth_inverted));
     let mut history = held(&TRACKER);
+    let epoch = crate::cutscene::camera_cut_epoch();
     let Some(view) = view else {
         if title_reset {
             history.clear();
         } else {
             history.prev_step = None;
         }
+        history.last_title_cut_epoch = epoch;
         return false;
     };
-    let cut = !title_reset && history.is_cut(&view, crate::cutscene::prestream_active());
+    let title_cut = history.take_title_cut(epoch);
+    let cut = !title_reset && (title_cut || history.is_cut(&view, crate::cutscene::prestream_active()));
     history.record(view, title_reset || cut);
     cut
 }
@@ -1493,6 +1511,8 @@ struct Presenting {
     earlier: Option<View>,
     /// Previous frame-to-frame camera displacement for velocity-continuous cut detection.
     prev_step: Option<[f64; 3]>,
+    /// Last observed `crate::cutscene::camera_cut_epoch()` for title-confirmed `>300m` teleports.
+    last_title_cut_epoch: u64,
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
@@ -1531,6 +1551,7 @@ impl Presenting {
             cadence: Cadence::default(),
             earlier: None,
             prev_step: None,
+            last_title_cut_epoch: 0,
             anew: true,
             failures: 0,
             kept_failures: 0,
@@ -2185,10 +2206,21 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let camera_cut = crate::cutscene::enabled()
-        && p.earlier.as_ref().is_some_and(|prev| {
-            view.is_camera_cut(prev, p.prev_step, crate::cutscene::prestream_active())
-        });
+    let camera_cut = if crate::cutscene::enabled() {
+        let epoch = crate::cutscene::camera_cut_epoch();
+        let title_cut = if p.earlier.is_none() {
+            false
+        } else {
+            epoch != 0 && epoch != p.last_title_cut_epoch
+        };
+        p.last_title_cut_epoch = epoch;
+        title_cut
+            || p.earlier.as_ref().is_some_and(|prev| {
+                view.is_camera_cut(prev, p.prev_step, crate::cutscene::prestream_active())
+            })
+    } else {
+        false
+    };
     let reset = p.anew || inputs.reset || p.earlier.is_none() || camera_cut;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -2344,7 +2376,7 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<CameraHistory> = Mutex::new(CameraHistory { earlier: None, prev_step: None });
+static SL_EARLIER: Mutex<CameraHistory> = Mutex::new(CameraHistory::new());
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
 // The presentation thread keeps the last eight valid Streamline counts, one
@@ -2542,7 +2574,12 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let camera_cut = crate::cutscene::enabled() && earlier.is_cut(&view, crate::cutscene::prestream_active());
+    let camera_cut = if crate::cutscene::enabled() {
+        let title_cut = earlier.take_title_cut(crate::cutscene::camera_cut_epoch());
+        title_cut || earlier.is_cut(&view, crate::cutscene::prestream_active())
+    } else {
+        false
+    };
     let reset = view.set_history(&mut constants, earlier.earlier.as_ref(), inputs.reset || camera_cut);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
@@ -3525,9 +3562,40 @@ mod tests {
         let stationary_jump = view_at(3.0, 0.0, 0.0, 0.0, 50.0);
         assert!(stationary_jump.is_camera_cut(&c0, Some([0.0, 0.0, 0.0]), true));
 
-        // Global teleport (>12 m in one frame) outside cutscene: detected!
+        // Outside cutscenes, heuristic camera-cut detection stays disabled even for
+        // large jumps, 180° look-behind flips, or 90° barrel rolls (gameplay >300m
+        // teleports use the title's exact camera_cut_epoch() instead).
         let teleport = view_at(20.0, 0.0, 0.0, 0.0, 60.0);
-        assert!(teleport.is_camera_cut(&v0, None, false));
+        assert!(!teleport.is_camera_cut(&v0, None, false));
+        let flip_180 = view_at(0.0, 0.0, 0.0, std::f32::consts::PI, 60.0);
+        assert!(!flip_180.is_camera_cut(&v0, None, false));
+        let roll_90 = super::View::of_projection(
+            &super::Camera {
+                matrix: [
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: 60.0,
+                aspect: 16.0 / 9.0,
+            },
+            [0.1, 1000.0],
+            60.0f32.to_radians(),
+            true,
+        )
+        .unwrap();
+        assert!(!roll_90.is_camera_cut(&v0, None, false));
+
+        // Title-confirmed camera_cut_epoch() triggers a single exact reset once history exists.
+        let mut history = super::CameraHistory::new();
+        assert!(!history.take_title_cut(5));
+        history.record(v0, true);
+        assert!(!history.take_title_cut(5));
+        assert!(history.take_title_cut(6));
+        assert!(!history.take_title_cut(6));
     }
 
     #[test]
