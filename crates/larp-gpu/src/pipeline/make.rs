@@ -148,6 +148,29 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+/// The card's use, in tenths of its budget, past which no more pipelines
+/// are kept at startup: the rest load on demand. Each kept host pipeline's
+/// code lies in the card's memory in no pool (`crate::cardmem`'s summary),
+/// and the RAM floors above never see it. `drawn-pipelines.txt` grows with
+/// every session, so a warm start kept thousands more than the first
+/// (`drawn_preloads` 12 on one start, 3,804 after a 2.5 h session) before
+/// the world loaded. They took the room the world's copies are placed in
+/// (`cardmem::may_place`, under four fifths), which went to the PC's
+/// memory instead. With frame generation's context on top, an 8-12 GB card
+/// was removed (0x887A0006) on the warm start only. Six tenths leaves the
+/// copies a fifth of the budget under their own cap.
+const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// Whether the card's `(budget, used)` leaves room to keep another
+/// preloaded pipeline ([`PRELOAD_CARD_TENTHS`]). With no figures or a zero
+/// budget, it does.
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    match card {
+        Some((budget, used)) if budget != 0 => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        _ => true,
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -213,6 +236,10 @@ fn extra_retention(variant: bool) -> bool {
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
+    // Extra retention must not bypass a card stop from either preload group.
+    if PRELOAD_CHECKS.card_stopped.load(Ordering::Relaxed) {
+        return false;
+    }
     static FLOOR: OnceLock<u64> = OnceLock::new();
     let floor = *FLOOR.get_or_init(|| retention_floor(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref()));
     // Serialize the sample with the admission count so a slow worker cannot
@@ -228,6 +255,8 @@ fn extra_retention(variant: bool) -> bool {
 struct PreloadChecks {
     drawn: AtomicU64,
     unseen: AtomicU64,
+    /// The card's memory, not RAM, stopped the preload ([`card_allows_preload`]).
+    card_stopped: AtomicBool,
 }
 
 impl PreloadChecks {
@@ -235,7 +264,11 @@ impl PreloadChecks {
     const PAUSED: u64 = 1 << 63;
 
     const fn new() -> Self {
-        Self { drawn: AtomicU64::new(0), unseen: AtomicU64::new(0) }
+        Self {
+            drawn: AtomicU64::new(0),
+            unseen: AtomicU64::new(0),
+            card_stopped: AtomicBool::new(false),
+        }
     }
 
     // Invalidate any in-flight observation, even on a stride boundary. Keep
@@ -247,7 +280,16 @@ impl PreloadChecks {
         });
     }
 
-    fn allows(&self, tier: u8, floor: u64, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
+    fn allows(
+        &self,
+        tier: u8,
+        floor: u64,
+        sample: impl Fn() -> Option<(u64, u64)>,
+        card_sample: impl Fn() -> Option<(u64, u64)>,
+    ) -> bool {
+        if self.card_stopped.load(Ordering::Relaxed) {
+            return false;
+        }
         // The low bits count *attempts*, including skips. Retain that
         // generation across both transitions so a delayed healthy sample
         // cannot undo another worker's newer low-memory decision.
@@ -255,9 +297,13 @@ impl PreloadChecks {
         let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
         let mut state = group.load(Ordering::Relaxed);
         loop {
+            if self.card_stopped.load(Ordering::Relaxed) {
+                return false;
+            }
             let paused = state & paused_bit != 0;
             let mut next = (state & paused_bit) | (state.wrapping_add(1) & !paused_bit);
             let mut headroom = None;
+            let mut card_stop = None;
             if state.is_multiple_of(Self::SAMPLE_STRIDE) {
                 headroom = sample();
                 if paused {
@@ -268,6 +314,25 @@ impl PreloadChecks {
                 } else if !headroom_allows_preload(headroom, floor) {
                     next |= paused_bit;
                 }
+                if next & paused_bit == 0 {
+                    let card = card_sample();
+                    if !card_allows_preload(card) {
+                        card_stop = Some(card);
+                    }
+                }
+            }
+            if let Some(card) = card_stop {
+                if !self.card_stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+                    tracing::info!(
+                        tier,
+                        card_used_mb = used_mb,
+                        card_budget_mb = budget_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
+                    );
+                }
+                return false;
             }
             match group.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
@@ -302,7 +367,9 @@ fn preload_allowed_for(tier: u8) -> bool {
     let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
         return false;
     };
-    let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
+    let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom, || {
+        crate::cardmem::figures().map(|f| (f.budget, f.used))
+    });
     if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
@@ -2243,6 +2310,7 @@ pub fn wait_until_all_made() {
         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+        preload_card_stopped = PRELOAD_CHECKS.card_stopped.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
         cut_preloads = CUTS.load(Ordering::Relaxed),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
@@ -2531,6 +2599,7 @@ fn progress(baseline: ProgressCounts) {
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
                         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+                        preload_card_stopped = PRELOAD_CHECKS.card_stopped.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
                     super::shed_dxil();
@@ -3948,6 +4017,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
             preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
+            preload_card_stopped = PRELOAD_CHECKS.card_stopped.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -5331,7 +5401,7 @@ mod tests {
             let checks = PreloadChecks::new();
             let allow = |tier| {
                 let floor = preload_floor_for(PreloadNoDepthMode::Auto, tier).unwrap();
-                checks.allows(tier, floor, || Some(headroom))
+                checks.allows(tier, floor, || Some(headroom), || None)
             };
             // With one shared counter only the drawn requests would sample.
             for _ in 0..2 {
@@ -5347,28 +5417,38 @@ mod tests {
     fn preload_samples_are_shared_by_unseen_tiers_and_expire_after_32_admissions() {
         let checks = PreloadChecks::new();
         let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
-        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((floor, floor))));
+        assert!(checks.allows(TIER_NO_DEPTH_SHADOW, floor, || Some((floor, floor)), || None));
         for _ in 1..32 {
-            assert!(checks.allows(TIER_NO_DEPTH_OTHER, floor, || panic!("sampled too early")));
+            assert!(checks.allows(
+                TIER_NO_DEPTH_OTHER,
+                floor,
+                || panic!("sampled too early"),
+                || panic!("sampled card too early"),
+            ));
         }
-        assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
-        assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
-        assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+        assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1)), || None));
+        assert!(!checks.allows(
+            TIER_NO_DEPTH_SHADOW,
+            floor,
+            || panic!("group already stopped"),
+            || panic!("card sampled while paused"),
+        ));
+        assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None, || None));
     }
 
     #[test]
     fn pressure_trim_resamples_drawn_without_reopening_an_unsafe_interval() {
         let checks = PreloadChecks::new();
         let floor = PRELOAD_DRAWN_FLOOR_BYTES;
-        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || None));
-        assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, 1646 << 20))));
+        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || None, || None));
+        assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, 1646 << 20)), || None));
         checks.resample_drawn();
-        assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor))));
+        assert!(!checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor)), || None));
         checks.resample_drawn();
-        assert!(!checks.allows(TIER_DRAWN, floor, || Some((floor - 1, 8 * GIB))));
+        assert!(!checks.allows(TIER_DRAWN, floor, || Some((floor - 1, 8 * GIB)), || None));
         checks.resample_drawn();
-        assert!(checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor + PRELOAD_RECOVERY_MARGIN))));
-        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || panic!("unrelated tier")));
+        assert!(checks.allows(TIER_DRAWN, floor, || Some((8 * GIB, floor + PRELOAD_RECOVERY_MARGIN)), || None));
+        assert!(checks.allows(TIER_NO_DEPTH_OTHER, PRELOAD_UNSEEN_FLOOR_BYTES, || panic!("unrelated tier"), || None));
     }
 
     #[test]
@@ -5383,7 +5463,7 @@ mod tests {
             } else {
                 Some((8 * GIB, 8 * GIB))
             }
-        }));
+        }, || None));
         assert!(sampled.get());
     }
 
@@ -5393,10 +5473,10 @@ mod tests {
         let floor = PRELOAD_DRAWN_FLOOR_BYTES;
         // A second worker finishes its check while the first is still sampling.
         assert!(!checks.allows(TIER_DRAWN, floor, || {
-            assert!(!checks.allows(TIER_DRAWN, floor, || Some((0, 0))));
+            assert!(!checks.allows(TIER_DRAWN, floor, || Some((0, 0)), || None));
             Some((8 * GIB, 8 * GIB))
-        }));
-        assert!(!checks.allows(TIER_DRAWN, floor, || panic!("group already stopped")));
+        }, || None));
+        assert!(!checks.allows(TIER_DRAWN, floor, || panic!("group already stopped"), || None));
     }
 
     #[test]
@@ -5505,13 +5585,13 @@ mod tests {
         let floor = PRELOAD_DRAWN_FLOOR_BYTES;
         let resume = floor + PRELOAD_RECOVERY_MARGIN;
         for headroom in [Some((8 * GIB, GIB)), None, Some((resume - 1, 8 * GIB)), Some((8 * GIB, resume - 1))] {
-            assert!(!checks.allows(TIER_DRAWN, floor, || headroom));
+            assert!(!checks.allows(TIER_DRAWN, floor, || headroom, || None));
             for _ in 1..32 {
-                assert!(!checks.allows(TIER_DRAWN, floor, || panic!("early resample")));
+                assert!(!checks.allows(TIER_DRAWN, floor, || panic!("early resample"), || None));
             }
         }
-        assert!(checks.allows(TIER_DRAWN, floor, || Some((resume, resume))));
-        assert!(checks.allows(TIER_DRAWN, floor, || panic!("recovered")));
+        assert!(checks.allows(TIER_DRAWN, floor, || Some((resume, resume)), || None));
+        assert!(checks.allows(TIER_DRAWN, floor, || panic!("recovered"), || None));
     }
 
     #[test]
@@ -5523,13 +5603,48 @@ mod tests {
             if first.replace(false) {
                 // Other workers fill one interval before this sample returns.
                 for _ in 0..32 {
-                    assert!(checks.allows(TIER_DRAWN, floor, || Some((floor, floor))));
+                    assert!(checks.allows(TIER_DRAWN, floor, || Some((floor, floor)), || None));
                 }
                 Some((floor, floor))
             } else {
                 Some((floor - 1, floor))
             }
-        }));
+        }, || None));
+    }
+
+    #[test]
+    fn preloads_stop_at_six_tenths_of_the_card_budget() {
+        // An 8 GB card's budget, as the system gives it.
+        let budget = 71 * GIB / 10;
+        let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+        assert!(card_allows_preload(Some((budget, 2 * GIB))));
+        assert!(card_allows_preload(Some((budget, ceiling))));
+        assert!(!card_allows_preload(Some((budget, ceiling + 1))));
+        assert!(!card_allows_preload(Some((budget, budget))));
+        // The world's copies keep a fifth of the budget under their own cap.
+        assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+        assert!(card_allows_preload(Some((0, 2 * GIB))), "zero budget gives no usable limit");
+        assert!(card_allows_preload(None), "no figures: the RAM floors alone decide");
+    }
+
+    #[test]
+    fn preload_card_stop_applies_to_both_groups() {
+        let checks = PreloadChecks::new();
+        assert!(!checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None, || Some((100, 61))));
+        assert!(checks.card_stopped.load(Ordering::Relaxed));
+        assert!(!checks.allows(
+            TIER_NO_DEPTH_SHADOW,
+            PRELOAD_UNSEEN_FLOOR_BYTES,
+            || panic!("stopped by card"),
+            || panic!("stopped by card"),
+        ));
+        checks.resample_drawn();
+        assert!(!checks.allows(
+            TIER_DRAWN,
+            PRELOAD_DRAWN_FLOOR_BYTES,
+            || panic!("stopped by card"),
+            || panic!("stopped by card"),
+        ));
     }
 
     #[test]
