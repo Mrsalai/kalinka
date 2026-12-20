@@ -20449,7 +20449,19 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
         *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
     };
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
+    // A list stopped at a barrier waits for the work recorded before it:
+    // step back over the barriers (and markers) just before `done` so the
+    // window holds that work, not the barrier alone (#4237: stopped at a
+    // barrier right after another, the window was `47..48`, the barrier).
+    let mut stop = done;
+    if history.get(done).is_some_and(barrier) {
+        while stop > 0
+            && (barrier(&history[stop - 1]) || history[stop - 1] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        {
+            stop -= 1;
+        }
+    }
+    let from = history[..stop].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
         .position(barrier)
@@ -20459,9 +20471,11 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in from.max(stop.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        // The stopped command itself is always named, even past the cap
+        // (a long run of back-to-back barriers before it).
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || (shown >= 12 && i != done) {
             continue;
         }
         shown += 1;
@@ -22812,6 +22826,35 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_at_back_to_back_barriers_shows_the_work_before_them() {
+        let op = D3D12_AUTO_BREADCRUMB_OP;
+        // #4237: barrier, marker, indirect, marker, indirect, barrier, marker, barrier (stopped), dispatch
+        let history = [op(15), op(0), op(5), op(0), op(5), op(15), op(0), op(15), op(6)];
+        let markers = [(1, "first".to_owned()), (3, "second".to_owned())];
+        let text = in_flight(&history, &markers, 7);
+        assert!(text.starts_with(", commands 1..8 between its barriers:"), "{text}");
+        assert!(text.contains("; command 2 (op 5 ExecuteIndirect): first"), "{text}");
+        assert!(text.contains("; command 4 (op 5 ExecuteIndirect): second"), "{text}");
+        assert!(text.contains("; command 7 (op 15 ResourceBarrier)"), "{text}");
+        assert!(!text.contains("command 8"), "{text}");
+        // A stop at work keeps its own window.
+        let text = in_flight(&history, &markers, 4);
+        assert!(text.starts_with(", commands 1..5 between its barriers:"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_after_a_long_barrier_run_still_names_the_stopped_command() {
+        let op = D3D12_AUTO_BREADCRUMB_OP;
+        // Work, then 14 barriers; the list stopped at the last one.
+        let mut history = vec![op(15), op(5), op(5)];
+        history.extend(std::iter::repeat(op(15)).take(14));
+        history.push(op(6));
+        let done = history.len() - 2;
+        let text = in_flight(&history, &[], done);
+        assert!(text.contains(&format!("; command {done} (op 15 ResourceBarrier)")), "{text}");
     }
 
     #[test]
