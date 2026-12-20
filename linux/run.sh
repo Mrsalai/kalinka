@@ -127,6 +127,25 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR L
     mapped=$(wine_path "$path")
     export "$key=$mapped"
 done
+raise_nofile_limit() {
+    local soft hard target=524288
+    soft=$(ulimit -Sn 2>/dev/null || true)
+    hard=$(ulimit -Hn 2>/dev/null || true)
+    [[ $soft =~ ^[0-9]+$ ]] || return 0
+    if [[ $hard == unlimited ]]; then
+        :
+    elif [[ $hard =~ ^[0-9]+$ ]]; then
+        if (( hard < target )); then
+            target=$hard
+        fi
+    else
+        return 0
+    fi
+    if (( soft < target )); then
+        ulimit -Sn "$target" 2>/dev/null || true
+    fi
+}
+
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
@@ -149,6 +168,7 @@ if ((print_env)); then
     printf '\n'
     exit 0
 fi
+raise_nofile_limit
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
 cd -- "$data"
 exec "${cmd[@]}"
