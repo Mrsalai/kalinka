@@ -1140,9 +1140,9 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Only offer unlisted sizes covered by the hosted patches.
+            // The hosted any-resolution patch handles unlisted modes generically.
+            // Keep them within its supported dimension range.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (5120, 1440) | (3840, 1080) | (2560, 1080)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

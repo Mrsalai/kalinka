@@ -1,3 +1,4 @@
+import manualResolutions from './manual-resolutions.json' with { type: 'json' }
 import type { Definition, Hardware, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
 
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
@@ -825,7 +826,7 @@ export function outputSize(profile: string, resolution: string, display?: Displa
   let largest: string | undefined
   for (const size of resolutionChoices) {
     // Extra ultrawide presets require explicit selection or Ultrawide Auto.
-    if (['5120x1440', '3840x1080', '2560x1080'].includes(size)) continue
+    if (manualResolutions.includes(size)) continue
     const [w, h] = size.split('x').map(Number)
     if (w > width || h > height || w * h > cap) continue
     if (w * height === h * width) return size

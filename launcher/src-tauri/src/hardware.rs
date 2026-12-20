@@ -49,6 +49,9 @@ pub(crate) fn auto_output(console: &str, ultrawide: bool, display: Option<(u32, 
     }
 }
 
+// This JSON string array is also a Rust array expression, checked at compile time.
+const MANUAL_RESOLUTIONS: &[&str] = &include!("../../src/manual-resolutions.json");
+
 // Keep the ordering policy in sync with outputSize in controls.ts.
 pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> &'static str {
     let x = console == "series-x";
@@ -63,7 +66,7 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
         .choices
         .iter()
         // Extra ultrawide presets require explicit selection or Ultrawide Auto.
-        .filter(|choice| !matches!(choice.text, "5120x1440" | "3840x1080" | "2560x1080"))
+        .filter(|choice| !MANUAL_RESOLUTIONS.contains(&choice.text))
         .filter_map(|choice| {
             let (w, h) = choice.text.split_once('x')?;
             let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);

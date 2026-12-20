@@ -7,7 +7,7 @@ import { LogBuffer, MAX_LOG_LINES, logSearch, matchesLog } from '../src/pages/lo
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     const local = specifier.startsWith('.') && context.parentURL?.includes('/launcher/src/')
-    return next(local && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
+    return next(local && !specifier.endsWith('.ts') && !specifier.endsWith('.json') ? specifier + '.ts' : specifier, context)
   },
 })
 const { state } = await import('../src/state.ts')
