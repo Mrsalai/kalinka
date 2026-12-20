@@ -681,7 +681,7 @@ fn scan_with_interval(
 
 /// Resolve the same profile as run.rs without mounting the title, creating
 /// storage or touching saves. Standalone archive scans use the configured title.
-fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
+pub(crate) fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
     let dir = match paths {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),

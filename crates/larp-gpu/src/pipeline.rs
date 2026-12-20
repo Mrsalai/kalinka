@@ -761,6 +761,9 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
+    if stage == "pixel" && !without {
+        crate::tonemap::note_translation(hash, &host.dxil);
+    }
     let stripped = !without && crate::shader_cache::postfx_strips(container).any();
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(

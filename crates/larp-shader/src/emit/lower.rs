@@ -1536,6 +1536,8 @@ struct Lower<'a> {
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
+    /// Capture values written while a probe runs (`hdr_join::find`); `None`: no capture.
+    capture: Option<Vec<V>>,
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -4270,6 +4272,7 @@ impl<'a> Lower<'a> {
             scalars,
             free: HashMap::new(),
             free_on: false,
+            capture: None,
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
@@ -5052,6 +5055,13 @@ impl<'a> Lower<'a> {
                         return Err(unsupported(0, LANE_MASK));
                     }
                     return Err(e);
+                }
+                // Ported from larp-frontier (GPL-3.0-or-later), crates/larp-shader/src/emit/lower.rs.
+                if super::hdr_join::blit(super::by_hash::current_hash()) {
+                    self.hdr_blit(b, i);
+                }
+                if super::hdr_join::composite(super::by_hash::current_hash()) {
+                    self.hdr_vignette(b, i);
                 }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -7932,6 +7942,10 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        if let Some(taken) = self.capture.as_mut() {
+            taken.push(x);
+            return;
+        }
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -16603,6 +16617,8 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        // (the one sampler of the sample, for the HDR join)
+        let mut join_sampler: Option<V> = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -16624,6 +16640,7 @@ impl<'a> Lower<'a> {
                 None => vec![self.handle(site, ss, true, sprops)?],
             };
             let sh = shs[0];
+            join_sampler = (shs.len() == 1).then_some(sh);
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
             // signed (programmable offsets: gathers only).
             let offset_word = name.ends_with("_o");
@@ -17169,6 +17186,13 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
         }
+        // (`super::hdr_join`): what the composite goes on with is the function's result.
+        if super::hdr_join::composite(super::by_hash::current_hash())
+            && let Ok(at) = super::hdr_join::find(self.x.p)
+            && at.sample == inst.machine.offset
+        {
+            xs = self.hdr_join(&at, h, join_sampler, &xs)?;
+        }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
@@ -17201,6 +17225,164 @@ impl<'a> Lower<'a> {
         let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
         let id = self.s.m.extract(self.cur, result, 0);
         Some(water_ray_accepted(&mut self.s, self.cur, id))
+    }
+
+    /// The composite's HDR flag as its own instruction (block, place) loads it, made where the
+    /// join needs it: a dword, not 0 where the title outputs HDR.
+    fn hdr_flag(&mut self, (fb, fi): (usize, usize)) -> Result<V, Why> {
+        let x = self.x;
+        let flag_inst = &x.p.blocks[fb].insts[fi];
+        let before = self.capture.replace(Vec::new());
+        let loaded = self.smem(flag_inst, (fb, fi));
+        let taken = std::mem::replace(&mut self.capture, before).unwrap_or_default();
+        loaded?;
+        match taken[..] {
+            [flag] => Ok(flag),
+            _ => Err("the HDR join: the composite's HDR flag is not one dword"),
+        }
+    }
+
+    /// [`super::hdr_join::find_vignette`]: after the instruction that makes the vignette's
+    /// strength, the strength times the layer's setting (the constants' row 3 .z, kept within
+    /// 0 and 1) where the layer's tone mapping is on (row 3 .w) and the title outputs HDR;
+    /// else the title's own.
+    fn hdr_vignette(&mut self, b: usize, i: usize) {
+        let hash = super::by_hash::current_hash();
+        // (the vignette, and the tint's strength that the same setting scales)
+        let sites = [(super::hdr_join::find_vignette(self.x.p), "vignette"), (super::hdr_join::find_tint(self.x.p), "tint")];
+        let Some((reg, what)) = sites.iter().find_map(|(s, what)| match s {
+            Ok((sb, si, reg)) if (*sb, *si) == (b, i) => Some((*reg, *what)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let x = self.x;
+        let Some(new) = x.p.blocks[b].insts[i].write(Reg::V(reg)) else { return };
+        let flag = super::hdr_join::find(x.p).map_err(|_| ()).and_then(|at| self.hdr_flag(at.hdr_flag).map_err(|_| ()));
+        let (Ok(strength), Ok(flag)) = (self.float_of(new), flag) else {
+            eprintln!("HDR-JOIN {hash:016x}: the vignette is not joined: its strength or the HDR flag has no value");
+            return;
+        };
+        let c = self.cur;
+        let h = self.s.layer_constants_handle();
+        let row = self.s.m.i32(3);
+        let ret = self.s.t.cbuf_ret;
+        let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, row]);
+        let setting = self.s.m.extract(c, r, 2);
+        let setting = self.as_float(setting);
+        let f32t = self.s.t.f32;
+        let setting = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 7, &[setting]);
+        let flags = self.s.m.extract(c, r, 3);
+        let flags = self.as_float(flags);
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let on = self.s.m.cmp(c, pred::OGT, flags, half);
+        let zero = self.s.m.i32(0);
+        let hdr = self.s.m.cmp(c, 33, flag, zero);
+        let on = self.s.m.bin(c, Bin::And, on, hdr);
+        let scaled = self.s.m.bin(c, Bin::Mul, strength, setting);
+        let passed = self.s.m.select(c, on, scaled, strength);
+        let dword = self.as_int(passed);
+        self.vals.insert(new, Val::I32(dword));
+        self.floats.insert(new, passed);
+        eprintln!("HDR-JOIN {hash:016x}: the {what} scaled at {:#x}", x.p.blocks[b].insts[i].machine.offset);
+    }
+
+    /// [`super::hdr_join::find_blit`]: after the instruction that makes the shoulder's factor,
+    /// the factor is 1 where the title outputs HDR (its transfer mode 2 or 3) and the layer's
+    /// tone mapping is on (the constants' flags and tone mapper above 0.5), so the shoulder
+    /// does nothing there; else the title's own.
+    fn hdr_blit(&mut self, b: usize, i: usize) {
+        let hash = super::by_hash::current_hash();
+        let (sb, si, reg, mode) = match super::hdr_join::find_blit(self.x.p) {
+            Ok(site) => site,
+            Err(why) => {
+                if (b, i) == (0, 0) {
+                    eprintln!("HDR-JOIN {hash:016x}: not joined: {why}");
+                }
+                return;
+            }
+        };
+        if (sb, si) != (b, i) {
+            return;
+        }
+        let x = self.x;
+        let Some(new) = x.p.blocks[b].insts[i].write(Reg::V(reg)) else { return };
+        let (Ok(factor), Ok(mode)) = (self.i32_of(new), self.i32_of(mode)) else {
+            eprintln!("HDR-JOIN {hash:016x}: not joined: the shoulder's factor or the transfer mode has no value");
+            return;
+        };
+        let c = self.cur;
+        let h = self.s.layer_constants_handle();
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let above = |me: &mut Self, row: u32, column: u32| {
+            let r = me.s.m.i32(row);
+            let ret = me.s.t.cbuf_ret;
+            let v = me.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[h, r]);
+            let v = me.s.m.extract(c, v, column);
+            let v = me.as_float(v);
+            me.s.m.cmp(c, pred::OGT, v, half)
+        };
+        // (row 0 .x the tone mapper, row 3 .w the flags: larp-gpu `tonemap::Field`)
+        let mapper = above(self, 0, 0);
+        let flags = above(self, 3, 3);
+        let one = self.s.m.i32(1);
+        let hdr = self.s.m.cmp(c, 34, mode, one);
+        let on = self.s.m.bin(c, Bin::And, mapper, flags);
+        let on = self.s.m.bin(c, Bin::And, on, hdr);
+        let unit = self.s.m.i32(1.0f32.to_bits());
+        let passed = self.s.m.select(c, on, unit, factor);
+        self.vals.insert(new, Val::I32(passed));
+        self.floats.remove(&new);
+        eprintln!("HDR-JOIN {hash:016x}: the shoulder passed over at {:#x}", x.p.blocks[b].insts[i].machine.offset);
+    }
+
+    /// [`super::hdr_join`]: emits our function after the LUT's sample (its result `lut`, as
+    /// dwords) and gives the dwords the composite goes on with.
+    fn hdr_join(&mut self, at: &super::hdr_join::Site, texture: V, sampler: Option<V>, lut: &[V]) -> Result<Vec<V>, Why> {
+        let sampler = sampler.ok_or("the HDR join: the LUT is sampled with a sampler a branch chooses")?;
+        if lut.len() != 3 {
+            return Err("the HDR join: the LUT's sample is not three channels");
+        }
+        let floats = |me: &mut Self, vs: &[Value]| vs.iter().map(|&v| me.float_of(v)).collect::<Result<Vec<V>, Why>>();
+        let lut_f: Vec<V> = lut.iter().map(|&x| self.as_float(x)).collect();
+        let ungraded = floats(self, &at.ungraded)?;
+        let grade_log = floats(self, &at.grade_log)?;
+        let scale = floats(self, &[at.lut_scale, at.lut_offset])?;
+        let flag = self.hdr_flag(at.hdr_flag)?;
+        // The pixel's position (the marker of the calibration shots' two frames, tone map
+        // types 10 and 11): the program's own SV_Position; far off where it declares none.
+        let position = match self.s.inputs.iter().position(|e| e.kind == 3) {
+            Some(id) => {
+                let mut xy = Vec::new();
+                for col in 0..2 {
+                    xy.push(match self.load_any_input(id, col) {
+                        Val::I32(v) | Val::Bit(v) => {
+                            if self.s.m.type_of(v) == self.s.t.f32 { v } else { self.as_float(v) }
+                        }
+                        Val::Missing(why) => return Err(why),
+                    });
+                }
+                xy
+            }
+            None => vec![self.s.m.f32(1.0e6f32.to_bits()); 2],
+        };
+        let constants = self.s.layer_constants_handle();
+        let args = super::join::Args {
+            inputs: vec![position, lut_f, ungraded, grade_log, scale, vec![flag]],
+            texture,
+            sampler,
+            constants,
+        };
+        let (exit, out) = match super::join::emit(&mut self.s, self.cur, super::join::HDR, &args) {
+            Ok(done) => done,
+            Err(why) => {
+                eprintln!("HDR-JOIN {:016x}: not joined: {why}", super::by_hash::current_hash());
+                return Err("the HDR join: its function is not emitted");
+            }
+        };
+        self.cur = exit;
+        eprintln!("HDR-JOIN {:016x}: joined at {:#x}", super::by_hash::current_hash(), at.sample);
+        Ok(out[..3].iter().map(|&x| self.as_int(x)).collect())
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose

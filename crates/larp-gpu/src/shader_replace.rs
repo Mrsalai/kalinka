@@ -623,9 +623,29 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "tuavs"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let tonemap = crate::tonemap::wanted();
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let hdr = name.ends_with(".hdr.dxil");
+        if hdr && !tonemap {
+            continue;
+        }
+        // The composite is translated with the HDR tone mapping joined in
+        // (`larp_shader::emit::hdr_join`): its replacement is not loaded.
+        if hdr
+            && name
+                .get(..16)
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .is_some_and(larp_shader::emit::hdr_join::joined)
+        {
+            tracing::info!(file = %path.display(), "shader replacement: not loaded, the HDR tone mapping is joined into the translation");
+            continue;
+        }
         match load_file(&path, bundled) {
             Ok((key, file)) => {
+                if hdr {
+                    tracing::info!(file = %path.display(), "shader replacement: the HDR tone mapping's (crate::tonemap)");
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -1156,7 +1176,8 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let base = name.strip_suffix(".hdr.dxil").map(|s| format!("{s}.dxil")).unwrap_or_else(|| name.to_owned());
+    let Some((hash, stage, kind)) = key(&base, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -1244,6 +1265,11 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    // The layer's constants (`crate::tonemap`): a root parameter the host
+    // pipeline adds for a replacement that binds them.
+    if layer_constants_binding(b) {
+        return register == crate::tonemap::LAYER_CONSTANTS_REGISTER;
+    }
     let table = |entries: &[(u8, u8, u32, u8)]| {
         b.space == larp_shader::emit::PROMOTED_TABLE_SRV_SPACE
             && u8::try_from(register).is_ok_and(|r| {
@@ -1265,6 +1291,21 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
+}
+
+/// Whether `b` is the layer's constants (`b13 space50`, [`crate::tonemap`]).
+fn layer_constants_binding(b: &Binding) -> bool {
+    b.kind == 2 && b.space == crate::tonemap::LAYER_CONSTANTS_SPACE
+}
+
+/// The programs whose replacement in use binds the layer's constants, by hash.
+static LAYER: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the replacement in use for program `hash` binds the layer's
+/// constants (`crate::tonemap`): its pipelines get the root parameter.
+pub fn layer_constants(hash: &str) -> bool {
+    let Some(hash) = ReplacementHash::parse(hash) else { return false };
+    LAYER.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash)
 }
 
 /// What the host declares for a stage translated as `host`, for the log.
@@ -1506,6 +1547,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
+    let layer = file.bindings.iter().any(layer_constants_binding);
+    if layer {
+        let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
+        let mut list = LAYER.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.contains(&hash) {
+            list.push(hash);
+        }
+    }
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1523,6 +1572,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        layer_constants = layer,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"

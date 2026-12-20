@@ -99,6 +99,8 @@
 mod abi;
 mod alike;
 mod bitcode;
+mod join;
+pub mod hdr_join;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;

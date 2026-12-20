@@ -399,7 +399,7 @@ function formatSliderReadout(
   }
   if (hdrSliderFields.includes(key)) {
     const def = state.definitions.get(key)
-    const nits = key === 'hdr_peak_brightness' || key === 'hdr_paper_white'
+    const nits = key === 'hdr_peak_brightness' || key === 'hdr_paper_white' || key === 'hdr_peak_nits'
     const format = (choice: string) => nits ? t('{0} nits', choice) : choice
     const defaultLabel = def?.defaultDetail ? t('Auto ({0})', format(def.defaultDetail)) : t('Default')
     return fovSlider(def?.choices ?? [], val, defaultLabel, format)

@@ -330,6 +330,8 @@ pub fn wait_for_previous() {
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
+    // Turn Windows HDR off again if this run switched it on.
+    larp_gpu::hdrauto::restore();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);

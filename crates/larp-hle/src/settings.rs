@@ -339,6 +339,43 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => parse_panel_scale_env(&text, 75, 200),
         },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::HdrTonemap { field } => {
+            let t = text.trim();
+            match field {
+                0 => {
+                    if t.eq_ignore_ascii_case("off") {
+                        Some(-1.0)
+                    } else {
+                        larp_gpu::tonemap::tone_mapper_of(t)
+                            .map(f64::from)
+                            .or_else(|| t.parse::<f64>().ok().filter(|v| (0.0..=4.0).contains(v)))
+                    }
+                }
+                1 => {
+                    if t.eq_ignore_ascii_case("display") || t == "0" {
+                        Some(0.0)
+                    } else {
+                        t.parse::<f64>().ok().filter(|v| (100.0..=10000.0).contains(v))
+                    }
+                }
+                2 => t.parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+                16 => t.parse::<f64>().ok().filter(|v| (1.0..=500.0).contains(v)),
+                _ => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+            }
+        }
+        Target::HdrMaxNits => {
+            let t = text.trim();
+            if t.eq_ignore_ascii_case("display") || t == "0" {
+                Some(0.0)
+            } else {
+                t.parse::<f64>().ok().filter(|v| (200.0..=10000.0).contains(v))
+            }
+        }
+        Target::HdrAuto => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -407,6 +444,11 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+        Target::HdrMaxNits => {
+            larp_gpu::hdr::ask_max_nits(value.filter(|v| *v > 0.0).map(|v| v as f32))
+        }
+        Target::HdrAuto => larp_gpu::hdr::ask_hdr_auto(value.is_none_or(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
@@ -450,6 +492,8 @@ fn ours_status(def: &Setting) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
+        Target::HdrMaxNits | Target::HdrAuto => String::new(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
@@ -534,10 +578,19 @@ pub fn prepare_screen_effects(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_)) {
+        if matches!(
+            o.def.target,
+            Target::ScreenEffect(_)
+                | Target::Hdr
+                | Target::HdrPaperWhite
+                | Target::HdrTonemap { .. }
+                | Target::HdrMaxNits
+                | Target::HdrAuto
+        ) {
             ours(o.def, o.written());
         }
     }
+    larp_gpu::tonemap::sync_join();
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -889,6 +942,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrTonemap { .. }
+            | Target::HdrMaxNits
+            | Target::HdrAuto
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -935,6 +991,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrTonemap { .. }
+            | Target::HdrMaxNits
+            | Target::HdrAuto
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
