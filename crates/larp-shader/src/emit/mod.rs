@@ -223,6 +223,16 @@ pub(crate) const FAST_FP: u32 = 512;
 /// multiply elsewhere as programs without a check do.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
+/// With [`FAST_FP`]: fast-math flags without the `nnan` and `ninf` bits
+/// (`0x19`, `UnsafeAlgebra | nsz | arcp`, in place of `0x1f`). On by default
+/// on AMD devices outside the RX 9000 allowlist, with `FAST_MUL_LEGACY` and
+/// `CLASS_CONE_MUL` off: there the full set left black patches in shaded
+/// areas, while dropping fast math costs GPU time. DXC's LLVM 3.7 bitcode
+/// reader takes `UnsafeAlgebra` as implying `nnan` and `ninf`; the AMD
+/// driver's reading is what the reports measured. Part of the mask, so the
+/// shader cache keys on it.
+pub(crate) const SAFE_FP: u32 = 32768;
+
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
@@ -245,9 +255,10 @@ pub fn host_rx_9000() -> bool {
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass except fast floating-point math on AMD devices
-///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
-///   fast passes on AMD.
+/// - unset: every pass; on AMD devices outside the RX 9000 allowlist fast
+///   floating-point math with NaN/Inf-safe flags (32768) and without 256
+///   and 16384. `LARP_AMD_FAST_FP=1` keeps full fast math on AMD; `=0` asks
+///   for the NaN/Inf-safe set on RX 9000 devices too.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -268,6 +279,8 @@ pub fn host_rx_9000() -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 the exact legacy multiply only in a float class check's cone.
+///   32768 with 512, fast-math flags without `nnan`/`ninf` ([`SAFE_FP`]).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -314,8 +327,9 @@ fn lighting_override(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
-/// through indirect lighting on Radeon. A valid explicit mask still wins.
+/// Adapted from VGLALALA/vodka-rdna 91aa79c and 72a4ee1. Full fast math can
+/// spread NaN/Inf through indirect lighting on Radeon; the default there
+/// keeps it with NaN/Inf-safe flags. A valid explicit mask still wins.
 fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -325,11 +339,17 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
-        all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
+        (all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)) | SAFE_FP
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    let mask = parsed.map_or(default, |n| n & (all | SAFE_FP));
+    // The safe flags change nothing without fast math: one key for both.
+    if mask & FAST_FP == 0 {
+        mask & !SAFE_FP
+    } else {
+        mask
+    }
 }
 
 #[cfg(test)]
@@ -359,11 +379,11 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 #[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
-    assert_ne!(strict, all);
+    let safe = (all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)) | SAFE_FP;
+    assert_ne!(safe, all);
     for mask in [None, Some(""), Some("bogus")] {
         for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
-            assert_eq!(shader_passes(mask, fast, true), strict);
+            assert_eq!(shader_passes(mask, fast, true), safe);
             assert_eq!(shader_passes(mask, fast, false), all);
         }
         for fast in ["1", " on ", "TRUE"] {
@@ -376,6 +396,26 @@ fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
 }
 
 #[test]
+fn radeon_keeps_fast_math_with_nan_inf_safe_flags() {
+    let all = shader_passes(None, None, false);
+    assert_eq!(all & SAFE_FP, 0, "full fast math elsewhere");
+    let radeon = shader_passes(None, None, true);
+    assert_ne!(radeon & FAST_FP, 0);
+    assert_ne!(radeon & SAFE_FP, 0);
+    assert_eq!(radeon & (FAST_MUL_LEGACY | CLASS_CONE_MUL), 0);
+    assert_ne!(radeon, all, "the cache keys the two apart");
+    // LARP_AMD_FAST_FP=1: full fast math; an explicit mask may ask for the safe flags.
+    assert_eq!(shader_passes(None, Some("1"), true), all);
+    let safe = FAST_FP | SAFE_FP;
+    assert_eq!(shader_passes(Some("0x8200"), None, false), safe);
+    // Nothing to make safe without fast math: one cache key for both.
+    assert_eq!(shader_passes(Some("32768"), None, true), 0);
+    // The RX 9000 devices keep the release mask unless LARP_AMD_FAST_FP=0 asks for this one.
+    assert_eq!(ShaderPasses::new(None, None).rx_9000, all);
+    assert_eq!(ShaderPasses::new(None, Some("0")).rx_9000, radeon);
+}
+
+#[test]
 fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
     for id in [0x7550, 0x7590] {
         assert!(rx_9000_device(0x1002, id));
@@ -385,14 +425,14 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
         assert!(!rx_9000_device(0x1002, id));
     }
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let safe = (all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)) | SAFE_FP;
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
             assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
         }
         for fast in ["0", "false", " OFF "] {
             let passes = ShaderPasses::new(mask, Some(fast));
-            assert_eq!((passes.other, passes.radeon, passes.rx_9000), (all, strict, strict));
+            assert_eq!((passes.other, passes.radeon, passes.rx_9000), (all, safe, safe));
         }
     }
     for fast in [None, Some("1"), Some("0")] {

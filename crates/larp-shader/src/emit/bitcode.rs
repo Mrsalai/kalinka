@@ -329,6 +329,8 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// With `fast_fp`: the flags leave out `nnan` and `ninf` ([`Self::set_safe_fp`]).
+    safe_fp: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -555,6 +557,13 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// With [`Self::set_fast_fp`], emits `0x19` (`UnsafeAlgebra | nsz | arcp`) in
+    /// place of `fast` (`0x1f`): without the `nnan` (0x02) and `ninf` (0x04) bits
+    /// (`super::SAFE_FP`).
+    pub fn set_safe_fp(&mut self, on: bool) {
+        self.safe_fp = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay
@@ -2268,6 +2277,7 @@ impl Module {
         } else {
             Vec::new()
         };
+        let fmf = if self.safe_fp { 0x19 } else { 0x1f };
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
@@ -2287,7 +2297,9 @@ impl Module {
                         // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
                         // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
-                        // sign-bit negations strictly IEEE-exact.
+                        // sign-bit negations strictly IEEE-exact. With `safe_fp` the
+                        // flags are `0x19`, without the `nnan` and `ninf` bits
+                        // (`super::SAFE_FP`).
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         if self.fast_fp
                             && !strict_fp[i as usize]
@@ -2295,7 +2307,7 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                            w.record(2, &[rel(*a), rel(*b), op.code(), fmf]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), op.code()]);
                         }
@@ -2675,6 +2687,36 @@ mod tests {
             assert!(!is_strict(&local, denominator));
             assert!(!is_strict(&local, scale));
         }
+    }
+
+    #[test]
+    fn safe_fp_changes_only_the_fast_math_flags() {
+        let write = |fast: bool, safe: bool| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("in", s.t.f32, 3);
+            let [x, y] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let sum = s.m.bin(b, Bin::Add, x, y);
+            let (zero, col) = (s.m.i32(0), s.m.i8(0));
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[zero, zero, col, sum],
+            );
+            s.m.terminate(b, Term::Ret);
+            s.m.set_fast_fp(fast);
+            s.m.set_safe_fp(safe);
+            s.m.write()
+        };
+        let (exact, fast, safe) = (write(false, false), write(true, false), write(true, true));
+        assert_ne!(fast, exact);
+        assert_ne!(safe, fast);
+        assert_ne!(safe, exact);
+        // Nothing to make safe without fast math.
+        assert_eq!(write(false, true), exact);
     }
 
     // A real compute shader with a skipped lane, a Proceed loop and a UAV
