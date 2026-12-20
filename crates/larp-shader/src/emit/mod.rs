@@ -810,7 +810,15 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            let hash = by_hash::hash(c);
+            let run = || {
+                if helper_at_entry_takes(hash) {
+                    lower::with_helper_at_entry(|| translate_structured(c, native, p))
+                } else {
+                    translate_structured(c, native, p)
+                }
+            };
+            return match lower::with_kills_going_on(run) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -866,6 +874,31 @@ enum KillsGoOn {
     All,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
+}
+
+/// `LARP_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
+/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
+/// Unset: the [`RDNA_DISCARD_PROGRAMS`]. `0`/`off`: none. `all`: every one. Else a list of
+/// program hashes. Test build for RDNA 3 hangs in their waterfall loops (#1832).
+fn helper_at_entry_takes(hash: u64) -> bool {
+    helper_at_entry_reads(std::env::var("LARP_HELPER_AT_ENTRY").ok().as_deref(), hash)
+}
+
+fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
+    let Some(value) = value.map(str::trim) else {
+        return RDNA_DISCARD_PROGRAMS.contains(&hash);
+    };
+    let value = value.to_ascii_lowercase();
+    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
+        return false;
+    }
+    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
+        return true;
+    }
+    value.split(',').any(|h| {
+        let h = h.trim();
+        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
+    })
 }
 
 /// The words for every program and for none, as `LARP_KILLS_GO_ON` takes them (case aside).
@@ -2262,6 +2295,16 @@ mod kills_go_on_tests {
             assert_eq!(key(value).is_some(), takes, "{value:?}");
         }
         assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, B));
+    }
+
+    #[test]
+    fn helper_at_entry_reads_unset_as_the_rdna_programs() {
+        let listed = super::RDNA_DISCARD_PROGRAMS[2];
+        assert!(super::helper_at_entry_reads(None, listed));
+        assert!(!super::helper_at_entry_reads(None, 0x1234));
+        assert!(!super::helper_at_entry_reads(Some("0"), listed));
+        assert!(super::helper_at_entry_reads(Some("all"), 0x1234));
+        assert!(super::helper_at_entry_reads(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234));
     }
 
     /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and
