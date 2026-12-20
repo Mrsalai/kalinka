@@ -1059,7 +1059,7 @@ export default {
   "Installing…": "Installation läuft…",
   "Intel XeSS 3.0.2": "Intel XeSS 3.0.2",
   "Intel XeSS 3.0.2 Runtime Required": "Runtime für Intel XeSS 3.0.2 erforderlich",
-  "Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).": "Intel XeSS Frame Generation läuft auf NVIDIA/AMD-GPUs mit 2× (3×/4× erfordern Intel Arc).",
+  "Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.": "Intel XeSS erzeugt 2×–4×; während es läuft, schaltet F10 sofort zwischen 2×, 3×, 4× und Aus um.",
   "Intel XeSS SR + FG": "Intel XeSS SR + FG",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "Intel XeSS läuft auf NVIDIA- und AMD-Karten mit 2×. Für 3×/4× ist Intel Arc erforderlich.",
   "Interact / D-Pad Right": "Interagieren / Steuerkreuz rechts",

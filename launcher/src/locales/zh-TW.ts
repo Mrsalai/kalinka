@@ -1111,7 +1111,7 @@ export default {
   "Installing…": "正在安裝…",
   "Intel XeSS 3.0.2": "Intel XeSS 3.0.2",
   "Intel XeSS 3.0.2 Runtime Required": "需要 Intel XeSS 3.0.2 執行環境",
-  "Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).": "在 NVIDIA/AMD GPU 上，Intel XeSS 影格生成以 2× 運作（3×/4× 需要 Intel Arc）。",
+  "Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.": "Intel XeSS 可生成 2×–4×；執行時可在 F10 中立即切換 2×、3×、4× 或關閉。",
   "Intel XeSS SR + FG": "Intel XeSS SR + FG",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "Intel XeSS 在 NVIDIA 和 AMD 顯示卡上支援 2× 影格生成，3× 和 4× 需要 Intel Arc 顯示卡。",
   "Interact / D-Pad Right": "互動 / 方向鍵右",

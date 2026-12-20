@@ -596,7 +596,6 @@ test('frame generation disclaimers render in the right inspector instead of inli
     getFieldDimState: () => ({}),
     settingValue: key => values[key] ?? 'default',
     isNvidiaGpu: () => true,
-    isIntelGpu: () => false,
     selectedFrameGenProvider: () => 'none',
     t: String, esc: String, tx: String,
     defaultText: () => 'Auto', choices: () => [{ textContent: 'FSR' }], checked: () => true,
@@ -614,7 +613,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
 
   values.frame_generator = 'xess'
   s.showRow(makeRow())
-  assert.match(info.innerHTML, /Intel XeSS Frame Generation runs at 2× on NVIDIA\/AMD GPUs/)
+  assert.match(info.innerHTML, /Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once\./)
 
   values.frame_generator = 'dlss'
   s.selectedFrameGenProvider = () => 'unlocker'

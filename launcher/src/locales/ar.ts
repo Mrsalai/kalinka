@@ -1038,7 +1038,7 @@ export default {
   "Installing…": "جارٍ التثبيت…",
   "Intel XeSS 3.0.2": "Intel XeSS 3.0.2",
   "Intel XeSS 3.0.2 Runtime Required": "يلزم مكوّن تشغيل Intel XeSS 3.0.2",
-  "Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).": "تعمل تقنية Intel XeSS لتوليد الإطارات بمعدل 2× على معالجات الرسومات (GPU) من NVIDIA/AMD، ويتطلب تشغيلها بمعدل 3×/4× بطاقة Intel Arc.",
+  "Intel XeSS generates 2×–4×; while it runs, F10 switches 2×, 3×, 4× or Off at once.": "تولّد Intel XeSS ما بين 2× و4×؛ وأثناء تشغيلها يبدّل F10 فورًا بين 2× و3× و4× والإيقاف.",
   "Intel XeSS SR + FG": "Intel XeSS SR + FG",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "تعمل Intel XeSS بمضاعف 2× على بطاقات NVIDIA وAMD. يتطلب المضاعفان 3× و4× بطاقة Intel Arc.",
   "Interact / D-Pad Right": "تفاعل / يمين لوحة الاتجاهات",
