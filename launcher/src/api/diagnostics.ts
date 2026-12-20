@@ -28,7 +28,18 @@ export function buildDiagnostics(config: Config, linesPerSource = 40): Promise<s
 
 /** Call from Copy diagnostics or Copy report. Surface clipboard failures to the user. */
 export async function copyDiagnostics(config: Config, linesPerSource = 40): Promise<void> {
-  await navigator.clipboard.writeText(await buildDiagnostics(config, linesPerSource))
+  // The browser checks focus when the write is called, so hand over the text later:
+  // building the report takes long enough for the player to switch windows.
+  const report = buildDiagnostics(config, linesPerSource)
+  try {
+    const blob = report.then(text => new Blob([text], { type: 'text/plain' }))
+    blob.catch(() => {}) // Nothing else listens if the item is never made.
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+  } catch {
+    // Not every webview takes a pending item: write once the report is ready.
+    // A failed build throws its own error here, not the browser's.
+    await navigator.clipboard.writeText(await report)
+  }
 }
 
 export function reportIssue(): Promise<void> {
