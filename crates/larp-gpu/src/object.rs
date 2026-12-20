@@ -520,8 +520,13 @@ mod tests {
         assert_eq!(get_private_data(b_raw, &id_a, &mut b_len, b_out.as_mut_ptr()), S_OK);
         assert_eq!(b_out, payload_b);
 
-        // Explicit removal via null pointer works, and final release handles an object with no entries.
+        // Explicit removal via null pointer works and keeps PRIVATE_COUNT in sync with map.len().
         assert_eq!(set_private_data(b_raw, &id_a, 0, std::ptr::null()), S_OK);
+        {
+            let map = private_data();
+            assert!(!map.contains_key(&(b_raw as usize, id_a)));
+            assert_eq!(PRIVATE_COUNT.load(Ordering::Acquire), map.len());
+        }
         let mut missing_len = 16u32;
         assert_eq!(get_private_data(b_raw, &id_a, &mut missing_len, std::ptr::null_mut()), NOT_FOUND);
         assert_eq!(missing_len, 0);
