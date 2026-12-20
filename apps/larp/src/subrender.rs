@@ -444,27 +444,31 @@ mod tests {
         assert_eq!(ema_blend(8_000, u32::MAX), ((8_000u64 * 7 + 50_000) >> 3) as u32);
 
         // Cold-start fallback weights (ema == 0).
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, 1, 0x015b_4aa0), 23_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, false, false, false, 1, 0x015b_4aa0), 23_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, true, false, false, 1, 0x015b_4aa0), 11_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, true, true, false, 1, 0x015b_4aa0), 5_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, false, 1, 0x015b_4aa0), 23_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, false, false, false, false, 1, 0x015b_4aa0), 23_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, true, false, false, false, 1, 0x015b_4aa0), 11_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA, true, true, false, false, 1, 0x015b_4aa0), 5_000);
         // A duplicate instance of the lighting function is weighed unsplit.
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, true, true, false, 1, 0x015b_4aa0), 23_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA2, true, true, false, 1, 0), 6_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightB, false, false, false, 1, 0), 22_500);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightB, true, true, false, 1, 0), 7_500);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightC, true, true, false, 1, 0), 5_500);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, 11, 0x0125_8ad0), 10_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11A, false, false, true, 11, 0x0125_8ad0), 4_800);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11A, false, false, false, 11, 0x0125_8ad0), 10_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, true, 11, 0x0125_8ad0), 10_000);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11B, false, false, true, 11, 0), 5_200);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, 78, 0x0093_cd10), 7_900);
-        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, 99, 0xDEAD_BEEF), 0);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, true, true, false, false, 1, 0x015b_4aa0), 23_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightA2, true, true, false, false, 1, 0), 6_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightB, false, false, false, false, 1, 0), 22_500);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightB, true, true, false, false, 1, 0), 7_500);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::LightC, true, true, false, false, 1, 0), 5_500);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, false, 11, 0x0125_8ad0), 10_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11A, false, false, true, false, 11, 0x0125_8ad0), 4_800);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11A, false, false, false, false, 11, 0x0125_8ad0), 10_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, true, false, 11, 0x0125_8ad0), 10_000);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P11B, false, false, true, false, 11, 0), 5_200);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, false, 78, 0x0093_cd10), 7_900);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P78A, false, false, false, true, 78, 0x0093_cd10), 4_200);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P78A, false, false, false, false, 78, 0x0093_cd10), 7_900);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, true, 78, 0x0093_cd10), 7_900);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::P78B, false, false, false, true, 78, 0), 3_800);
+        assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, false, 99, 0xDEAD_BEEF), 0);
 
         // Live non-zero EMA overrides cold-start seed weights.
-        assert_eq!(lpt_resolve_weight(3_456, PhaseSeedKind::LightB, true, true, false, 1, 0), 3_456);
-        assert_eq!(lpt_resolve_weight(9_876, PhaseSeedKind::Normal, false, false, false, 78, 0x0093_cd10), 9_876);
+        assert_eq!(lpt_resolve_weight(3_456, PhaseSeedKind::LightB, true, true, false, false, 1, 0), 3_456);
+        assert_eq!(lpt_resolve_weight(9_876, PhaseSeedKind::Normal, false, false, false, false, 78, 0x0093_cd10), 9_876);
     }
 
     #[test]
@@ -651,6 +655,19 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
+        assert_eq!(target_of(SITE_P78_BODY_CALL), P78_BODY_RVA);
+        assert_eq!(target_of(SITE_P78_3B_MID), P78_MID3B_CALLEE_RVA);
+        assert_eq!(target_of(SITE_P78_STAGE4), P78_STAGE4_CALLEE_RVA);
+        assert_eq!(target_of(SITE_P78_AT_225C), P78_BFAEA0_CALLEE_RVA);
+        // Verify RIP-relative global RVAs decoded from the three P78 replace sites match our asm stubs.
+        let disp_after_s1 = i32::from_le_bytes(P78_REPLACE_AFTER_STAGE1.expected[2..6].try_into().unwrap());
+        assert_eq!((P78_REPLACE_AFTER_STAGE1.rva + 6).wrapping_add_signed(disp_after_s1 as isize), 0x0840_634C);
+        let disp_after_s2 = i32::from_le_bytes(P78_REPLACE_AFTER_STAGE2.expected[3..7].try_into().unwrap());
+        assert_eq!((P78_REPLACE_AFTER_STAGE2.rva + 7).wrapping_add_signed(disp_after_s2 as isize), 0x0840_DC78);
+        let disp_at_1f86 = i32::from_le_bytes(P78_REPLACE_AT_1F86.expected[2..6].try_into().unwrap());
+        assert_eq!((P78_REPLACE_AT_1F86.rva + 7).wrapping_add_signed(disp_at_1f86 as isize), 0x0840_D8B2);
+        assert_eq!(P78_REPLACE_AT_1F86.rva + P78_REPLACE_AT_1F86.expected.len(), P78_STAGE3B_JNE_RVA);
+        assert_eq!(SITE_P78_AT_225C.rva + 5, P78_FREE_VECS_RVA);
         let request = P11_TARGET_CHECKS.iter().find(|c| c.rva == 0x0125_9248).unwrap();
         let cleanup = P11_TARGET_CHECKS.iter().find(|c| c.rva == P11_CLEANUP).unwrap();
         let call_target = |check: &ByteCheck, offset: usize| {
@@ -1121,12 +1138,12 @@ mod tests {
 
         // The duplicate instance is not Part A: it runs unsplit.
         let kind = classify_exec_phase(at(&dup), 0x015B_4AA0, 1);
-        assert_eq!(kind, ExecKind { light: 4, p11: 0, rt_bvh: false });
-        assert_eq!(split_part_bits(kind), (0, 0));
+        assert_eq!(kind, ExecKind { light: 4, p11: 0, p78: 0, rt_bvh: false });
+        assert_eq!(split_part_bits(kind), (0, 0, 0));
         // The injected instance is Part A exactly once.
         let kind = classify_exec_phase(at(&first), 0x015B_4AA0, 1);
         assert_eq!(kind.light, 1);
-        assert_eq!(split_part_bits(kind), (LIGHT_PART_A, 0));
+        assert_eq!(split_part_bits(kind), (LIGHT_PART_A, 0, 0));
         assert_eq!(classify_exec_phase(at(&first), 0x015B_4AA0, 1).light, 4);
         assert_eq!(classify_exec_phase(PART_B_PHASE.addr(), 0, 1).light, 2);
 
@@ -1426,6 +1443,344 @@ mod tests {
             assert_eq!(gctx[0x1237C], 2);
         }
     }
+
+    static P78_SPLIT_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn p78_split_tracks_exact_source_instance_rejects_arg0_and_waits_for_drain() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        P78_IN_FLIGHT.store(0, Ordering::Release);
+        P78_SRC_PHASE.store(0, Ordering::Release);
+
+        let base = 0x30_0000_0000usize;
+        let p78_fn = base + P78_ENTRY_RVA;
+        let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 60 + n as u32)).collect();
+        let at = |p: &RagePhase| std::ptr::from_ref(p) as usize;
+
+        // `pid=0x25` (`arg_u32 == 0` Swiss-table flip/reset) and `pid=0x4E` with `arg_u32 == 0` must NOT be split.
+        let flip_phase = Box::new(RagePhase { dep_sem: 0, fn_ptr: p78_fn, this_ptr: 0x7700, arg_u32: 0, phase_id: 0x25, _pad: [0; 4] });
+        let zero_arg = Box::new(RagePhase { dep_sem: 0, fn_ptr: p78_fn, this_ptr: 0x7700, arg_u32: 0, phase_id: 0x4E, _pad: [0; 4] });
+        let no_split_ring = [at(&others[0]), at(&flip_phase), at(&zero_arg), at(&others[1]), at(&others[2])];
+        let no_split_list = FakeList::new(&no_split_ring);
+        assert!(!inject_p78_split(no_split_list.addr(), base));
+        assert_eq!(no_split_list.ring(), no_split_ring);
+        assert_eq!(P78_IN_FLIGHT.load(Ordering::Acquire), 0);
+
+        // Normal `phase=78` (`pid=0x4E`, `arg_u32 != 0`) splits once; duplicate instance stays unsplit.
+        let first = fake_phase(0, p78_fn, 0x4E);
+        let dup = fake_phase(0, p78_fn, 0x4E);
+        let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
+        let list = FakeList::new(&ring);
+        assert!(inject_p78_split(list.addr(), base));
+        assert_eq!(list.ring(), [ring[0], ring[1], P78_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
+        assert_eq!(P78_SRC_PHASE.load(Ordering::Acquire), at(&first));
+        assert_eq!(P78_IN_FLIGHT.load(Ordering::Acquire), P78_PART_A | P78_PART_B);
+        assert_eq!(phase_seed_kind(at(&first)), PhaseSeedKind::P78A);
+        assert_eq!(phase_seed_kind(P78_B_PHASE.addr()), PhaseSeedKind::P78B);
+        assert_eq!(phase_seed_kind(at(&dup)), PhaseSeedKind::Normal);
+
+        // Before Stage 1 finishes, `P78_B_PHASE` must evaluate as unready so workers don't hoist/stall on it.
+        // SAFETY: `P78_B_PHASE` is a live static `RagePhase` with `dep_sem == 0`.
+        unsafe {
+            assert!(!lpt_eval_phase(P78_B_PHASE.addr(), base, false, false, true).0);
+            p78_signal_stage1();
+            assert!(lpt_eval_phase(P78_B_PHASE.addr(), base, false, false, true).0);
+        }
+
+        let dup_kind = classify_exec_phase(at(&dup), P78_ENTRY_RVA, 0x4E);
+        assert_eq!(dup_kind, ExecKind { light: 0, p11: 0, p78: 3, rt_bvh: true });
+        assert_eq!(split_part_bits(dup_kind), (0, 0, 0));
+
+        let a_kind = classify_exec_phase(at(&first), P78_ENTRY_RVA, 0x4E);
+        assert_eq!(a_kind, ExecKind { light: 0, p11: 0, p78: 1, rt_bvh: true });
+        assert_eq!(split_part_bits(a_kind), (0, 0, P78_PART_A));
+        assert_eq!(classify_exec_phase(at(&first), P78_ENTRY_RVA, 0x4E).p78, 3);
+
+        let b_kind = classify_exec_phase(P78_B_PHASE.addr(), 0, 0x4E);
+        assert_eq!(b_kind, ExecKind { light: 0, p11: 0, p78: 2, rt_bvh: true });
+        assert_eq!(split_part_bits(b_kind), (0, 0, P78_PART_B));
+
+        // Part B still in flight: next frame stays unsplit.
+        release_split_part(&P78_IN_FLIGHT, P78_PART_A);
+        let next = FakeList::new(&ring);
+        assert!(!inject_p78_split(next.addr(), base));
+        assert_eq!(next.ring(), ring);
+
+        // Both drained: next frame splits cleanly.
+        release_split_part(&P78_IN_FLIGHT, P78_PART_B);
+        assert!(inject_p78_split(next.addr(), base));
+        assert!(take_split_source(&P78_SRC_PHASE, at(&first)));
+        p78_signal_all_done();
+        P78_IN_FLIGHT.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn p78_vec_handoff_captures_frame_slices_independently() {
+        let mut frame = vec![0u8; 0x828];
+        let mut src1 = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC];
+        let mut src2 = [0xCAFE_BABEu64, 0xDEAD_BEEF];
+        let mut src3 = [0x12u8, 0x34, 0x56, 0x78, 0x9A];
+        let mut src4 = [[1u64, 2, 3], [4, 5, 6]];
+
+        let fbase = frame.as_mut_ptr() as usize;
+        // SAFETY: `frame` covers `0..0x828`; offsets match `0x016E_F290`'s vector headers.
+        unsafe {
+            *((fbase + 0x2E8) as *mut usize) = src1.as_ptr() as usize;
+            *((fbase + 0x2E4) as *mut u32) = src1.len() as u32;
+            *((fbase + 0x1D8) as *mut usize) = src2.as_ptr() as usize;
+            *((fbase + 0x1D4) as *mut u32) = src2.len() as u32;
+            *((fbase + 0x0C0) as *mut usize) = src3.as_ptr() as usize;
+            *((fbase + 0x0BC) as *mut u32) = src3.len() as u32;
+            *((fbase + 0x478) as *mut usize) = src4.as_ptr() as usize;
+            *((fbase + 0x474) as *mut u32) = src4.len() as u32;
+        }
+
+        let mut handoff = P78VecHandoff::new();
+        // SAFETY: `frame` holds valid pointers and lengths to `src1..src4`.
+        unsafe { handoff.capture_from_frame(fbase) };
+
+        // Mutate original stack/heap buffers as Part A would when returning/freeing.
+        src1.fill(0);
+        src2.fill(0);
+        src3.fill(0);
+        src4.fill([0; 3]);
+
+        assert_eq!(handoff.pt_len[0].len, 3);
+        assert_eq!(handoff.pt_len[1].len, 2);
+        assert_eq!(handoff.pt_len[2].len, 5);
+        assert_eq!(handoff.pt_len[3].len, 2);
+        // SAFETY: `handoff` owns the copied slices pointed to by `pt_len`.
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(handoff.pt_len[0].ptr as *const u64, 3),
+                &[0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC],
+            );
+            assert_eq!(std::slice::from_raw_parts(handoff.pt_len[1].ptr as *const u64, 2), &[0xCAFE_BABE, 0xDEAD_BEEF]);
+            assert_eq!(std::slice::from_raw_parts(handoff.pt_len[2].ptr as *const u8, 5), &[0x12, 0x34, 0x56, 0x78, 0x9A]);
+            assert_eq!(std::slice::from_raw_parts(handoff.pt_len[3].ptr as *const [u64; 3], 2), &[[1, 2, 3], [4, 5, 6]]);
+        }
+
+        // Empty / null headers clear cleanly.
+        frame.fill(0);
+        unsafe { handoff.capture_from_frame(fbase) };
+        assert!(handoff.pt_len.iter().all(|v| v.len == 0));
+    }
+
+    #[test]
+    fn p78_sync_stages_unblock_waiters_in_order() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        let epoch = p78_sync_reset();
+        let stage_reached = std::sync::Arc::new(AtomicU32::new(0));
+        let sr = std::sync::Arc::clone(&stage_reached);
+
+        let worker = std::thread::spawn(move || {
+            TLS_P78_EPOCH.with(|c| c.set(epoch));
+            p78_wait_stage(1);
+            sr.store(1, Ordering::Release);
+            p78_wait_stage(2);
+            sr.store(2, Ordering::Release);
+            p78_wait_stage(3);
+            sr.store(3, Ordering::Release);
+        });
+
+        p78_signal_stage1();
+        while stage_reached.load(Ordering::Acquire) < 1 {
+            std::thread::yield_now();
+        }
+        p78_signal_stage2();
+        while stage_reached.load(Ordering::Acquire) < 2 {
+            std::thread::yield_now();
+        }
+        p78_signal_stage3a();
+        worker.join().unwrap();
+        assert_eq!(stage_reached.load(Ordering::Acquire), 3);
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct P78TrampolineObserved {
+        zf: u64,
+        tls: usize,
+        p1: usize,
+        n1: u64,
+        p2: usize,
+        n2: u64,
+        p3: usize,
+        n3: u64,
+        p4: usize,
+        n4: u64,
+    }
+
+    #[unsafe(no_mangle)]
+    static P78_TEST_OBS_PTR: AtomicUsize = AtomicUsize::new(0);
+
+    // Simulates `0x16f1f8d` (checking alignment, ZF from `cmp byte [P78_BASE + 0x0840D8B2], 1`,
+    // and every live-in stack slot) and returns via the exact `0x16f2a99..0x16f2b09` epilog.
+    std::arch::global_asm!(
+        "
+        .globl larp_test_p78_target
+    larp_test_p78_target:
+        sete al
+        movzx eax, al
+        test rsp, 15
+        jnz 2f
+        mov r11, qword ptr [rip + {obs_ptr}]
+        mov [r11 + 0x00], rax
+        mov rcx, [rsp + 0xf0]
+        mov [r11 + 0x08], rcx
+        mov rcx, [rsp + 0x2e8]
+        mov [r11 + 0x10], rcx
+        mov ecx, [rsp + 0x2e4]
+        mov [r11 + 0x18], rcx
+        mov rcx, [rsp + 0x1d8]
+        mov [r11 + 0x20], rcx
+        mov ecx, [rsp + 0x1d4]
+        mov [r11 + 0x28], rcx
+        mov rcx, [rsp + 0x0c0]
+        mov [r11 + 0x30], rcx
+        mov ecx, [rsp + 0x0bc]
+        mov [r11 + 0x38], rcx
+        mov rcx, [rsp + 0x478]
+        mov [r11 + 0x40], rcx
+        mov ecx, [rsp + 0x474]
+        mov [r11 + 0x48], rcx
+        # Clobber callee-saved GPRs to prove the 0x828 epilog restores them all.
+        xor rbx, rbx
+        xor rbp, rbp
+        xor rdi, rdi
+        xor rsi, rsi
+        xor r12, r12
+        xor r13, r13
+        xor r14, r14
+        xor r15, r15
+        # Exact retail 0x16f2a99..0x16f2b09 epilog.
+        movaps xmm6, [rsp + 0x780]
+        movaps xmm7, [rsp + 0x790]
+        movaps xmm8, [rsp + 0x7a0]
+        movaps xmm9, [rsp + 0x7b0]
+        movaps xmm10, [rsp + 0x7c0]
+        movaps xmm11, [rsp + 0x7d0]
+        movaps xmm12, [rsp + 0x7e0]
+        movaps xmm13, [rsp + 0x7f0]
+        movaps xmm14, [rsp + 0x800]
+        movaps xmm15, [rsp + 0x810]
+        add rsp, 0x828
+        pop rbx
+        pop rbp
+        pop rdi
+        pop rsi
+        pop r12
+        pop r13
+        pop r14
+        pop r15
+        vzeroupper
+        ret
+    2:
+        ud2
+        ",
+        obs_ptr = sym P78_TEST_OBS_PTR,
+    );
+
+    unsafe extern "C" {
+        fn larp_test_p78_target();
+    }
+
+    #[test]
+    fn p78_part_b_run_trampoline_sets_frame_flags_and_restores_regs() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        let mut async_flag: u8 = 0;
+        let fake_base = (&raw mut async_flag as usize).wrapping_sub(0x0840_D8B2);
+        P78_BASE.store(fake_base, Ordering::Release);
+
+        let vecs = [
+            P78VecPtLen { ptr: 0x1111_0001, len: 11, _pad: 0 },
+            P78VecPtLen { ptr: 0x2222_0002, len: 22, _pad: 0 },
+            P78VecPtLen { ptr: 0x3333_0003, len: 33, _pad: 0 },
+            P78VecPtLen { ptr: 0x4444_0004, len: 44, _pad: 0 },
+        ];
+
+        for expected_flag in [0u8, 1u8] {
+            let mut obs = P78TrampolineObserved::default();
+            P78_TEST_OBS_PTR.store(&raw mut obs as usize, Ordering::Release);
+            // SAFETY: `P78_BASE + 0x0840D8B2` points to `async_flag`, `vecs` has 4 entries,
+            // and `larp_test_p78_target` unwinds via the exact `0x828` epilog.
+            unsafe {
+                std::ptr::write_volatile(&raw mut async_flag, expected_flag);
+                larp_p78_part_b_run(0xDEAD_C0DE_0000_00F0, vecs.as_ptr(), larp_test_p78_target as *const () as usize);
+            }
+            assert_eq!(obs.zf, u64::from(expected_flag == 1));
+            assert_eq!(obs.tls, 0xDEAD_C0DE_0000_00F0);
+            assert_eq!((obs.p1, obs.n1), (0x1111_0001, 11));
+            assert_eq!((obs.p2, obs.n2), (0x2222_0002, 22));
+            assert_eq!((obs.p3, obs.n3), (0x3333_0003, 33));
+            assert_eq!((obs.p4, obs.n4), (0x4444_0004, 44));
+        }
+    }
+
+    std::arch::global_asm!(
+        "
+        .globl larp_test_site_225c
+    larp_test_site_225c:
+        push rbx
+        sub rsp, 0x20
+        mov rbx, rsp
+        jmp larp_p78_at_225c
+        .globl larp_test_resume_2261
+    larp_test_resume_2261:
+        cmp rbx, rsp
+        jne 2f
+        mov eax, 100
+        add rsp, 0x20
+        pop rbx
+        ret
+        .globl larp_test_epilog_225c
+    larp_test_epilog_225c:
+        cmp rbx, rsp
+        jne 2f
+        mov eax, 200
+        add rsp, 0x20
+        pop rbx
+        ret
+    2:
+        ud2
+        "
+    );
+
+    unsafe extern "C" {
+        fn larp_test_site_225c() -> u32;
+        fn larp_test_resume_2261();
+        fn larp_test_epilog_225c();
+    }
+
+    #[test]
+    fn p78_at_225c_stub_runs_callee_and_routes_part_b_to_epilog() {
+        let _guard = P78_SPLIT_TEST.lock().unwrap();
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn fake_bfaea0() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        P78_BFAEA0_TARGET.store(fake_bfaea0 as *const () as usize, Ordering::Release);
+        P78_RESUME_2261.store(larp_test_resume_2261 as *const () as usize, Ordering::Release);
+        let saved_base = LPT_BASE.load(Ordering::Acquire);
+        LPT_BASE.store(
+            (larp_test_epilog_225c as *const () as usize).wrapping_sub(P78_EPILOG_RVA),
+            Ordering::Release,
+        );
+
+        TLS_P78_ROLE.with(|c| c.set(0));
+        // SAFETY: `larp_test_site_225c` aligns rsp and handles both resume and epilog targets.
+        assert_eq!(unsafe { larp_test_site_225c() }, 100);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        TLS_P78_ROLE.with(|c| c.set(2));
+        // SAFETY: Part B redirects to `LPT_BASE + P78_EPILOG_RVA` == `larp_test_epilog_225c`.
+        assert_eq!(unsafe { larp_test_site_225c() }, 200);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+
+        TLS_P78_ROLE.with(|c| c.set(0));
+        LPT_BASE.store(saved_base, Ordering::Release);
+    }
 }
 
 unsafe extern "C" {
@@ -1716,22 +2071,29 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     } else {
         false
     };
+    let p78_split = if base != 0 && p78_split_installed() {
+        inject_p78_split(list, base)
+    } else {
+        false
+    };
     SPLIT_ACTIVE_THIS_FRAME.store(split, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    P78_SPLIT_ACTIVE_THIS_FRAME.store(p78_split, Ordering::Release);
     let result = original(list, b, c, d);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
     // its address or exact source instance, its tier fixed at injection),
     // and the next frame splits only once every part has finished
-    // (`LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT`); the flags only weigh the
-    // scheduling of this frame's waves.
+    // (`LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT` / `P78_IN_FLIGHT`); the flags only
+    // weigh the scheduling of this frame's waves.
     lpt_flush_pending_wakes();
     SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    P78_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     result
 }
 
@@ -2112,6 +2474,91 @@ const P11_TARGET_CHECKS: [ByteCheck; 7] = [
     },
 ];
 
+// Retail 1.0.2.1 byte-verified `phase=78` (RT BVH, `0x0093_CD10` -> `0x016E_F290`) split sites.
+// Pipeline inside `0x016E_F290` (`cl == 1`):
+//   Stage 1  (`0x16ef305..0x16f085f`): RT bucket gather (`0x3261fd0`), Swiss-table populate,
+//                                       4 stack-backed small-vectors (`vec1..vec4`), 5 aux uploads.
+//   Stage 2  (`0x16f085f..0x16f1bcf`): per-entity `0xb0` shader table, `0x503ca90` vertex-buffer
+//                                       descriptor patch on `[rsi+0x28]`, entity transform write.
+//   Stage 3A (`0x16f1d0d..0x16f1f86`): transform writeback + `0xb0` upload + `0x52dd400` upload.
+//   Stage 3B (`0x16f1f86..0x16f2220`): `0x3260db0`:
+//     - 3B-First  (`..0x3261714`): per-entity skinning compute dispatches (reads Stage 1 only;
+//                                  runs in parallel with Part A's Stage 2).
+//     - 3B-Second (`0x326171d..`): `Rehydrate` + `Build` BLAS/TLAS + `Copy` + trailing dispatches
+//                                  (waits for `STAGE2_DONE`; runs in parallel with Part A's Stage 3A).
+//   Stage 4  (`0x16f2220..0x16f2261`): `0x54933c0` Swiss-table GC + `[0x840d8a0] ^= 1` + `0xbfaea0`
+//                                       (waits for `STAGE3A_DONE`).
+const P78_ENTRY_RVA: usize = 0x0093_CD10;
+const P78_BODY_RVA: usize = 0x016E_F290;
+const P78_STAGE3B_JNE_RVA: usize = 0x016F_1F8D;
+const P78_FREE_VECS_RVA: usize = 0x016F_2261;
+const P78_EPILOG_RVA: usize = 0x016F_2A99;
+const P78_MID3B_CALLEE_RVA: usize = 0x04FA_7A90;
+const P78_STAGE4_CALLEE_RVA: usize = 0x0549_33C0;
+const P78_BFAEA0_CALLEE_RVA: usize = 0x00BF_AEA0;
+
+const SITE_P78_BODY_CALL: CallSitePatch =
+    CallSitePatch { name: "p78_body_call", rva: 0x0093_CD9C, expected: [0xE8, 0xEF, 0x24, 0xDB, 0x00] };
+const SITE_P78_3B_MID: CallSitePatch =
+    CallSitePatch { name: "p78_at_3b_mid", rva: 0x0326_1714, expected: [0xE8, 0x77, 0x63, 0xD4, 0x01] };
+const SITE_P78_STAGE4: CallSitePatch =
+    CallSitePatch { name: "p78_at_stage4", rva: 0x016F_2231, expected: [0xE8, 0x8A, 0x11, 0xDA, 0x03] };
+const SITE_P78_AT_225C: CallSitePatch =
+    CallSitePatch { name: "p78_at_225c", rva: 0x016F_225C, expected: [0xE8, 0x3F, 0x8C, 0x50, 0xFF] };
+
+const P78_REPLACE_AFTER_STAGE1: ByteCheck = ByteCheck {
+    name: "p78_after_stage1",
+    rva: 0x016F_085F,
+    expected: &[0x8B, 0x3D, 0xE7, 0x5A, 0xD1, 0x06], // mov edi, dword ptr [rip + 0x6d15ae7] (# 0x14840634c)
+};
+const P78_REPLACE_AFTER_STAGE2: ByteCheck = ByteCheck {
+    name: "p78_after_stage2",
+    rva: 0x016F_1D16,
+    expected: &[0x48, 0x8B, 0x3D, 0x5B, 0xBF, 0xD1, 0x06], // mov rdi, qword ptr [rip + 0x6d1bf5b] (# 0x14840dc78)
+};
+const P78_REPLACE_AT_1F86: ByteCheck = ByteCheck {
+    name: "p78_at_1f86",
+    rva: 0x016F_1F86,
+    expected: &[0x80, 0x3D, 0x25, 0xB9, 0xD1, 0x06, 0x01], // cmp byte ptr [rip + 0x6d1b925], 1 (# 0x14840d8b2)
+};
+
+const P78_TARGET_CHECKS: [ByteCheck; 6] = [
+    ByteCheck {
+        name: "p78 entry thunk",
+        rva: P78_ENTRY_RVA,
+        expected: &[0x48, 0x8B, 0x0D, 0xE1, 0x27, 0xC2, 0x07, 0x85, 0xD2, 0x0F, 0x95, 0xC2, 0xE9, 0x0F, 0x00, 0x00, 0x00],
+    },
+    ByteCheck {
+        name: "p78 body prologue (0x828 frame)",
+        rva: P78_BODY_RVA,
+        expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x08, 0x00, 0x00],
+    },
+    ByteCheck {
+        name: "p78 async branch jne",
+        rva: P78_STAGE3B_JNE_RVA,
+        expected: &[0x0F, 0x85, 0xC3, 0x01, 0x00, 0x00],
+    },
+    ByteCheck {
+        name: "p78 vec cleanup entry",
+        rva: P78_FREE_VECS_RVA,
+        expected: &[0xC7, 0x84, 0x24, 0x74, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    },
+    ByteCheck {
+        name: "p78 epilog xmm6 restore",
+        rva: P78_EPILOG_RVA,
+        expected: &[0xC5, 0xF8, 0x28, 0xB4, 0x24, 0x80, 0x07, 0x00, 0x00],
+    },
+    ByteCheck {
+        name: "p78 epilog stack/gpr restore",
+        rva: 0x016F_2AF3,
+        expected: &[
+            0x48, 0x81, 0xC4, 0x28, 0x08, 0x00, 0x00,
+            0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F,
+            0xC5, 0xF8, 0x77, 0xC3,
+        ],
+    },
+];
+
 /// Subrender worker-queue scheduling mode (`LARP_SUBRENDER_LPT`):
 /// - `Off`: passthrough FIFO (baseline).
 /// - `TopN(n)`: hoist the `n` heaviest ready phases to the front of the
@@ -2191,13 +2638,15 @@ static LPT_PENDING_EVENTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 1
 
 /// Lock-free EMA duration table (microseconds) for dynamic full-wave LPT.
 /// Slots `0..499` = mixed `(pid, fn_rva)` (or `pid & 0x7F` when `LARP_LPT_DYNAMIC_POP=0`);
-/// `500..506` = split sub-phases.
+/// `500..508` = split sub-phases.
 const EMA_LIGHT_A: usize = 500;
 const EMA_LIGHT_A2: usize = 501;
 const EMA_LIGHT_B: usize = 502;
 const EMA_LIGHT_C: usize = 503;
 const EMA_P11_A: usize = 504;
 const EMA_P11_B: usize = 505;
+const EMA_P78_A: usize = 506;
+const EMA_P78_B: usize = 507;
 const LPT_HEAVY_US: u32 = 1_200;
 const LPT_EMA_CLAMP_US: u32 = 50_000;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
@@ -2454,6 +2903,7 @@ thread_local! {
     static TLS_DYN_HOISTED: Cell<bool> = const { Cell::new(false) };
     static TLS_B_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
     static TLS_C_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
+    static TLS_P78_B_BLOCKED_US: Cell<u64> = const { Cell::new(0) };
 }
 
 fn lpt_dynamic_pop_enabled() -> bool {
@@ -2505,10 +2955,14 @@ fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
         EMA_LIGHT_C
     } else if phase == P11_B_PHASE.addr() {
         EMA_P11_B
+    } else if phase == P78_B_PHASE.addr() {
+        EMA_P78_B
     } else if is_split_source(&LIGHT_SRC_PHASE, phase) {
         EMA_LIGHT_A
     } else if is_split_source(&P11_SRC_PHASE, phase) {
         EMA_P11_A
+    } else if is_split_source(&P78_SRC_PHASE, phase) {
+        EMA_P78_A
     } else {
         let fn_rva = fn_ptr.wrapping_sub(base);
         if lpt_dynamic_pop_enabled() {
@@ -2562,6 +3016,9 @@ enum PhaseSeedKind {
     /// The exact `phase=11` instance split this frame (P11 Part A).
     P11A,
     P11B,
+    /// The exact `phase=78` instance split this frame (P78 Part A).
+    P78A,
+    P78B,
     Normal,
 }
 
@@ -2574,6 +3031,7 @@ fn lpt_resolve_weight(
     split_3way: bool,
     split_4way: bool,
     p11_split: bool,
+    p78_split: bool,
     pid: u32,
     fn_rva: usize,
 ) -> u32 {
@@ -2588,8 +3046,10 @@ fn lpt_resolve_weight(
         PhaseSeedKind::LightC => 5_500,
         PhaseSeedKind::P11A if p11_split => 4_800,
         PhaseSeedKind::P11B => 5_200,
+        PhaseSeedKind::P78A if p78_split => 4_200,
+        PhaseSeedKind::P78B => 3_800,
         // A duplicate instance of a split phase's function is weighed unsplit.
-        PhaseSeedKind::LightA | PhaseSeedKind::P11A | PhaseSeedKind::Normal => {
+        PhaseSeedKind::LightA | PhaseSeedKind::P11A | PhaseSeedKind::P78A | PhaseSeedKind::Normal => {
             u32::from(lpt_phase_weight(pid, fn_rva)) * 100
         }
     }
@@ -2605,10 +3065,14 @@ fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
         PhaseSeedKind::LightC
     } else if phase == P11_B_PHASE.addr() {
         PhaseSeedKind::P11B
+    } else if phase == P78_B_PHASE.addr() {
+        PhaseSeedKind::P78B
     } else if is_split_source(&LIGHT_SRC_PHASE, phase) {
         PhaseSeedKind::LightA
     } else if is_split_source(&P11_SRC_PHASE, phase) {
         PhaseSeedKind::P11A
+    } else if is_split_source(&P78_SRC_PHASE, phase) {
+        PhaseSeedKind::P78A
     } else {
         PhaseSeedKind::Normal
     }
@@ -2725,6 +3189,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+                let p78_split = P78_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
                 let mut dep_total = 0u32;
                 let mut dep_ready = 0u32;
                 let mut dep_neg = 0u32;
@@ -2756,7 +3221,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                             if is_ready {
                                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                                 let pid = ((phase + 0x1C) as *const u32).read();
-                                if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
+                                if (phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire))
+                                    || (phase == P78_B_PHASE.addr() && !P78_STAGE1_FAST.load(Ordering::Acquire))
+                                {
                                     0
                                 } else {
                                     let ema = if use_ema {
@@ -2772,6 +3239,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                         split_3way,
                                         split_4way,
                                         p11_split,
+                                        p78_split,
                                         pid,
                                         fn_rva,
                                     )
@@ -2840,7 +3308,8 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
             true
         } else {
             (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
-        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire));
+        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire))
+            && (phase != P78_B_PHASE.addr() || P78_STAGE1_FAST.load(Ordering::Acquire));
         let hoistable = dep_hoistable(ready, dep_sem != 0, allow_dep);
         if !ready && !weigh_blocked {
             return (false, false, 0);
@@ -2865,6 +3334,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            P78_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             pid,
             fn_rva,
         );
@@ -3072,6 +3542,11 @@ fn p11_split_enabled() -> bool {
     *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
+fn p78_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on(std::env::var("LARP_P78_SPLIT").ok().as_deref()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ThreeWaySync {
     None,
@@ -3182,13 +3657,15 @@ static PART_A2_PHASE: StaticPhase = StaticPhase::new(1);
 static PART_B_PHASE: StaticPhase = StaticPhase::new(1);
 static PART_C_PHASE: StaticPhase = StaticPhase::new(1);
 static P11_B_PHASE: StaticPhase = StaticPhase::new(0x0B);
+static P78_B_PHASE: StaticPhase = StaticPhase::new(0x4E);
 
 /// The exact title `RagePhase` split this frame (Part A / A1 of lighting, Part
-/// A of `phase=11`); 0 when none is pending. Set at injection, taken by the
-/// worker that starts it (`take_split_source`), so a second instance of the
-/// same phase function runs unsplit.
+/// A of `phase=11`, Part A of `phase=78`); 0 when none is pending. Set at
+/// injection, taken by the worker that starts it (`take_split_source`), so a
+/// second instance of the same phase function runs unsplit.
 static LIGHT_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
 static P11_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
+static P78_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
 /// Tier of the lighting split set now in flight (2, 3 or 4 ways), set with it.
 static LIGHT_TIER: AtomicU8 = AtomicU8::new(0);
 
@@ -3198,14 +3675,18 @@ static LIGHT_TIER: AtomicU8 = AtomicU8::new(0);
 /// are never reused under a running part.
 static LIGHT_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 static P11_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static P78_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
 const LIGHT_PART_A: u32 = 1 << 0;
 const LIGHT_PART_A2: u32 = 1 << 1;
 const LIGHT_PART_B: u32 = 1 << 2;
 const LIGHT_PART_C: u32 = 1 << 3;
 const P11_PART_A: u32 = 1 << 0;
 const P11_PART_B: u32 = 1 << 1;
+const P78_PART_A: u32 = 1 << 0;
+const P78_PART_B: u32 = 1 << 1;
 static LIGHT_UNDRAINED_SKIPS: AtomicU64 = AtomicU64::new(0);
 static P11_UNDRAINED_SKIPS: AtomicU64 = AtomicU64::new(0);
+static P78_UNDRAINED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the parts in `mask` in flight if the previous set has drained;
 /// false (and nothing changed) while any part of it still runs or is queued.
@@ -3254,12 +3735,28 @@ static SPLIT_3WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static SPLIT_4WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P78_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+static P78_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P11_EPOCH: AtomicU64 = AtomicU64::new(0);
 static P11_READY_FAST: AtomicBool = AtomicBool::new(true);
 static P11_SYNC: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, true)), Condvar::new());
 static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
+static P78_EPOCH: AtomicU64 = AtomicU64::new(0);
+static P78_STAGE1_FAST: AtomicBool = AtomicBool::new(true);
+static P78_STAGE2_FAST: AtomicBool = AtomicBool::new(true);
+static P78_STAGE3A_FAST: AtomicBool = AtomicBool::new(true);
+// (epoch, stage1_done, stage2_done, stage3a_done)
+static P78_SYNC: (Mutex<(u64, bool, bool, bool)>, Condvar) =
+    (Mutex::new((0, true, true, true)), Condvar::new());
+static P78_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_A_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_B_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_S1_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_S2_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_S3A_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_B_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
@@ -3293,6 +3790,18 @@ static LIGHT_63B4_RESUME: AtomicUsize = AtomicUsize::new(0);
 static P11_58_RESUME: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static P11_6D_RESUME: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_BASE: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_RESUME_0865: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_RESUME_1D1D: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_RESUME_1F8D: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_RESUME_2261: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static P78_BFAEA0_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 // Lightweight optional profiler counters (`LARP_LIGHTING_PROF=1`)
 static LIGHT_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -3312,6 +3821,13 @@ thread_local! {
     static TLS_LIGHT_TIER: Cell<u8> = const { Cell::new(0) };
     /// 0 = normal/unsplit, 1 = P11 Part A (0x58..0x6c), 2 = P11 Part B (0x6d..0x6f)
     static TLS_P11_ROLE: Cell<u8> = const { Cell::new(0) };
+    /// 0 = normal/unsplit, 1 = P78 Part A (Stage 1 + Stage 2 + Stage 3A),
+    /// 2 = P78 Part B (Stage 3B + Stage 4)
+    static TLS_P78_ROLE: Cell<u8> = const { Cell::new(0) };
+    static TLS_P78_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static TLS_P78_A_T0: Cell<u64> = const { Cell::new(0) };
+    static TLS_P78_A_S1: Cell<u64> = const { Cell::new(0) };
+    static TLS_P78_A_S2: Cell<u64> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -3322,6 +3838,11 @@ fn lighting_split_installed() -> bool {
 #[inline]
 fn p11_split_installed() -> bool {
     P11_SPLIT_INSTALLED.load(Ordering::Acquire)
+}
+
+#[inline]
+fn p78_split_installed() -> bool {
+    P78_SPLIT_INSTALLED.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -3485,6 +4006,7 @@ static PART_A2_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_B_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_C_CALLS: AtomicU64 = AtomicU64::new(0);
 static P11_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P78_B_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Entry point of the injected Part A2 `RagePhase` (4-way lighting): invokes
 /// `0x15b4ab0` directly so Prolog runs on Part A2's worker thread and
@@ -3535,6 +4057,19 @@ extern "system" fn p11_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     body(this_ptr, arg_u32)
 }
 
+/// Entry point of the injected `phase=78` Part B `RagePhase`: invokes the
+/// retail `0x0093_CD10` entry thunk so the worker viewport and GPU marker
+/// (`0x29`) are set up normally, then `p78_body_entry` redirects `0x016E_F290`
+/// into `larp_p78_part_b_run` (Stage 3B + Stage 4).
+#[inline(never)]
+extern "system" fn p78_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    P78_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + P78_ENTRY_RVA` (`0x0093_CD10`) is byte-verified before install.
+    let entry: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + P78_ENTRY_RVA) };
+    entry(this_ptr, arg_u32)
+}
+
 /// Detour of `0x4ea5b20(mgr, phase)` (returns a completed `RagePhase` to the
 /// title's intrusive free list). Prevents our static injected phases from ever
 /// entering the title's pool while still clearing `tls[0x10e8] = 0`.
@@ -3543,6 +4078,7 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
         || phase == PART_B_PHASE.addr()
         || phase == PART_C_PHASE.addr()
         || phase == P11_B_PHASE.addr()
+        || phase == P78_B_PHASE.addr()
     {
         // SAFETY: matches byte-verified `0x4ea5b43: mov qword ptr [rax + 0x10e8], 0`.
         unsafe {
@@ -3766,6 +4302,254 @@ fn inject_p11_split(list: usize, base: usize) -> bool {
             entries.add(to).write(entries.add(from).read());
         }
         entries.add((read_idx + 1 + pj + 1) % 128).write(p11_b_addr);
+        write_ptr.write(((write_idx + 1) % 128) as u32);
+        count_ptr.write((count + 1) as u32);
+        true
+    }
+}
+
+/// Pair `(ptr, len)` handed from `phase=78` Part A (end of Stage 1) to Part B
+/// (`larp_p78_part_b_run`) for each of the four stack-backed small-vectors in
+/// `0x016E_F290`'s `0x828` frame.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct P78VecPtLen {
+    ptr: usize,
+    len: u32,
+    _pad: u32,
+}
+
+/// Owned copies of the four `0x016E_F290` Stage-1 vectors so Part A can return
+/// and free its own stack/heap small-vectors independently while Part B reads
+/// immutable snapshots in Stage 3B (`0x3260db0`).
+///
+/// Layout in `0x016E_F290` (`0x828` frame):
+/// - `vec1`: `[rsp + 0x2e8]` ptr, `[rsp + 0x2e4]` len (`u64`, 8 B/elem)
+/// - `vec2`: `[rsp + 0x1d8]` ptr, `[rsp + 0x1d4]` len (`u64`, 8 B/elem)
+/// - `vec3`: `[rsp + 0x0c0]` ptr, `[rsp + 0x0bc]` len (`u8`, 1 B/elem)
+/// - `vec4`: `[rsp + 0x478]` ptr, `[rsp + 0x474]` len (`[u64; 3]`, 24 B/elem)
+struct P78VecHandoff {
+    v1: Vec<u64>,
+    v2: Vec<u64>,
+    v3: Vec<u8>,
+    v4: Vec<[u64; 3]>,
+    pt_len: [P78VecPtLen; 4],
+}
+
+impl P78VecHandoff {
+    const fn new() -> Self {
+        Self {
+            v1: Vec::new(),
+            v2: Vec::new(),
+            v3: Vec::new(),
+            v4: Vec::new(),
+            pt_len: [P78VecPtLen { ptr: 0, len: 0, _pad: 0 }; 4],
+        }
+    }
+
+    /// Captures all four vectors from `frame_rsp` (`0x016E_F290`'s `0x828` frame
+    /// at `0x16f085f`) into owned buffers and refreshes `pt_len`.
+    ///
+    /// # Safety
+    /// `frame_rsp` must point to a live `0x016E_F290` frame (or a test buffer
+    /// >= `0x480` bytes) whose four `(ptr, len)` vector headers reference
+    /// readable memory when `len > 0`.
+    unsafe fn capture_from_frame(&mut self, frame_rsp: usize) {
+        // SAFETY: caller guarantees valid frame and vector backing slices.
+        unsafe {
+            let copy_typed = |ptr_off: usize, len_off: usize| -> (usize, u32) {
+                let ptr = *((frame_rsp + ptr_off) as *const usize);
+                let len = *((frame_rsp + len_off) as *const u32);
+                (ptr, len)
+            };
+
+            let (p1, n1) = copy_typed(0x2E8, 0x2E4);
+            self.v1.clear();
+            if p1 != 0 && n1 > 0 {
+                self.v1.extend_from_slice(std::slice::from_raw_parts(p1 as *const u64, n1 as usize));
+            }
+            self.pt_len[0] = P78VecPtLen { ptr: self.v1.as_ptr() as usize, len: self.v1.len() as u32, _pad: 0 };
+
+            let (p2, n2) = copy_typed(0x1D8, 0x1D4);
+            self.v2.clear();
+            if p2 != 0 && n2 > 0 {
+                self.v2.extend_from_slice(std::slice::from_raw_parts(p2 as *const u64, n2 as usize));
+            }
+            self.pt_len[1] = P78VecPtLen { ptr: self.v2.as_ptr() as usize, len: self.v2.len() as u32, _pad: 0 };
+
+            let (p3, n3) = copy_typed(0x0C0, 0x0BC);
+            self.v3.clear();
+            if p3 != 0 && n3 > 0 {
+                self.v3.extend_from_slice(std::slice::from_raw_parts(p3 as *const u8, n3 as usize));
+            }
+            self.pt_len[2] = P78VecPtLen { ptr: self.v3.as_ptr() as usize, len: self.v3.len() as u32, _pad: 0 };
+
+            let (p4, n4) = copy_typed(0x478, 0x474);
+            self.v4.clear();
+            if p4 != 0 && n4 > 0 {
+                self.v4.extend_from_slice(std::slice::from_raw_parts(p4 as *const [u64; 3], n4 as usize));
+            }
+            self.pt_len[3] = P78VecPtLen { ptr: self.v4.as_ptr() as usize, len: self.v4.len() as u32, _pad: 0 };
+        }
+    }
+}
+
+static P78_VECS: Mutex<P78VecHandoff> = Mutex::new(P78VecHandoff::new());
+
+fn p78_sync_reset() -> u64 {
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = g.0.wrapping_add(1);
+    g.1 = false;
+    g.2 = false;
+    g.3 = false;
+    let epoch = g.0;
+    P78_EPOCH.store(epoch, Ordering::Release);
+    P78_STAGE1_FAST.store(false, Ordering::Release);
+    P78_STAGE2_FAST.store(false, Ordering::Release);
+    P78_STAGE3A_FAST.store(false, Ordering::Release);
+    drop(g);
+    P78_SYNC.1.notify_all();
+    epoch
+}
+
+fn p78_signal_stage1() {
+    if P78_STAGE1_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    drop(g);
+    P78_SYNC.1.notify_all();
+}
+
+fn p78_signal_stage2() {
+    P78_STAGE1_FAST.store(true, Ordering::Release);
+    if P78_STAGE2_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    g.2 = true;
+    drop(g);
+    P78_SYNC.1.notify_all();
+}
+
+fn p78_signal_stage3a() {
+    P78_STAGE1_FAST.store(true, Ordering::Release);
+    P78_STAGE2_FAST.store(true, Ordering::Release);
+    if P78_STAGE3A_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    g.2 = true;
+    g.3 = true;
+    drop(g);
+    P78_SYNC.1.notify_all();
+}
+
+fn p78_signal_all_done() {
+    p78_signal_stage3a();
+}
+
+fn p78_wait_stage(stage: u8) {
+    let ready_fast = match stage {
+        1 => P78_STAGE1_FAST.load(Ordering::Acquire),
+        2 => P78_STAGE2_FAST.load(Ordering::Acquire),
+        _ => P78_STAGE3A_FAST.load(Ordering::Acquire),
+    };
+    if ready_fast {
+        return;
+    }
+    let start = light_prof_now_us();
+    let my_epoch = TLS_P78_EPOCH.with(Cell::get);
+    let mut g = P78_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch
+        && !match stage {
+            1 => g.1,
+            2 => g.2,
+            _ => g.3,
+        }
+    {
+        g = P78_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    TLS_P78_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    if lighting_prof_enabled() {
+        P78_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
+}
+
+/// Scans `run_phases(list)`'s 128-entry ring buffer and inserts `P78_B_PHASE`
+/// immediately after `phase=78` (`0x0093_CD10`, `phase_id == 0x4E`, `arg_u32 != 0`,
+/// parallel flag set) so RAGE 9 submits Part A (Stage 1 + Stage 2 + Stage 3A)
+/// and Part B (Stage 3B + Stage 4) as adjacent GPU command lists in exact order.
+/// Rejects `phase_id == 0x25` / `arg_u32 == 0` (the Swiss-table flip/reset path).
+fn inject_p78_split(list: usize, base: usize) -> bool {
+    if list == 0 || !p78_split_enabled() {
+        return false;
+    }
+    // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
+    unsafe {
+        let entries = (list + 0x50) as *mut usize;
+        let write_ptr = (list + 0x450) as *mut u32;
+        let read_idx = *((list + 0x454) as *const u32) as usize;
+        let count_ptr = (list + 0x458) as *mut u32;
+        let write_idx = write_ptr.read() as usize;
+        let count = count_ptr.read() as usize;
+
+        if count < 4 || count + 1 > 121 || (read_idx + count) % 128 != write_idx % 128 {
+            return false;
+        }
+        let flags = *((list + 0x530) as *const usize);
+        if flags == 0 || *((flags + 0x4E * 4) as *const u32) == 0x8000_0000 {
+            return false;
+        }
+
+        let target_fn = base + P78_ENTRY_RVA;
+        let p78_b_addr = P78_B_PHASE.addr();
+        let mut found_j: Option<usize> = None;
+        for j in 0..count {
+            let slot = (read_idx + 1 + j) % 128;
+            let phase = entries.add(slot).read();
+            if phase == 0 || phase == p78_b_addr {
+                continue;
+            }
+            let fn_ptr = ((phase + 0x08) as *const usize).read();
+            let arg_u32 = ((phase + 0x18) as *const u32).read();
+            let phase_id = ((phase + 0x1C) as *const u32).read();
+            if fn_ptr == target_fn && phase_id == 0x4E && arg_u32 != 0 {
+                found_j = Some(j);
+                break;
+            }
+        }
+        let Some(pj) = found_j else {
+            return false;
+        };
+
+        // The previous frame's P78 parts must have finished before
+        // `P78_B_PHASE`, `P78_VECS`, and `P78_SYNC` are reused.
+        if !claim_split_set(&P78_IN_FLIGHT, P78_PART_A | P78_PART_B) {
+            note_undrained("phase=78", &P78_UNDRAINED_SKIPS, &P78_IN_FLIGHT);
+            return false;
+        }
+
+        let src_phase = entries.add((read_idx + 1 + pj) % 128).read();
+        let src_this = ((src_phase + 0x10) as *const usize).read();
+        let src_arg = ((src_phase + 0x18) as *const u32).read();
+
+        p78_sync_reset();
+        // Only this exact instance becomes P78 Part A (`lpt_exec_task`).
+        P78_SRC_PHASE.store(src_phase, Ordering::Release);
+        P78_B_PHASE.write(p78_part_b_entry as *const () as usize, src_this, src_arg, 0x4E);
+
+        for j in (pj + 1..count).rev() {
+            let from = (read_idx + 1 + j) % 128;
+            let to = (read_idx + 1 + j + 1) % 128;
+            entries.add(to).write(entries.add(from).read());
+        }
+        entries.add((read_idx + 1 + pj + 1) % 128).write(p78_b_addr);
         write_ptr.write(((write_idx + 1) % 128) as u32);
         count_ptr.write((count + 1) as u32);
         true
@@ -4030,6 +4814,135 @@ extern "C" fn on_p11_at_6d() -> usize {
     0
 }
 
+/// Replaces `0x0093_CD9C: call 0x016E_F290` (`SITE_P78_BODY_CALL`).
+/// - When `flag == 0` (`pid=0x25` Swiss-table flip) or `TLS_P78_ROLE == 0`,
+///   invokes the retail `0x016E_F290` directly.
+/// - For Part A (`role == 1`), records optional Stage-1 start time and calls
+///   `0x016E_F290` (which signals Stage 1/2/3A and exits at `0x16f2261`).
+/// - For Part B (`role == 2`), snapshots `P78_VECS.pt_len` (guaranteed ready
+///   because `lpt_exec_task` waited on Stage 1 before entry) and invokes
+///   `larp_p78_part_b_run`, which sets up the exact `0x828` frame and jumps
+///   straight to `0x16f1f8d` (Stage 3B + Stage 4).
+extern "system" fn p78_body_entry(flag: u8) {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let role = TLS_P78_ROLE.with(Cell::get);
+    if flag != 0 && role == 2 {
+        let pt_len = P78_VECS.lock().unwrap_or_else(|e| e.into_inner()).pt_len;
+        // SAFETY: `P78_B_PHASE` runs on a subrender worker with live TLS;
+        // `P78_IN_FLIGHT` guarantees `P78_VECS`'s backing buffers stay immutable
+        // until Part B finishes; `P78_STAGE3B_JNE_RVA` and `P78_EPILOG_RVA`
+        // were byte-verified before install.
+        unsafe {
+            let tls = read_tls_base();
+            larp_p78_part_b_run(tls, pt_len.as_ptr(), base + P78_STAGE3B_JNE_RVA);
+        }
+        return;
+    }
+    if flag != 0 && role == 1 && lighting_prof_enabled() {
+        let now = light_prof_now_us();
+        TLS_P78_A_T0.with(|c| c.set(now));
+        TLS_P78_A_S1.with(|c| c.set(now));
+        TLS_P78_A_S2.with(|c| c.set(now));
+    }
+    // SAFETY: `base + P78_BODY_RVA` (`0x016E_F290`) is byte-verified before install.
+    let body: extern "system" fn(u8) = unsafe { std::mem::transmute(base + P78_BODY_RVA) };
+    body(flag);
+}
+
+/// Called by `larp_p78_after_stage1` at `0x16f085f` (end of Stage 1).
+/// Copies the 4 stack-backed small-vectors into `P78_VECS` and signals
+/// `STAGE1_DONE` so Part B can overlap Stage 3B-First with Part A's Stage 2.
+extern "C" fn on_p78_after_stage1(frame_rsp: usize) {
+    if TLS_P78_ROLE.with(Cell::get) != 1 {
+        return;
+    }
+    {
+        let mut handoff = P78_VECS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `frame_rsp` is Part A's live `0x828` frame at `0x16f085f`,
+        // immediately after Stage 1 finished populating `vec1..vec4`.
+        unsafe { handoff.capture_from_frame(frame_rsp) };
+    }
+    if lighting_prof_enabled() {
+        TLS_P78_A_S1.with(|c| c.set(light_prof_now_us()));
+    }
+    p78_signal_stage1();
+}
+
+/// Called by `larp_p78_after_stage2` at `0x16f1d16` (end of Stage 2, after
+/// both the non-empty loop exit and the empty-Stage-2 bypass converge).
+/// Signals `STAGE2_DONE` so Part B can enter Stage 3B-Second (`Rehydrate` +
+/// `Build` BLAS/TLAS) in parallel with Part A's Stage 3A uploads.
+extern "C" fn on_p78_after_stage2() {
+    if TLS_P78_ROLE.with(Cell::get) != 1 {
+        return;
+    }
+    if lighting_prof_enabled() {
+        TLS_P78_A_S2.with(|c| c.set(light_prof_now_us()));
+    }
+    p78_signal_stage2();
+}
+
+/// Called by `larp_p78_at_1f86` at `0x16f1f86` (end of Stage 3A).
+/// For Part A (`role == 1`), signals `STAGE3A_DONE` (unblocking Part B's
+/// Stage 4 Swiss-table GC) and redirects Part A straight to `0x16f2261`
+/// (`P78_FREE_VECS_RVA`) so Part A frees its own 4 vectors and returns.
+extern "C" fn on_p78_at_1f86() -> usize {
+    if TLS_P78_ROLE.with(Cell::get) != 1 {
+        return 0;
+    }
+    if lighting_prof_enabled() {
+        let t_end = light_prof_now_us();
+        let t0 = TLS_P78_A_T0.with(Cell::get);
+        let t1 = TLS_P78_A_S1.with(Cell::get);
+        let t2 = TLS_P78_A_S2.with(Cell::get);
+        if t0 != 0 {
+            P78_PROF_S1_US.fetch_add(t1.saturating_sub(t0), Ordering::Relaxed);
+            P78_PROF_S2_US.fetch_add(t2.saturating_sub(t1), Ordering::Relaxed);
+            P78_PROF_S3A_US.fetch_add(t_end.saturating_sub(t2), Ordering::Relaxed);
+        }
+    }
+    p78_signal_stage3a();
+    LPT_BASE.load(Ordering::Relaxed) + P78_FREE_VECS_RVA
+}
+
+/// Replaces `0x0326_1714: call 0x04FA_7A90` (`SITE_P78_3B_MID`, boundary
+/// between 3B-First skinning dispatches and 3B-Second BVH `Rehydrate`/`Build`).
+/// Part B waits here for `STAGE2_DONE` before `Build` reads `[rsi+0x28]`'s
+/// `VertexBuffer` descriptors patched by Part A's `0x503ca90` in Stage 2.
+extern "system" fn p78_at_3b_mid(rcx: usize) -> u64 {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + P78_MID3B_CALLEE_RVA` (`0x04FA_7A90`) is byte-verified.
+    let f: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(base + P78_MID3B_CALLEE_RVA) };
+    let res = f(rcx);
+    if TLS_P78_ROLE.with(Cell::get) == 2 {
+        p78_wait_stage(2);
+    }
+    res
+}
+
+/// Replaces `0x016F_2231: call 0x0549_33C0` (`SITE_P78_STAGE4`, start of
+/// Stage 4 Swiss-table GC + `[0x840d8a0] ^= 1`). Part B waits for
+/// `STAGE3A_DONE` so Part A has finished all Stage 3A uploads before GC/flip.
+extern "system" fn p78_at_stage4(a: u32, b: u32) -> u64 {
+    if TLS_P78_ROLE.with(Cell::get) == 2 {
+        p78_wait_stage(3);
+    }
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + P78_STAGE4_CALLEE_RVA` (`0x0549_33C0`) is byte-verified.
+    let f: extern "system" fn(u32, u32) -> u64 = unsafe { std::mem::transmute(base + P78_STAGE4_CALLEE_RVA) };
+    f(a, b)
+}
+
+/// Called by `larp_p78_at_225c` right after `0x140bfaea0` returns.
+/// For Part B (`role == 2`), redirects straight to `P78_EPILOG_RVA` (`0x16f2a99`)
+/// so Part B skips `0x16f2261` (vector frees) and never frees `P78_VECS`'s buffers.
+extern "C" fn on_p78_after_bfaea0() -> usize {
+    if TLS_P78_ROLE.with(Cell::get) == 2 {
+        return LPT_BASE.load(Ordering::Relaxed) + P78_EPILOG_RVA;
+    }
+    0
+}
+
 /// Called by `larp_light_at_63b4` (`0x15b63b4: call 0x52d22e0`, right before
 /// `LockRT(1)` + `Marker 0x4e..0x53`, at exact RT-depth=0).
 /// - In 3/4-way split mode, Part B (`role == 2`) signals `PART_B_DONE` and jumps
@@ -4189,6 +5102,11 @@ unsafe extern "C" {
     fn larp_light_at_63b4();
     fn larp_p11_at_58();
     fn larp_p11_at_6d();
+    fn larp_p78_part_b_run(tls: usize, vecs: *const P78VecPtLen, target_jne: usize);
+    fn larp_p78_after_stage1();
+    fn larp_p78_after_stage2();
+    fn larp_p78_at_1f86();
+    fn larp_p78_at_225c();
 }
 
 // The viewport stub replaces a call. Its return address shifts the saved
@@ -4420,6 +5338,206 @@ larp_p11_at_6d:
     resume_p11_6d = sym P11_6D_RESUME,
 );
 
+// Phase=78 (RT BVH, `0x016E_F290`) split trampolines and replace-site stubs.
+//
+// `larp_p78_part_b_run(rcx = tls, rdx = &[P78VecPtLen; 4], r8 = target_jne)`
+// constructs the exact `0x828` callee-saved frame of `0x016E_F290` (matching
+// `0x16ef290..0x16ef2f0` and unwound cleanly by `0x16f2a99..0x16f2b09`),
+// populates the only five live-in stack slots read by `0x16f1f8d..0x16f225c`
+// (`[rsp+0xf0]` = tls and the four `(ptr, len)` vector headers), evaluates
+// `cmp byte ptr [P78_BASE + 0x0840D8B2], 1` so ZF matches `0x16f1f86`, and
+// jumps directly to `target_jne` (`0x16f1f8d`).
+//
+// `larp_p78_after_stage1`, `larp_p78_after_stage2`, and `larp_p78_at_1f86`
+// are entered via `larp_loader::replace` (`jmp`) over single 6- or 7-byte
+// RIP-relative instructions with zero interior branch targets. Each preserves
+// all volatile GPRs and `xmm0..xmm5`, calls its Rust helper, replays the
+// exact displaced instruction via `P78_BASE`, and jumps to the next title
+// instruction (or redirects Part A at `0x16f1f86` to `0x16f2261`).
+//
+// `larp_p78_at_225c` is entered via `SiteHook::Jump` over `0x16f225c: call
+// 0xbfaea0`, calls `0xbfaea0` itself, then routes Part B to `0x16f2a99`
+// (epilog, skipping vector frees) and unsplit execution back to `0x16f2261`.
+std::arch::global_asm!(
+    "
+    .globl larp_p78_part_b_run
+larp_p78_part_b_run:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rsi
+    push rdi
+    push rbp
+    push rbx
+    sub rsp, 0x828
+    movaps [rsp + 0x810], xmm15
+    movaps [rsp + 0x800], xmm14
+    movaps [rsp + 0x7f0], xmm13
+    movaps [rsp + 0x7e0], xmm12
+    movaps [rsp + 0x7d0], xmm11
+    movaps [rsp + 0x7c0], xmm10
+    movaps [rsp + 0x7b0], xmm9
+    movaps [rsp + 0x7a0], xmm8
+    movaps [rsp + 0x790], xmm7
+    movaps [rsp + 0x780], xmm6
+    mov [rsp + 0xf0], rcx
+    mov rax, [rdx + 0x00]
+    mov [rsp + 0x2e8], rax
+    mov eax, [rdx + 0x08]
+    mov [rsp + 0x2e4], eax
+    mov rax, [rdx + 0x10]
+    mov [rsp + 0x1d8], rax
+    mov eax, [rdx + 0x18]
+    mov [rsp + 0x1d4], eax
+    mov rax, [rdx + 0x20]
+    mov [rsp + 0x0c0], rax
+    mov eax, [rdx + 0x28]
+    mov [rsp + 0x0bc], eax
+    mov rax, [rdx + 0x30]
+    mov [rsp + 0x478], rax
+    mov eax, [rdx + 0x38]
+    mov [rsp + 0x474], eax
+    vzeroupper
+    mov r10, qword ptr [rip + {p78_base}]
+    cmp byte ptr [r10 + 0x0840D8B2], 1
+    jmp r8
+
+    .globl larp_p78_after_stage1
+larp_p78_after_stage1:
+    push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 0x88
+    vzeroupper
+    movups [rsp + 0x20], xmm0
+    movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2
+    movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4
+    movups [rsp + 0x70], xmm5
+    lea rcx, [rsp + 0xc0]
+    call {on_after_stage1}
+    movups xmm0, [rsp + 0x20]
+    movups xmm1, [rsp + 0x30]
+    movups xmm2, [rsp + 0x40]
+    movups xmm3, [rsp + 0x50]
+    movups xmm4, [rsp + 0x60]
+    movups xmm5, [rsp + 0x70]
+    add rsp, 0x88
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+    mov rdi, qword ptr [rip + {p78_base}]
+    mov edi, dword ptr [rdi + 0x0840634C]
+    jmp qword ptr [rip + {resume_0865}]
+
+    .globl larp_p78_after_stage2
+larp_p78_after_stage2:
+    push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 0x88
+    vzeroupper
+    movups [rsp + 0x20], xmm0
+    movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2
+    movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4
+    movups [rsp + 0x70], xmm5
+    call {on_after_stage2}
+    movups xmm0, [rsp + 0x20]
+    movups xmm1, [rsp + 0x30]
+    movups xmm2, [rsp + 0x40]
+    movups xmm3, [rsp + 0x50]
+    movups xmm4, [rsp + 0x60]
+    movups xmm5, [rsp + 0x70]
+    add rsp, 0x88
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+    mov rdi, qword ptr [rip + {p78_base}]
+    mov rdi, qword ptr [rdi + 0x0840DC78]
+    jmp qword ptr [rip + {resume_1d1d}]
+
+    .globl larp_p78_at_1f86
+larp_p78_at_1f86:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    sub rsp, 0x80
+    vzeroupper
+    movups [rsp + 0x20], xmm0
+    movups [rsp + 0x30], xmm1
+    movups [rsp + 0x40], xmm2
+    movups [rsp + 0x50], xmm3
+    movups [rsp + 0x60], xmm4
+    movups [rsp + 0x70], xmm5
+    call {on_at_1f86}
+    movups xmm0, [rsp + 0x20]
+    movups xmm1, [rsp + 0x30]
+    movups xmm2, [rsp + 0x40]
+    movups xmm3, [rsp + 0x50]
+    movups xmm4, [rsp + 0x60]
+    movups xmm5, [rsp + 0x70]
+    add rsp, 0x80
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    test rax, rax
+    jnz 1f
+    mov rax, qword ptr [rip + {p78_base}]
+    cmp byte ptr [rax + 0x0840D8B2], 1
+    jmp qword ptr [rip + {resume_1f8d}]
+1:
+    jmp rax
+
+    .globl larp_p78_at_225c
+larp_p78_at_225c:
+    call qword ptr [rip + {bfaea0_target}]
+    sub rsp, 0x20
+    call {on_after_bfaea0}
+    add rsp, 0x20
+    test rax, rax
+    jnz 1f
+    jmp qword ptr [rip + {resume_2261}]
+1:
+    jmp rax
+    ",
+    p78_base = sym P78_BASE,
+    on_after_stage1 = sym on_p78_after_stage1,
+    on_after_stage2 = sym on_p78_after_stage2,
+    on_at_1f86 = sym on_p78_at_1f86,
+    on_after_bfaea0 = sym on_p78_after_bfaea0,
+    resume_0865 = sym P78_RESUME_0865,
+    resume_1d1d = sym P78_RESUME_1D1D,
+    resume_1f8d = sym P78_RESUME_1F8D,
+    resume_2261 = sym P78_RESUME_2261,
+    bfaea0_target = sym P78_BFAEA0_TARGET,
+);
+
 /// Parses `LARP_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
 /// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
 /// critical recording stays ahead of background work while staying strictly
@@ -4505,15 +5623,17 @@ fn restore_current_thread_priority(old: Option<i32>) {
 /// What a worker is about to run.
 /// `light`: 0 = other, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = lighting unsplit, 5 = Part A2 (4-way).
 /// `p11`:   0 = other, 1 = P11 Part A, 2 = P11 Part B, 3 = P11 unsplit.
+/// `p78`:   0 = other, 1 = P78 Part A (Stage 1+2+3A), 2 = P78 Part B (Stage 3B+4), 3 = P78 unsplit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ExecKind {
     light: u8,
     p11: u8,
+    p78: u8,
     rt_bvh: bool,
 }
 
 /// Classifies the phase a worker is about to run: the injected parts by
-/// their static address, and Part A of either split only for the exact
+/// their static address, and Part A of any split only for the exact
 /// instance injected this frame (taken here, so at most once). Any other
 /// instance of the same phase function runs unsplit: it neither skips its
 /// second half nor signals the split's waiters.
@@ -4527,22 +5647,29 @@ fn classify_exec_phase(phase: usize, fn_rva: usize, pid: u32) -> ExecKind {
         kind.light = 3;
     } else if phase == P11_B_PHASE.addr() {
         kind.p11 = 2;
+    } else if phase == P78_B_PHASE.addr() {
+        kind.p78 = 2;
+        kind.rt_bvh = true;
     } else if take_split_source(&LIGHT_SRC_PHASE, phase) {
         kind.light = 1;
     } else if take_split_source(&P11_SRC_PHASE, phase) {
         kind.p11 = 1;
+    } else if take_split_source(&P78_SRC_PHASE, phase) {
+        kind.p78 = 1;
+        kind.rt_bvh = true;
     } else if fn_rva == 0x015B_4AA0 {
         kind.light = 4;
     } else if fn_rva == 0x0125_8AD0 {
         kind.p11 = 3;
-    } else if pid == 0x4E && fn_rva == 0x0093_CD10 {
+    } else if pid == 0x4E && fn_rva == P78_ENTRY_RVA {
+        kind.p78 = 3;
         kind.rt_bvh = true;
     }
     kind
 }
 
-/// The `LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT` bit of a split part (0 if none).
-fn split_part_bits(kind: ExecKind) -> (u32, u32) {
+/// The `LIGHT_IN_FLIGHT` / `P11_IN_FLIGHT` / `P78_IN_FLIGHT` bit of a split part (0 if none).
+fn split_part_bits(kind: ExecKind) -> (u32, u32, u32) {
     let light = match kind.light {
         1 => LIGHT_PART_A,
         2 => LIGHT_PART_B,
@@ -4555,7 +5682,12 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
         2 => P11_PART_B,
         _ => 0,
     };
-    (light, p11)
+    let p78 = match kind.p78 {
+        1 => P78_PART_A,
+        2 => P78_PART_B,
+        _ => 0,
+    };
+    (light, p11, p78)
 }
 
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
@@ -4575,16 +5707,17 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
                 kind = classify_exec_phase(phase, fn_ptr.wrapping_sub(base), pid);
-                ema_slot = Some(match (kind.light, kind.p11) {
-                    (1, _) => EMA_LIGHT_A,
-                    (_, 1) => EMA_P11_A,
+                ema_slot = Some(match (kind.light, kind.p11, kind.p78) {
+                    (1, _, _) => EMA_LIGHT_A,
+                    (_, 1, _) => EMA_P11_A,
+                    (_, _, 1) => EMA_P78_A,
                     _ => lpt_ema_slot(phase, base, fn_ptr, pid),
                 });
             }
         }
     }
-    let (light_kind, p11_kind, is_rt_bvh) = (kind.light, kind.p11, kind.rt_bvh);
-    let (light_part, p11_part) = split_part_bits(kind);
+    let (light_kind, p11_kind, p78_kind, is_rt_bvh) = (kind.light, kind.p11, kind.p78, kind.rt_bvh);
+    let (light_part, p11_part, p78_part) = split_part_bits(kind);
     let is_lighting = light_kind != 0;
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     // The tier of the set this part belongs to, fixed when the set was injected.
@@ -4616,10 +5749,19 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         }
         let p11_role = if p11_kind == 1 || p11_kind == 2 { p11_kind } else { 0 };
         TLS_P11_ROLE.with(|c| c.set(p11_role));
+    } else if p78_kind != 0 {
+        TLS_P78_EPOCH.with(|c| c.set(P78_EPOCH.load(Ordering::Acquire)));
+        if p78_kind == 2 {
+            // Wait for Part A to finish Stage 1 and capture `P78_VECS` before
+            // starting Part B's command list recording.
+            p78_wait_stage(1);
+        }
+        let p78_role = if p78_kind == 1 || p78_kind == 2 { p78_kind } else { 0 };
+        TLS_P78_ROLE.with(|c| c.set(p78_role));
     }
 
     let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-    let t0 = if track_ema || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
+    let t0 = if track_ema || ((is_lighting || p11_kind != 0 || p78_kind != 0) && lighting_prof_enabled()) {
         light_prof_now_us()
     } else {
         0
@@ -4629,6 +5771,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_B_BLOCKED_US.with(|wait| wait.set(0));
     } else if light_kind == 3 {
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
+    } else if p78_kind == 2 {
+        TLS_P78_B_BLOCKED_US.with(|wait| wait.set(0));
     }
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
@@ -4640,11 +5784,12 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         && let Some(slot) = ema_slot
     {
         // Exclude condvar sync wait from LPT's work-duration EMA; otherwise a
-        // waiting Part B or Part C looks heavier than Part A2 and gets hoisted
-        // ahead of its producer in a self-reinforcing convoy.
-        let blocked = match light_kind {
-            2 => TLS_B_BLOCKED_US.with(Cell::get),
-            3 => TLS_C_BLOCKED_US.with(Cell::get),
+        // waiting consumer looks heavier than its producer and gets hoisted
+        // ahead of it in a self-reinforcing convoy.
+        let blocked = match (light_kind, p78_kind) {
+            (2, _) => TLS_B_BLOCKED_US.with(Cell::get),
+            (3, _) => TLS_C_BLOCKED_US.with(Cell::get),
+            (_, 2) => TLS_P78_B_BLOCKED_US.with(Cell::get),
             _ => 0,
         };
         let elapsed = dt.saturating_sub(blocked);
@@ -4710,6 +5855,34 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 }
             }
         }
+    } else if p78_kind != 0 {
+        if p78_kind == 1 {
+            // Deadlock-proof safety net: if Part A exits early by any path, unblock Part B.
+            p78_signal_all_done();
+        }
+        TLS_P78_ROLE.with(|c| c.set(0));
+        if p78_part != 0 {
+            release_split_part(&P78_IN_FLIGHT, p78_part);
+        }
+        if lighting_prof_enabled() && dt >= 200 {
+            if p78_kind == 2 {
+                P78_PROF_B_US.fetch_add(dt, Ordering::Relaxed);
+            } else {
+                P78_PROF_A_US.fetch_add(dt, Ordering::Relaxed);
+                let fr = P78_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                if fr % 120 == 0 {
+                    let a_ms = P78_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let b_ms = P78_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let s1_ms = P78_PROF_S1_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let s2_ms = P78_PROF_S2_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let s3a_ms = P78_PROF_S3A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let wb_ms = P78_PROF_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    tracing::info!(
+                        "P78_SPLIT_PROF (120fr): p78A={a_ms:.2}ms(s1={s1_ms:.2}ms s2={s2_ms:.2}ms s3a={s3a_ms:.2}ms) p78B={b_ms:.2}ms(wait={wb_ms:.2}ms)"
+                    );
+                }
+            }
+        }
     }
     restore_current_thread_priority(prev_prio);
     if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
@@ -4731,9 +5904,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_lpt = mode != LptMode::Off;
     let want_light_split = lighting_split_enabled();
     let want_p11_split = p11_split_enabled();
+    let want_p78_split = p78_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec =
+        want_lpt || want_light_split || want_p11_split || want_p78_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4741,6 +5916,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
     LPT_THREADS.store(threads as u32, Ordering::Relaxed);
     LPT_BASE.store(base, Ordering::Release);
+    P78_BASE.store(base, Ordering::Release);
     let tls_ok = match larp_loader::title_tls_index() {
         Some(tls_idx) => {
             TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
@@ -4758,6 +5934,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     LIGHT_63B4_RESUME.store(base + SITE_LIGHT_63B4.rva + 5, Ordering::Release);
     P11_58_RESUME.store(base + SITE_P11_58.rva + 5, Ordering::Release);
     P11_6D_RESUME.store(base + SITE_P11_6D.rva + 5, Ordering::Release);
+    P78_RESUME_0865.store(base + P78_REPLACE_AFTER_STAGE1.rva + P78_REPLACE_AFTER_STAGE1.expected.len(), Ordering::Release);
+    P78_RESUME_1D1D.store(base + P78_REPLACE_AFTER_STAGE2.rva + P78_REPLACE_AFTER_STAGE2.expected.len(), Ordering::Release);
+    P78_RESUME_1F8D.store(base + P78_STAGE3B_JNE_RVA, Ordering::Release);
+    P78_RESUME_2261.store(base + P78_FREE_VECS_RVA, Ordering::Release);
+    P78_BFAEA0_TARGET.store(base + P78_BFAEA0_CALLEE_RVA, Ordering::Release);
 
     let call = |f: usize| SiteHook::Call(f);
     let jump = |f: usize| SiteHook::Jump(f);
@@ -4804,7 +5985,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
         //    hook, known title TLS index, and byte-verified `safe_free_phase`.
         let splits_eligible = exec_ok && tls_ok && RUN_PHASES.load(Ordering::Acquire) != 0;
-        let free_ok = if splits_eligible && (want_light_split || want_p11_split) {
+        let free_ok = if splits_eligible && (want_light_split || want_p11_split || want_p78_split) {
             match verify_byte_checks(base, &FREE_PHASE_CHECKS) {
                 Ok(()) => match larp_loader::detour(
                     base + FREE_PHASE_RVA,
@@ -4913,6 +6094,51 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             }
         }
 
+        // 6. Phase 78 (RT BVH, `0x0093_CD10` -> `0x016E_F290`) split: verified
+        //    and placed whole or not at all (3 multi-byte replace sites + 4
+        //    call/jump sites with cross-rollback on partial failure).
+        if free_ok && want_p78_split {
+            let replace_sites = [
+                (P78_REPLACE_AFTER_STAGE1, larp_p78_after_stage1 as *const () as usize),
+                (P78_REPLACE_AFTER_STAGE2, larp_p78_after_stage2 as *const () as usize),
+                (P78_REPLACE_AT_1F86, larp_p78_at_1f86 as *const () as usize),
+            ];
+            let call_sites = [
+                (SITE_P78_BODY_CALL, call(p78_body_entry as *const () as usize)),
+                (SITE_P78_3B_MID, call(p78_at_3b_mid as *const () as usize)),
+                (SITE_P78_STAGE4, call(p78_at_stage4 as *const () as usize)),
+                (SITE_P78_AT_225C, jump(larp_p78_at_225c as *const () as usize)),
+            ];
+            let call_checks: Vec<CallSitePatch> = call_sites.iter().map(|&(s, _)| s).collect();
+            let p78 = verify_byte_checks(base, &P78_TARGET_CHECKS)
+                .and_then(|()| verify_call_sites(base, &call_checks))
+                .and_then(|()| install_replace_sites(base, &replace_sites))
+                .and_then(|()| {
+                    if let Err(e) = install_sites(base, &call_sites) {
+                        for (placed, _) in replace_sites.iter().rev() {
+                            if let Err(undo) = restore_replace_site(base, placed) {
+                                tracing::error!(
+                                    "subrender: {} at title+{:#x} could not be restored ({undo}); it stays as a pass-through hook",
+                                    placed.name,
+                                    placed.rva,
+                                );
+                            }
+                        }
+                        return Err(e);
+                    }
+                    Ok(())
+                });
+            match p78 {
+                Ok(()) => {
+                    P78_SPLIT_INSTALLED.store(true, Ordering::Release);
+                    tracing::info!(
+                        "phase=78 split: installed (Part A=Stage1+2+3A, Part B=Stage3B-skin||Stage2 + Stage3B-BVH||Stage3A + Stage4)"
+                    );
+                }
+                Err(e) => tracing::warn!("phase=78 split: not placed, falling back to unsplit: {e}"),
+            }
+        }
+
         tracing::info!(
             "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost}",
             CREDIT_HOOKS_READY.load(Ordering::Relaxed) && lpt_dynamic_pop_enabled(),
@@ -4984,6 +6210,48 @@ unsafe fn install_sites(base: usize, sites: &[(CallSitePatch, SiteHook)]) -> Res
             for (placed, _) in sites[..n].iter().rev() {
                 // SAFETY: placed above by `place_site`.
                 if let Err(undo) = unsafe { restore_site(base, placed) } {
+                    tracing::error!(
+                        "subrender: {} at title+{:#x} could not be restored ({undo}); it stays as a pass-through hook",
+                        placed.name,
+                        placed.rva,
+                    );
+                }
+            }
+            return Err(format!("{} at title+{:#x}: {e}", site.name, site.rva));
+        }
+    }
+    Ok(())
+}
+
+/// Restores the original instruction bytes over a site placed by `larp_loader::replace`.
+///
+/// # Safety
+/// As [`install_replace_sites`]; the site holds what `larp_loader::replace` wrote.
+unsafe fn restore_replace_site(base: usize, site: &ByteCheck) -> Result<(), larp_loader::DetourError> {
+    let at = base + site.rva;
+    // SAFETY: mapped code region verified to cover `site.expected.len()` bytes.
+    let now = unsafe { std::slice::from_raw_parts(at as *const u8, site.expected.len()) }.to_vec();
+    // SAFETY: restores the verified original bytes atomically.
+    unsafe { larp_loader::patch(at, &now, site.expected) }
+}
+
+/// Places a group of multi-byte (`>= 5` bytes) `larp_loader::replace` jump hooks
+/// atomically: verifies all byte signatures before writing any site, and rolls
+/// back already-placed sites in reverse order on failure.
+///
+/// # Safety
+/// `base` is the mapped retail image the sites are for, and no title thread
+/// runs yet.
+unsafe fn install_replace_sites(base: usize, sites: &[(ByteCheck, usize)]) -> Result<(), String> {
+    let checks: Vec<ByteCheck> = sites.iter().map(|&(site, _)| site).collect();
+    // SAFETY: as this function's contract.
+    unsafe { verify_byte_checks(base, &checks)? };
+    for (n, &(site, hook)) in sites.iter().enumerate() {
+        // SAFETY: verified above; single whole instruction with no interior branch targets.
+        if let Err(e) = unsafe { larp_loader::replace(base + site.rva, site.expected, hook) } {
+            for &(placed, _) in sites[..n].iter().rev() {
+                // SAFETY: placed above by `larp_loader::replace`.
+                if let Err(undo) = unsafe { restore_replace_site(base, &placed) } {
                     tracing::error!(
                         "subrender: {} at title+{:#x} could not be restored ({undo}); it stays as a pass-through hook",
                         placed.name,
