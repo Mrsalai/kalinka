@@ -7429,6 +7429,65 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+type ReleaseGroup<T> = (std::sync::Arc<T>, Vec<(usize, usize)>);
+
+/// Both inputs group exact ranges by destination. Keep the first-seen
+/// order of destinations and ranges, including when using the indexes.
+fn release_ranges<'a, T: 'a>(
+    first: &'a [ReleaseGroup<T>],
+    mut more: impl Iterator<Item = (&'a std::sync::Arc<T>, &'a [(usize, usize)])>,
+    mut duplicate: impl FnMut((usize, usize)),
+) -> std::borrow::Cow<'a, [ReleaseGroup<T>]> {
+    let Some(next) = more.next() else {
+        return std::borrow::Cow::Borrowed(first);
+    };
+    let mut all = first.to_vec();
+    let mut by_shadow = FastMap::default();
+    let mut large: FastMap<usize, FastSet<(usize, usize)>> = FastMap::default();
+    for (step, (shadow, ranges)) in std::iter::once(next).chain(more).enumerate() {
+        // A single extra lookup rarely pays for indexing the whole batch.
+        if step >= 32 && all.len() >= 64 && by_shadow.is_empty() {
+            by_shadow.reserve(all.len());
+            for (i, (s, _)) in all.iter().enumerate() {
+                by_shadow.insert(std::sync::Arc::as_ptr(s), i);
+            }
+        }
+        let key = std::sync::Arc::as_ptr(shadow);
+        let index = if by_shadow.is_empty() {
+            all.iter().position(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
+        } else {
+            by_shadow.get(&key).copied()
+        };
+        let Some(index) = index else {
+            if !by_shadow.is_empty() {
+                by_shadow.insert(key, all.len());
+            }
+            all.push((shadow.clone(), ranges.to_vec()));
+            continue;
+        };
+        let list = &mut all[index].1;
+        // Many short groups can build up the same scan cost as one long
+        // group. Once indexed, even a single insertion must update the set.
+        let mut seen = if list.len() + ranges.len() >= 128 && (ranges.len() >= 32 || step >= 32) {
+            Some(large.entry(index).or_insert_with(|| list.iter().copied().collect()))
+        } else {
+            large.get_mut(&index)
+        };
+        for &range in ranges {
+            let fresh = match &mut seen {
+                Some(set) => set.insert(range),
+                None => !list.contains(&range),
+            };
+            if fresh {
+                list.push(range);
+            } else {
+                duplicate(range);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(all)
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -7455,23 +7514,12 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
-    for (shadow, ranges, _) in &flight.closed {
-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, list)) => {
-                for range in ranges {
-                    if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
-                    } else {
-                        list.push(*range);
-                    }
-                }
-            }
-            None => all.push((shadow.clone(), ranges.clone())),
-        }
-    }
-    for (shadow, ranges) in &all {
+    let closed = flight.closed.iter().map(|(shadow, ranges, _)| (shadow, ranges.as_slice()));
+    let all = release_ranges(&flight.back, closed, |range| {
+        let number = flight.number;
+        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+    });
+    for (shadow, ranges) in all.iter() {
         shadow.copy_back_done(ranges);
     }
     #[cfg(feature = "diagnostics")]
@@ -22289,6 +22337,36 @@ mod lazy_touch_and_submit_tests {
         assert!(!meet(&none, &write).order);
         assert!(!meet(&read, &none).order);
         assert!(!meet(&none, &none).order);
+    }
+
+    #[test]
+    fn release_ranges_preserves_order_identity_and_duplicate_reports() {
+        use std::sync::Arc;
+
+        // Equal values in distinct allocations are different destinations.
+        let copies: Vec<_> = (0..96).map(|_| Arc::new(0u8)).collect();
+        let first: Vec<_> = copies[..64].iter().map(|s| (s.clone(), vec![(0, 1)])).collect();
+        let borrowed = release_ranges(&first, std::iter::empty(), |_| unreachable!());
+        assert!(std::ptr::eq(&*borrowed, first.as_slice()));
+
+        let ranges: Vec<_> = (0..256).map(|n| (n, n + 1)).collect();
+        let more = copies.iter().map(|s| (s, &ranges[..1])).chain([
+            (&copies[0], ranges.as_slice()),
+            (&copies[0], &ranges[100..102]),
+            (&copies[79], &ranges[..2]),
+        ]);
+        let mut duplicates = Vec::new();
+        let merged = release_ranges(&first, more, |range| duplicates.push(range));
+        assert_eq!(merged.len(), copies.len());
+        for ((s, _), expected) in merged.iter().zip(&copies) {
+            assert!(Arc::ptr_eq(s, expected));
+        }
+        assert_eq!(merged[0].1, ranges);
+        assert_eq!(merged[79].1, ranges[..2]);
+        assert_eq!(first[0].1, [(0, 1)]);
+        let mut expected = vec![(0, 1); first.len() + 1];
+        expected.extend([(100, 101), (101, 102), (0, 1)]);
+        assert_eq!(duplicates, expected);
     }
 
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
