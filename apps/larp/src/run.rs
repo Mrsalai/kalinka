@@ -282,6 +282,13 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // On unless `LARP_STALE_JOB_GUARD=0`: it acts only at one job call site of
+    // one exact image, on a subject the title would crash or hang on anyway.
+    if std::env::var_os("LARP_STALE_JOB_GUARD").is_some_and(|value| value == "0") {
+        tracing::info!("stale job guard off (LARP_STALE_JOB_GUARD=0)");
+    } else if larp_loader::enable_stale_job_guard(&hash, image.base()) {
+        tracing::info!("stale job guard enabled: a job's call on a destroyed object is skipped");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
