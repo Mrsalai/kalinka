@@ -366,7 +366,7 @@ fn signature_separates_real_differences() {
     );
     macro_rules! bump {($($field:ident),*)=>{$({let mut t=s.clone();t.$field^=1;different(t);})*}}
     bump!(max_wave, float_bits, view_heap, view_title, loop_limit, shader_opt);
-    for field in 0..6 {
+    for field in 0..7 {
         let mut t = s.clone();
         match field {
             0 => t.facts.wine = true,
@@ -374,6 +374,7 @@ fn signature_separates_real_differences() {
             2 => t.facts.loop_exit = true,
             3 => t.facts.uniform_first_lane = true,
             4 => t.facts.promoted_cbv_shift = true,
+            5 => t.facts.loop_tails = true,
             _ => t.facts.kill_exclusions = &[2, 1, 2],
         }
         different(t);

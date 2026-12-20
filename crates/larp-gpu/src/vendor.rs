@@ -73,6 +73,7 @@ pub(crate) struct TranslatorPolicy {
     pub uniform_first_lane: bool,
     pub kill_exclusions: &'static [u64],
     pub promoted_cbv_shift: bool,
+    pub loop_tails: bool,
 }
 
 impl TranslatorPolicy {
@@ -101,6 +102,13 @@ impl TranslatorPolicy {
             },
             promoted_cbv_shift: read("LARP_PROMOTED_CBV_SHIFT")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
+            // Jason Wong, vodka-rdna a51319e: for the AMD driver's structurizer.
+            // Wine translates through dxil-spirv instead, so it keeps the CFG.
+            loop_tails: match read("LARP_LOOP_TAILS").as_deref().map(str::trim) {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => native_amd,
+            },
         }
     }
 }
@@ -374,6 +382,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
+        loop_tails,
     } = policy.translator;
     emit::set_translator_facts(emit::TranslatorFacts {
         wine,
@@ -382,6 +391,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
         uniform_first_lane,
         kill_exclusions,
         promoted_cbv_shift,
+        loop_tails,
     });
     if let Some(slot) = null_slot {
         crate::descriptor::translate_as_host(slot);
@@ -926,11 +936,13 @@ mod tests {
             let facts = TranslatorPolicy::resolve(true, false, GpuFamily::Other, |_| Ok(value.into()));
             assert!(!facts.join_edges && !facts.loop_exit && !facts.uniform_first_lane);
             assert!(!facts.promoted_cbv_shift && facts.kill_exclusions.is_empty() && facts.wine);
+            assert!(!facts.loop_tails);
         }
         for value in ["1", " On ", "true", "YES"] {
             let facts = TranslatorPolicy::resolve(false, false, GpuFamily::Other, |_| Ok(value.into()));
             assert!(facts.promoted_cbv_shift);
             assert_eq!(facts.join_edges, value == "1");
+            assert_eq!(facts.loop_tails, value == "1");
         }
         assert_eq!(GpuFamily::detect(Vendor::Amd, 0x73f0, ""), GpuFamily::Rdna3);
         assert_eq!(
@@ -949,6 +961,37 @@ mod tests {
                 }).translator;
                 assert_eq!(facts.join_edges, setting == "1" || (setting == "bad" && vendor == Vendor::Amd && !wine));
                 assert!(!facts.loop_exit && !facts.uniform_first_lane);
+                assert_eq!(facts.loop_tails, vendor == Vendor::Amd && !wine);
+            }
+        }
+    }
+
+    #[test]
+    fn loop_tails_default_to_native_amd_and_take_overrides() {
+        for (vendor, wine) in [
+            (Vendor::Amd, false),
+            (Vendor::Amd, true),
+            (Vendor::Nvidia, false),
+        ] {
+            for setting in [None, Some(" 0 "), Some("1"), Some("bad")] {
+                let facts = HostPolicy::detect(
+                    vendor,
+                    0x744c,
+                    "",
+                    wine,
+                    || None,
+                    |name| match setting {
+                        Some(v) if name == "LARP_LOOP_TAILS" => Ok(v.into()),
+                        _ => Err(VarError::NotPresent),
+                    },
+                )
+                .translator;
+                let native_amd = vendor == Vendor::Amd && !wine;
+                assert_eq!(
+                    facts.loop_tails,
+                    setting == Some("1") || (setting != Some(" 0 ") && native_amd)
+                );
+                assert_eq!(facts.join_edges, native_amd);
             }
         }
     }
@@ -970,6 +1013,10 @@ mod tests {
             assert_eq!(simulated.facts.wine, fixture.wine);
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
+            assert_eq!(
+                simulated.facts.loop_tails,
+                matches!(profile, Amd | AmdRdna2 | AmdRdna4)
+            );
             assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
             let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
             assert_eq!(simulated.facts.kill_exclusions, excluded);
