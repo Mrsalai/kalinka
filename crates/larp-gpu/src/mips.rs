@@ -2956,10 +2956,11 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default, a background worker places textures under pressure.
+// LARP_COMPACT_TEXTURES=sync places them at submit instead, outside the
+// handles lock, under the same pressure policy. Both publish on submit.
+// 0 disables compaction, and always forces fragmentation checks even
+// without pressure.
 
 /// The most bytes and textures moved at one look under VRAM pressure.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
