@@ -76,6 +76,30 @@ mod ds_input {
     }
 }
 
+fn deserialize_gyro_smoothing<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Int(i64),
+        Text(String),
+        Null,
+    }
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(n)) => Ok(Some(n)),
+        Some(Value::Text(s)) => Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(0),
+            "low" => Some(8),
+            "medium" => Some(16),
+            "high" => Some(32),
+            "" => Some(10),
+            other => Some(other.parse::<i64>().unwrap_or(10)),
+        }),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -115,6 +139,23 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    pub ds_gyro: bool,
+    pub ds_gyro_activation: String,
+    pub ds_gyro_driving: String,
+    pub ds_gyro_space: String,
+    pub ds_gyro_x: Option<i64>,
+    pub ds_gyro_y: Option<i64>,
+    pub ds_gyro_invert_y: bool,
+    #[serde(deserialize_with = "deserialize_gyro_smoothing")]
+    pub ds_gyro_smoothing: Option<i64>,
+    pub ds_gyro_tightening: Option<f32>,
+    pub ds_gyro_deadzone: Option<f32>,
+    pub ds_gyro_accel: Option<f32>,
+    pub ds_gyro_touch: bool,
+    pub ds_gyro_steering: bool,
+    pub ds_gyro_steering_sens: Option<f32>,
+    pub ds_gyro_steering_deadzone: Option<f32>,
+    pub ds_gyro_steering_lock: Option<i64>,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -193,6 +234,22 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            ds_gyro: false,
+            ds_gyro_activation: "l2_hold".into(),
+            ds_gyro_driving: "r3_toggle".into(),
+            ds_gyro_space: "player".into(),
+            ds_gyro_x: Some(100),
+            ds_gyro_y: Some(100),
+            ds_gyro_invert_y: false,
+            ds_gyro_smoothing: Some(10),
+            ds_gyro_tightening: Some(3.0),
+            ds_gyro_deadzone: Some(0.5),
+            ds_gyro_accel: Some(1.0),
+            ds_gyro_touch: false,
+            ds_gyro_steering: false,
+            ds_gyro_steering_sens: Some(1.0),
+            ds_gyro_steering_deadzone: Some(1.5),
+            ds_gyro_steering_lock: Some(45),
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -435,6 +492,71 @@ impl Config {
                 .dstorage_cache_gb
                 .is_none_or(|amount| amount <= MAX_CACHE_GB),
             "DirectStorage cache cap is too large"
+        );
+        ensure!(
+            [options.ds_gyro_x, options.ds_gyro_y]
+                .into_iter()
+                .flatten()
+                .all(|v| (1..=300).contains(&v)),
+            "Choose gyro sensitivity between 1% and 300%"
+        );
+        ensure!(
+            matches!(
+                options.ds_gyro_activation.as_str(),
+                "l2_hold" | "weapon" | "l2_or_weapon" | "always_on"
+            ),
+            "Choose a gyro activation mode"
+        );
+        ensure!(
+            matches!(
+                options.ds_gyro_driving.as_str(),
+                "r3_toggle" | "l2_hold" | "off"
+            ),
+            "Choose a driving gyro mode"
+        );
+        ensure!(
+            matches!(options.ds_gyro_space.as_str(), "player" | "world" | "local"),
+            "Choose a gyro space"
+        );
+        ensure!(
+            options.ds_gyro_smoothing.is_none_or(|v| (0..=50).contains(&v)),
+            "Choose gyro smoothing between 0 ms and 50 ms"
+        );
+        ensure!(
+            options
+                .ds_gyro_tightening
+                .is_none_or(|v| v.is_finite() && (0.0..=20.0).contains(&v)),
+            "Choose small movement stabilization between 0 and 20 °/s"
+        );
+        ensure!(
+            options
+                .ds_gyro_deadzone
+                .is_none_or(|v| v.is_finite() && (0.0..=5.0).contains(&v)),
+            "Choose gyro speed deadzone between 0 and 5 °/s"
+        );
+        ensure!(
+            options
+                .ds_gyro_accel
+                .is_none_or(|v| v.is_finite() && (1.0..=4.0).contains(&v)),
+            "Choose gyro acceleration between 1 and 4×"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_sens
+                .is_none_or(|v| v.is_finite() && (0.2..=5.0).contains(&v)),
+            "Choose gyro steering sensitivity between 0.2 and 5×"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_deadzone
+                .is_none_or(|v| v.is_finite() && (0.0..=15.0).contains(&v)),
+            "Choose gyro steering deadzone between 0 and 15°"
+        );
+        ensure!(
+            options
+                .ds_gyro_steering_lock
+                .is_none_or(|v| (10..=90).contains(&v)),
+            "Choose gyro steering lock angle between 10 and 90°"
         );
         ensure!(
             matches!(
