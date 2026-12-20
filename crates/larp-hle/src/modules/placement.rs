@@ -890,8 +890,9 @@ pub fn effective_frame_threads() -> usize {
 
 /// Caps title thread priority requests on all CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// every logical processor count; MiniXS #501). Keeping title threads at
-/// ABOVE_NORMAL leaves HIGHEST for the layer's submission-critical translators.
+/// every logical processor count; MiniXS #501). The <=12T cap is v0.8.1's
+/// unchanged policy; >12T is extended so HIGHEST stays for the layer's
+/// submission-critical translators.
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -909,7 +910,7 @@ fn title_priority_max() -> Option<i32> {
         tracing::info!(
             max_priority = 1,
             logical,
-            "title thread priority capped at ABOVE_NORMAL (+1) (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+            "title thread priority capped at ABOVE_NORMAL (+1) (MiniXS #501; <=12T unchanged, >12T extended for deferred-list translators; LARP_TITLE_PRIORITY_MAX=off disables)"
         );
         Some(1)
     })

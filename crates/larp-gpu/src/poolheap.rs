@@ -916,11 +916,9 @@ fn try_layout(
             }
             let (a, b) = (&ones[i], &ones[j]);
             let conflict = if alias_fix {
-                incompatible_tiled_depth_pair(
-                    (&a.desc, a.bytes),
-                    (&b.desc, b.bytes),
-                    || common_bytes_on_pages(&a.spans, &b.spans, &pages_of[i], &pages_of[j]),
-                )
+                incompatible_tiled_alias_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || {
+                    common_bytes_on_pages(&a.spans, &b.spans, &pages_of[i], &pages_of[j])
+                })
             } else if tiled {
                 incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
@@ -933,15 +931,8 @@ fn try_layout(
             shares[i][j] = false;
             shares[j][i] = false;
             if alias_fix {
-                let detach = if whole[i] && !whole[j] {
-                    j
-                } else if whole[j] && !whole[i] {
-                    i
-                } else if a.size <= b.size {
-                    i
-                } else {
-                    j
-                };
+                let side = alias_detach_index([whole[i], whole[j]], [a.size, b.size]);
+                let detach = if side == 0 { i } else { j };
                 if whole[detach] {
                     if !pages_of[detach].is_empty() {
                         pages_of[detach].clear();
@@ -973,7 +964,7 @@ fn try_layout(
     }
     if isolated != 0 {
         if alias_fix {
-            tracing::info!(isolated, "alias pool: separated partially overlapping depth pages in the tiled heap");
+            tracing::info!(isolated, "alias pool: separated partially overlapping incompatible tiles in the tiled heap");
         } else {
             tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
         }
@@ -1708,6 +1699,28 @@ fn incompatible_tiled_depth_pair(
     bytes_a != bytes_b || common() < bytes_a
 }
 
+fn incompatible_tiled_alias_pair(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: impl Fn() -> u64,
+) -> bool {
+    incompatible_tiled_depth_pair((a, bytes_a), (b, bytes_b), &common)
+        || incompatible_tiled_2d_pair((a, bytes_a), (b, bytes_b), &common)
+}
+
+/// The non-whole member, or the smaller one when both are whole or both are not.
+fn alias_detach_index(whole: [bool; 2], size: [u64; 2]) -> usize {
+    if whole[0] && !whole[1] {
+        1
+    } else if whole[1] && !whole[0] {
+        0
+    } else if size[0] <= size[1] {
+        0
+    } else {
+        1
+    }
+}
+
 /// A member's tile whose page is detached from sharing (the tile index stays
 /// aligned with the resource's tiles).
 const NO_PAGE: [usize; 2] = [usize::MAX, usize::MAX];
@@ -1972,8 +1985,9 @@ mod reset_tests {
 #[cfg(test)]
 mod overlap_tests {
     use super::{
-        alias_fix_from, allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair,
-        incompatible_tiled_depth_pair, tile_layout, NO_PAGE, PAGE,
+        alias_detach_index, alias_fix_from, allowed_overlap, incompatible_float_alias,
+        incompatible_tiled_2d_pair, incompatible_tiled_alias_pair, incompatible_tiled_depth_pair, tile_layout,
+        NO_PAGE, PAGE,
     };
 
     #[test]
@@ -1985,6 +1999,45 @@ mod overlap_tests {
         for off in ["0", "off", "OFF", " false ", "No"] {
             assert!(!alias_fix_from(Some(off)), "{off:?} disables the fix");
         }
+    }
+
+    #[test]
+    fn alias_fix_separates_both_depth_and_hdr_partial_pairs() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let hdr16 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let hdr11 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let depth = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..hdr16
+        };
+        let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..hdr11 };
+        let full = 4 << 20;
+        let part = 1 << 20;
+        assert!(incompatible_tiled_alias_pair((&hdr16, full), (&hdr11, full), || part));
+        assert!(!incompatible_tiled_alias_pair((&hdr16, full), (&hdr11, full), || full));
+        assert!(incompatible_tiled_alias_pair((&depth, full), (&hdr11, full), || part));
+        assert!(!incompatible_tiled_alias_pair((&depth, full), (&hdr11, full), || full));
+        assert!(!incompatible_tiled_alias_pair((&hdr16, full), (&r8, full), || part));
+    }
+
+    #[test]
+    fn alias_fix_detaches_the_non_whole_or_smaller_partner() {
+        assert_eq!(alias_detach_index([false, false], [2048, 1024]), 1);
+        assert_eq!(alias_detach_index([false, false], [1024, 2048]), 0);
+        assert_eq!(alias_detach_index([false, false], [1024, 1024]), 0);
+        assert_eq!(alias_detach_index([true, false], [2048, 1024]), 1);
+        assert_eq!(alias_detach_index([false, true], [2048, 1024]), 0);
     }
 
     #[test]

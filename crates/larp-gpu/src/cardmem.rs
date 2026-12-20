@@ -956,6 +956,13 @@ mod tests {
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 
     #[test]
+    fn card_memory_policy_constants_are_pinned() {
+        assert_eq!(SHARE_UNDER, 12 * GIB);
+        assert_eq!(CARD_OVER_MOST, 1);
+        assert_eq!(RAISE_FRAMES, 30);
+    }
+
+    #[test]
     fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {
         let invalid = Figures { budget: 0, system: 0, used: 4 * GIB };
         let sample = pressure_figures(Some(invalid));
