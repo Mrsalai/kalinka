@@ -3740,6 +3740,9 @@ pub(crate) struct HostList {
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
+    /// The copy of the colour without the interface this list recorded
+    /// (`crate::hudless`; 0: none), taken at its submission.
+    hudless: AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -10413,6 +10416,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 rt_write_epoch: AtomicU64::new(0),
                 repeat: std::sync::atomic::AtomicU8::new(0),
+                hudless: AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -13997,6 +14001,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
+                // A copy of the colour without the interface it recorded is
+                // the next present's (`crate::hudless`).
+                crate::hudless::submitted(list.take_hudless());
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
@@ -15161,6 +15168,7 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0 {
             // Every submission of the list has run: return slabs to the global
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
@@ -15853,6 +15861,23 @@ impl HostList {
     fn repeat(&self) -> Repeat {
         let bits = self.repeat.load(Ordering::Relaxed);
         Repeat { syncs: bits & 1 != 0, again: bits & 2 != 0, worked: bits & 4 != 0 }
+    }
+
+    /// The list recorded copy `id` of the colour without the interface
+    /// (`crate::hudless`).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The copy of the colour without the interface the list recorded (0:
+    /// none).
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken.
+    fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -17911,7 +17936,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -19089,9 +19114,11 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
+            let mut streamlined = false;
             if !crate::xefg::on() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
+                    streamlined = true;
                 }
             }
             // Presents that the screen's refresh does not hold, where the
@@ -19148,9 +19175,24 @@ impl Host {
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let make = || {
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()
+                };
+                let ours = make()?;
+                // AMD's FSR frame generation swap chain in place of ours when
+                // asked for (`LARP_FSR_FG_PROXY=1`, `crate::fsrfg::wrap`),
+                // never over Streamline's.
+                if streamlined {
+                    ours
+                } else {
+                    match crate::fsrfg::wrap(ours, &self.queues[crate::queues::GRAPHICS]) {
+                        Ok(amd) => amd,
+                        Err(Some(ours)) => ours,
+                        Err(None) => make()?,
+                    }
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

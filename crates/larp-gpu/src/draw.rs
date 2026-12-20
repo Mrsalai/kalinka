@@ -13047,6 +13047,32 @@ impl State {
         out
     }
 
+    /// Frame generation's colour without the interface (`crate::hudless`):
+    /// before a draw into one colour target and no depth, the target as the
+    /// title set it, read from the views it named where they are not on the
+    /// host list yet (`pending_replay`).
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        let (depth, target) = if self.pending_replay {
+            if !self.targets_set {
+                return;
+            }
+            let &[record] = self.target_views.as_slice() else { return };
+            let depth = self.depth_view.is_some_and(|r| crate::resource::host_resource(r.resource).is_some());
+            (depth, record.resource)
+        } else {
+            let &[target] = self.targets.as_slice() else { return };
+            (self.depth != 0, target as This)
+        };
+        if depth {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::hudless::before_target_draw(list, target, p, triangle);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -13060,6 +13086,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let prepared = self.prepare_for(list, false);
         let ready = prepared.is_some();
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
@@ -13242,6 +13271,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, false);
+        }
         let draw = resolve_indexed(self.topology, || {
             Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
         });

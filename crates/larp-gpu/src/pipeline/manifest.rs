@@ -133,6 +133,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D12_BG_MODE",
     "LARP_REFLEX_WITH_XEFG",
     "LARP_REFLEX_CPU_SLEEP",
+    // Frame generation's colour without the interface (`crate::hudless`):
+    // a copy recorded at a draw, no pipeline of its own.
+    "LARP_FG_HUDLESS",
+    // AMD's FSR frame generation swap chain (`crate::fsrfg`) and its
+    // version: how frames are presented, no pipeline of their own.
+    "LARP_FSR_FG_PROXY",
+    "LARP_FSR_SWAPCHAIN_VERSION",
     "LARP_THIN_TRACE_MS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
@@ -1112,6 +1119,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_FG_HUDLESS", "LARP_FSR_FG_PROXY", "LARP_FSR_SWAPCHAIN_VERSION",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

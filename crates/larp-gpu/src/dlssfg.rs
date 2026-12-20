@@ -73,7 +73,7 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -678,7 +678,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -1223,13 +1223,23 @@ struct OwnList {
     sent: u64,
 }
 
+/// How many copies of the colour without the interface are given to AMD's
+/// swap chain in turn (`crate::fsrfg`): its thread generates from a frame's
+/// copy after the frame's present returns, so the next frames' copies go to
+/// the others.
+const PROXY_HUDLESS_RING: usize = 4;
+
 /// The pictures of ours a frame goes through: the title's own, kept until
-/// it is shown, and the generated ones; and our copies of the planes the
-/// title lays over its picture, each with the format it is read in.
+/// it is shown, and the generated ones; our copies of the planes the
+/// title lays over its picture, each with the format it is read in; and,
+/// under AMD's swap chain, the copies of the colour without the interface
+/// given to it, in the state of a shader's read outside the pixel stage.
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    proxy_hudless: Option<[ID3D12Resource; PROXY_HUDLESS_RING]>,
+    proxy_hudless_next: AtomicUsize,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -1471,6 +1481,8 @@ impl Presenting {
     }
 
     fn resize_ready(&mut self, done: Finished) {
+        // Off AMD's swap chain before its buffers are made again.
+        self.pause_fsr_proxy();
         retire_completed(&mut self.retiring, done);
         if self.waiting.take().is_some() {
             CANCELED.fetch_add(1, Relaxed);
@@ -1558,9 +1570,19 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    /// Takes FSR's context off AMD's swap chain (`crate::fsrfg`), if it is
+    /// on it: before a frame is presented without it.
+    fn pause_fsr_proxy(&self) {
+        if let Some(feature) = &self.feature {
+            feature.context.pause_proxy();
+        }
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool) -> Show {
+    /// list of ours, with the planes over it, then presented. Under AMD's
+    /// swap chain (`proxy_ui`) the planes and panels are not drawn here: its
+    /// present callback draws them over every picture it shows.
+    fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool, proxy_ui: Option<crate::fsrfg::PresentUi>) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1575,6 +1597,7 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        let amd_ui = proxy_ui.is_some();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_if(host, |list| {
@@ -1594,16 +1617,18 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !amd_ui {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
                 }
-                if crate::overlay::shown() {
+                if !amd_ui && crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
@@ -1615,6 +1640,9 @@ impl Presenting {
         }
         if let Some(panel) = panel {
             self.retire(Box::new(panel.submitted()));
+        }
+        if amd_ui {
+            crate::fsrfg::set_interface(proxy_ui);
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
@@ -1664,7 +1692,7 @@ impl Presenting {
     fn kept(&mut self, host: &Host, paired: bool) -> bool {
         // Paired pictures belong to an earlier frame, whether the pacer
         // delivers them or the title catches up during its next present.
-        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired)) {
+        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired, None)) {
             Show::Called { entered, hr, .. } => {
                 self.cadence.kept = Some(entered);
                 self.cadence.paired = paired && hr == 0;
@@ -1703,13 +1731,25 @@ impl Presenting {
     }
 
     /// Our pictures for a frame of this size and format, with `count`
-    /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    /// generated ones, our copies for the planes `over` it and, with
+    /// `proxy_hudless`, the ring of copies of the colour without the
+    /// interface for AMD's swap chain.
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        proxy_hudless: bool,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key
+                && p.generated.len() == count
+                && p.over_for == over_for
+                && (!proxy_hudless || p.proxy_hudless.is_some())
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1725,6 +1765,16 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let proxy_hudless = if proxy_hudless {
+            // Written by copies, read by AMD's frame generation.
+            let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc };
+            let ring = (0..PROXY_HUDLESS_RING)
+                .map(|_| texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                .collect::<Option<Vec<_>>>()?;
+            ring.try_into().ok()
+        } else {
+            None
+        };
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1736,7 +1786,15 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures {
+            kept,
+            generated,
+            over,
+            proxy_hudless,
+            proxy_hudless_next: AtomicUsize::new(0),
+            made_for: key,
+            over_for,
+        });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1899,6 +1957,8 @@ fn switch(
         if let Some(p) = presenting.as_mut() {
             // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
+            // The title's frames go to AMD's swap chain as they are.
+            p.pause_fsr_proxy();
         }
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -1964,6 +2024,10 @@ pub(crate) fn present(
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
     *held(&SL_WARPED) = None;
+    // The colour without the title's interface where it drew that into
+    // `shown` (`crate::hudless`), taken at every present so that no copy
+    // is left for a later frame's.
+    let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         return false;
     }
@@ -2007,15 +2071,28 @@ pub(crate) fn present(
         // FSR FG takes no distortion field, and this path records no warp.
         crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
     }
+    // AMD's swap chain generates, paces and shows the frames (`crate::fsrfg`):
+    // the title's own picture is presented to it at once, and no pacer of
+    // ours waits. Every frame presented without the context steps it off.
+    let amd = crate::fsrfg::proxy();
     let Some(p) = presenting.as_mut() else { return false };
     let caught_up = p.catch_up(host);
     if !caught_up {
         p.reap();
     }
     if GAVE_UP[Generator::Fsr.index()].get().is_some() {
+        p.pause_fsr_proxy();
         return false;
     }
     if p.swap_chain != *swap_chain {
+        if amd {
+            // The context was configured onto the old one: made again.
+            p.pause_fsr_proxy();
+            if let Some(old) = p.feature.take() {
+                p.retire(Box::new(old));
+            }
+            p.refused = None;
+        }
         p.swap_chain = swap_chain.clone();
         p.reset_cadence();
     }
@@ -2026,6 +2103,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        p.pause_fsr_proxy();
         p.cut();
         if let Some(at) = p.cadence.earliest_real() {
             wait_for_picture(at);
@@ -2038,6 +2116,7 @@ pub(crate) fn present(
     }
     let Some(step) = step else {
         tracing::trace!("FSR warm-up or discontinuity, presenting real frame");
+        p.pause_fsr_proxy();
         p.cut();
         return false;
     };
@@ -2082,7 +2161,39 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    if amd && size != window {
+        // AMD's swap chain generates from its buffer as it is, and its
+        // colour without the interface must match it: a picture drawn
+        // stretched into it would bring its bars along.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                picture = format_args!("{}x{}", size[0], size[1]),
+                window = format_args!("{}x{}", window[0], window[1]),
+                "FSR frame generation: a picture of another size than AMD's swap chain's buffers is presented as it is \
+                 (said once; counted)"
+            );
+        }
+        return aside(p, &STEPPED_ASIDE);
+    }
+    // Where the title's interface is in planes over the picture, the
+    // picture has none. (Under AMD's swap chain the picture has its
+    // buffers' size, which the copy then has too.)
+    let hudless = hudless.filter(|t| over.is_empty() && describe(t).1 == (u64::from(size[0]), size[1], format.0));
+    // Under AMD's swap chain: the panels over the pictures it shows, and its
+    // presents of the planes we copy into again done.
+    let proxy_panels =
+        if amd && crate::overlay::shown() { crate::overlay::prepare(host, format, window[0], window[1]) } else { None };
+    if amd && let Err(result) = crate::fsrfg::finish_interface(proxy_panels.as_ref()) {
+        give_up(generator, format_args!("AMD's swap chain did not finish its presents (FidelityFX {result})"));
+        return aside(p, failed);
+    }
+    if amd && p.feature.as_ref().is_some_and(|f| f.made_for != wanted) {
+        // One context on AMD's swap chain at a time.
+        p.pause_fsr_proxy();
+    }
+    let count = if amd { 0 } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, count, over, amd && hudless.is_some()) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
@@ -2129,14 +2240,44 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
-                list.ResourceBarrier(&to_write);
+                if !to_write.is_empty() {
+                    list.ResourceBarrier(&to_write);
+                }
+                // AMD's swap chain reads the colour without the interface
+                // after this list: a copy of ours, the next of the ring.
+                let ring = hudless.as_ref().zip(pictures.proxy_hudless.as_ref());
+                let given = match ring {
+                    Some((source, ring)) => {
+                        let copy = &ring[pictures.proxy_hudless_next.fetch_add(1, Relaxed) % PROXY_HUDLESS_RING];
+                        list.ResourceBarrier(&[
+                            transition(source, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        list.CopyResource(copy, source);
+                        list.ResourceBarrier(&[
+                            transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::hudless::REST),
+                            transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ]);
+                        Some(copy)
+                    }
+                    None => {
+                        if let Some(hudless) = &hudless {
+                            list.ResourceBarrier(&[transition(
+                                hudless,
+                                crate::hudless::REST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        hudless.as_ref()
+                    }
+                };
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: &inputs.copies.depth,
                     vectors: &inputs.copies.vectors,
                     picture: &pictures.kept,
-                    output: &pictures.generated[0],
+                    output: pictures.generated.first(),
                     size,
                     format,
                     render: inputs.render,
@@ -2150,6 +2291,7 @@ pub(crate) fn present(
                     up,
                     right,
                     forward,
+                    hudless: given,
                 };
                 failure = feature.context.generate(list, &frame).err();
                 let to_show: Vec<_> = pictures
@@ -2157,13 +2299,22 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
-                list.ResourceBarrier(&to_show);
+                if !to_show.is_empty() {
+                    list.ResourceBarrier(&to_show);
+                }
+                if ring.is_none() && let Some(hudless) = &hudless {
+                    list.ResourceBarrier(&[transition(
+                        hudless,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        crate::hudless::REST,
+                    )]);
+                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
@@ -2198,6 +2349,12 @@ pub(crate) fn present(
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
+        if amd {
+            // Off AMD's swap chain; the caller presents the frame.
+            p.pause_fsr_proxy();
+            p.cut();
+            return false;
+        }
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
     }
@@ -2207,11 +2364,28 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     debug_assert_eq!(each, 1);
+    if amd {
+        // The title's picture now; AMD's swap chain shows the generated
+        // one before it, with the interface over both.
+        let ui = crate::fsrfg::PresentUi { planes: pictures.over.clone(), panels: proxy_panels, size: window, format };
+        return match p.show(host, Shown::Kept, true, Some(ui)) {
+            Show::Called { hr, .. } => {
+                if hr == 0 {
+                    OBSERVED.shown(Backend::Fsr, each + 1);
+                } else {
+                    p.cut();
+                    UNDELIVERED.fetch_add(1, Relaxed);
+                }
+                true
+            }
+            Show::NotSubmitted => aside(p, failed),
+        };
+    }
     if !p.cadence.permit(Instant::now(), caught_up) {
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
-    let first = p.show(host, Shown::Generated(0), true);
+    let first = p.show(host, Shown::Generated(0), true, None);
     let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
@@ -2471,7 +2645,7 @@ fn streamline_frame(
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
     let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
+        p.pictures_for(size, format, 0, &[], false).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
     };
