@@ -267,8 +267,11 @@ fn same_location(path: &Path, resolved: &Path) -> bool {
     // The handle uses a verbatim drive prefix even for an ordinary DOS
     // path. Compare the drive and each component, preserving non-UTF8 names.
     let name = |c: Component<'_>| c.as_os_str().to_ascii_lowercase();
+    // GetFinalPathNameByHandleW reports the drive letter upper-case, while
+    // callers (and %TEMP%) may spell it lower-case.
     local(resolved)
-        && drive_letter(resolved) == drive_letter(path)
+        && drive_letter(resolved).map(|d| d.to_ascii_uppercase())
+            == drive_letter(path).map(|d| d.to_ascii_uppercase())
         && resolved
             .components()
             .skip(2)
@@ -1171,7 +1174,11 @@ mod tests {
 
     #[test]
     fn missing_or_tampered_compatibility_gives_f10_guidance() {
-        let root = std::env::temp_dir().join(format!("larp-nr-compat-{}", std::process::id()));
+        // %TEMP% can be a short (8.3) or lower-case-drive path on CI runners;
+        // resolve it the way the redirect check sees the open handle.
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("larp-nr-compat-{}", std::process::id()));
         let compat = root.join("dlss-nr-compat");
         std::fs::create_dir_all(&compat).unwrap();
         assert!(matches!(compatibility(&root), Err(MISSING)));
@@ -1224,7 +1231,9 @@ mod tests {
 
     #[test]
     fn ordinary_local_model_is_pinned_and_still_requires_a_signature() {
-        let root = std::env::temp_dir().join(format!("larp-nr-path-{}", std::process::id()));
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("larp-nr-path-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join(RUNTIME);
         std::fs::write(&path, b"unsigned model").unwrap();

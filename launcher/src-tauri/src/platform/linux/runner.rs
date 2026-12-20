@@ -122,7 +122,9 @@ impl Environment {
     pub(super) fn selected_game(&self, c: &Config) -> Result<PathBuf> {
         let env = self;
         let opts = &c.linux;
-        let input = if opts.game_file.parent() == Some(c.paths.game_dir.as_path()) {
+        let input = if opts.game_file.parent() == Some(c.paths.game_dir.as_path())
+            && opts.game_file.is_file()
+        {
             &opts.game_file
         } else {
             &c.paths.game_dir
@@ -167,9 +169,11 @@ impl LaunchContext {
         }
         let game = env.selected_game(c)?;
         c.paths.game_dir = game.parent().unwrap().to_owned();
-        if game.file_name() != Some(OsStr::new(crate::config::GAME_EXE)) {
-            c.linux.game_file = game.clone();
-        }
+        c.linux.game_file = if game.file_name() != Some(OsStr::new(crate::config::GAME_EXE)) {
+            game.clone()
+        } else {
+            PathBuf::new()
+        };
         let opts = &c.linux;
         let [proton, wine] = opts.prefixes(&env)?;
         ensure!(proton != wine, "Choose separate Wine and Proton prefixes");
