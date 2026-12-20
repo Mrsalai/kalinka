@@ -19429,7 +19429,12 @@ mod pr3145_tests {
                 let i = s.m.phi(hdr, s.t.i32);
                 let deriv = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, opcode, &[inv_x]);
                 let abs_v = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[inv_x]);
-                let sum = s.m.bin(hdr, Bin::Add, deriv, abs_v);
+                // Boundary non-derivative opcodes directly adjacent to 83..=86.
+                let adj_lo = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 82, &[inv_x]);
+                let adj_hi = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 87, &[inv_x]);
+                let sum0 = s.m.bin(hdr, Bin::Add, deriv, abs_v);
+                let sum1 = s.m.bin(hdr, Bin::Add, adj_lo, adj_hi);
+                let sum = s.m.bin(hdr, Bin::Add, sum0, sum1);
                 let next_i = s.m.bin(hdr, Bin::Add, i, k1);
                 s.m.set_phi(i, vec![(k0, pre), (next_i, hdr)]);
                 let done = s.m.cmp(hdr, pred::EQ, next_i, k4);
@@ -19441,6 +19446,8 @@ mod pr3145_tests {
 
                 let V::Inst(deriv_id) = deriv else { unreachable!() };
                 let V::Inst(abs_id) = abs_v else { unreachable!() };
+                let V::Inst(adj_lo_id) = adj_lo else { unreachable!() };
+                let V::Inst(adj_hi_id) = adj_hi else { unreachable!() };
                 s.m.hoist_loop_invariant(mode);
 
                 assert!(
@@ -19454,6 +19461,14 @@ mod pr3145_tests {
                 assert!(
                     s.m.blocks[pre].body.contains(&abs_id),
                     "non-derivative unary FAbs (6) should still hoist under {mode:?}"
+                );
+                assert!(
+                    s.m.blocks[pre].body.contains(&adj_lo_id),
+                    "adjacent non-derivative opcode 82 should still hoist under {mode:?}"
+                );
+                assert!(
+                    s.m.blocks[pre].body.contains(&adj_hi_id),
+                    "adjacent non-derivative opcode 87 should still hoist under {mode:?}"
                 );
             }
         }
@@ -19478,7 +19493,9 @@ mod pr3145_tests {
         let inputs = vec![make_sig(0, 0), make_sig(1, 1)];
         let outputs = vec![make_sig(0, 0)];
 
-        for (opcode, expect_ctrl_dep) in [(83, true), (84, true), (85, true), (86, true), (6, false)] {
+        for (opcode, expect_ctrl_dep) in
+            [(82, false), (83, true), (84, true), (85, true), (86, true), (87, false), (6, false)]
+        {
             let mut s = crate::emit::shader::Shader::new(false);
             let entry = s.entry;
             let loop_hdr = s.m.new_block();
