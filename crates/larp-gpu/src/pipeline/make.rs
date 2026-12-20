@@ -1718,13 +1718,40 @@ fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -
         && u128::from_str_radix(p.key(), 16).is_ok_and(defer))
 }
 
+/// Physical RAM at or below which an unset `LARP_LAZY_PIPELINES` defaults to
+/// lazy startup: 16 GiB.
+pub(super) const AUTO_LAZY_MAX_TOTAL_BYTES: u64 = 16 << 30;
+
 /// Lazy mode skips replay of the full creation list. Still prepare the
 /// pipelines a cutscene cannot afford to wait on during its first shots.
+///
+/// With the switch unset, hosts with at most [`AUTO_LAZY_MAX_TOTAL_BYTES`] of
+/// physical RAM start lazy: the full replay queues ~100k pipelines and the
+/// low-memory worker throttle then compiles a few hundred a minute, which on
+/// 16 GiB machines means hours behind a white startup window. The total is
+/// stable between launches, unlike an instantaneous free-RAM sample. Explicit
+/// `1`/`0` values from the launcher or a shortcut always win. This decision
+/// also gates the startup PSO journal on vendors that record one.
+fn lazy_pipelines_for(asked: Option<&str>, total_phys: Option<u64>) -> bool {
+    match asked {
+        Some(v) => matches!(v.trim(), "1" | "on" | "true"),
+        None => total_phys.is_some_and(|total| total <= AUTO_LAZY_MAX_TOTAL_BYTES),
+    }
+}
+
 pub(super) fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let asked = std::env::var("LARP_LAZY_PIPELINES").ok();
+        let total = memory_status().map(|m| m.ull_total_phys);
+        let on = lazy_pipelines_for(asked.as_deref(), total);
+        if asked.is_none() && on {
+            tracing::info!(
+                total_mb = total.map(|b| b >> 20),
+                "pipelines: lazy compilation by default on a 16 GiB host (LARP_LAZY_PIPELINES unset)"
+            );
+        }
+        on
     })
 }
 
@@ -5530,6 +5557,31 @@ mod tests {
                 Some((floor - 1, floor))
             }
         }));
+    }
+
+    #[test]
+    fn lazy_pipelines_explicit_values_win_over_total_ram() {
+        for on in ["1", "on", "true", " 1 "] {
+            assert!(lazy_pipelines_for(Some(on), Some(15 << 30)));
+            assert!(lazy_pipelines_for(Some(on), Some((32 << 30) + 1)));
+        }
+        for off in ["0", "off", "false", ""] {
+            assert!(!lazy_pipelines_for(Some(off), Some(15 << 30)));
+        }
+        // Unset: reads the total instead.
+        assert!(lazy_pipelines_for(None, Some(15 << 30)));
+    }
+
+    #[test]
+    fn lazy_pipelines_auto_follows_total_ram() {
+        let gib = 1 << 30;
+        assert!(lazy_pipelines_for(None, Some(8 * gib)));
+        assert!(lazy_pipelines_for(None, Some(15 * gib)));
+        assert!(lazy_pipelines_for(None, Some(16 * gib)));
+        assert!(!lazy_pipelines_for(None, Some((16 * gib) + 1)));
+        assert!(!lazy_pipelines_for(None, Some(32 * gib)));
+        // No sample: keep the historical full replay.
+        assert!(!lazy_pipelines_for(None, None));
     }
 
     #[test]
