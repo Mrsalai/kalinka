@@ -307,7 +307,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::AntiLag2 => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -373,6 +373,7 @@ fn ours(def: &Setting, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
@@ -440,6 +441,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -872,6 +874,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -918,6 +921,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -1769,6 +1773,16 @@ mod tests {
         assert_eq!(parse(def, "NIS"), Some(Some(2)));
         assert_eq!(parse(def, "2"), Some(Some(2)));
         assert_eq!(parse(def, "3"), None);
+    }
+
+    #[test]
+    fn antilag2_takes_its_two_values_by_text_or_number() {
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("the anti-lag option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
     }
 
     #[test]
