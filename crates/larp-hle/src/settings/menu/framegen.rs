@@ -154,6 +154,7 @@ fn limit(live: &Live, c: Choice) -> Report {
     let why = match (backend, live.dlss_stack) {
         (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
+        (Backend::Anr, _) => format!("ANR supports up to {most}x."),
         (Backend::Dlss, DlssStack::Native) if most == 2 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
         }
@@ -187,6 +188,9 @@ fn reason(backend: Backend, why: Blocked) -> String {
             "{name} was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS \
              INT8 in the launcher, then restart the game."
         ),
+        Blocked::NotInstalled if backend == Backend::Anr => {
+            "ANR frame generation is not installed. Place ANR FG V.B20 in anr-fg\\ beside vodka.exe or set LARP_ANR_PATH.".into()
+        }
         Blocked::NotInstalled => {
             format!("{name} frame generation is not installed. Install it under System in the launcher, then restart the game.")
         }
@@ -224,7 +228,7 @@ mod tests {
     const FOUR: Cap = Cap { most: 4, known: true };
 
     fn session(dlss: Result<Cap, Blocked>, fsr: Result<Cap, Blocked>, xess: Result<Cap, Blocked>) -> Live {
-        let generators = [dlss, fsr, xess];
+        let generators = [dlss, fsr, xess, Err(Blocked::NotInstalled)];
         let auto = [Backend::Xess, Backend::Dlss, Backend::Fsr].into_iter()
             .find(|&b| generators[b as usize].is_ok());
         Live { generators, auto, upscaling: true, ..Live::default() }
