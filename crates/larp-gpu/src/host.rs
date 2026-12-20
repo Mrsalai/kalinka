@@ -10670,12 +10670,7 @@ impl Host {
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
             for send in up {
-                if send.own_buffer() {
-                    retire(send.upload);
-                }
-                if send.owns_piece {
-                    retire(send.copy);
-                }
+                send.retire_with(retire, retire);
             }
         }
         self.readback_up_send(number, owned, coalesce);
@@ -10749,12 +10744,7 @@ impl Host {
         for send in owned {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
-            if send.own_buffer() {
-                retire(send.upload);
-            }
-            if send.owns_piece {
-                held.push(send.copy);
-            }
+            send.retire_with(retire, |copy| held.push(copy));
         }
         keep_small(number, (lease, list), held);
     }

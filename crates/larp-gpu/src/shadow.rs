@@ -4769,9 +4769,9 @@ pub(crate) enum Upload {
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
 /// from `offset` in `upload` to `dst_at + at` in `copy.buffer` ahead of the
 /// submission's lists.
-pub(crate) struct OwnedSend {
-    pub(crate) copy: Arc<Shadow>,
-    pub(crate) upload: ID3D12Resource,
+pub(crate) struct OwnedSend<C = Arc<Shadow>, U = ID3D12Resource> {
+    pub(crate) copy: C,
+    pub(crate) upload: U,
     pub(crate) dst_at: u64,
     pub(crate) offset: u64,
     pub(crate) at: u64,
@@ -4785,10 +4785,21 @@ pub(crate) struct OwnedSend {
     pub(crate) owns_piece: bool,
 }
 
-impl OwnedSend {
+impl<C, U> OwnedSend<C, U> {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.owns_piece && self.arena.is_none()
+    }
+
+    /// Retires the dedicated upload buffer (when [`Self::own_buffer`]) and the
+    /// destination copy (when `owns_piece`) once per staging cut.
+    pub(crate) fn retire_with(self, retire_upload: impl FnOnce(U), retire_copy: impl FnOnce(C)) {
+        if self.own_buffer() {
+            retire_upload(self.upload);
+        }
+        if self.owns_piece {
+            retire_copy(self.copy);
+        }
     }
 }
 
@@ -5022,17 +5033,31 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
 /// finished.
+/// Marks each queued send taken by submission `number`, decrementing each
+/// shared staging piece once (`send.owns_piece`) while invoking `on_taken`
+/// for every sub-range run.
+pub(super) fn take_owned_sends<C, U, B>(
+    sends: Vec<OwnedSend<C, U>>,
+    staging: &mut crate::staging::Staging<B>,
+    number: u64,
+    mut on_taken: impl FnMut(&OwnedSend<C, U>),
+) -> Vec<OwnedSend<C, U>> {
+    for send in &sends {
+        if send.owns_piece {
+            staging.taken(send.arena, number);
+        }
+        on_taken(send);
+    }
+    sends
+}
+
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        if send.owns_piece {
-            s.staging.taken(send.arena, number);
-        }
+    take_owned_sends(sends, &mut s.staging, number, |send| {
         objdirect::taken(&send.copy, send.at, send.len, number);
-    }
-    sends
+    })
 }
 
 /// `heapfeed::cut`'s second epoch bump for object-direct writes: under

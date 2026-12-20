@@ -445,6 +445,45 @@ impl Direct {
     }
 }
 
+/// Copies coalesced queued runs from `snap` into a contiguous staging cut at
+/// `data` / `offset` and appends one [`OwnedSend`] per run, marking only the
+/// first run (`i == 0`) as owning the staging piece and destination copy.
+#[allow(clippy::too_many_arguments)]
+fn push_queued_runs<C: Clone, U: Clone>(
+    out: &mut Vec<OwnedSend<C, U>>,
+    copy: &C,
+    dst_at: u64,
+    upload: &U,
+    offset: u64,
+    data: *mut u8,
+    arena: Option<usize>,
+    snap: &[u8],
+    queued_runs: &[(usize, usize)],
+) {
+    for (i, (send_offset, at, run_len)) in queued_send_ranges(offset, queued_runs).enumerate() {
+        let cursor = (send_offset - offset) as usize;
+        // SAFETY: `data` points to a staging cut holding all `queued_runs` bytes;
+        // `cursor + run_len` stays inside the cut and `at + run_len <= snap.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                snap.as_ptr().add(at as usize),
+                data.add(cursor),
+                run_len as usize,
+            );
+        }
+        out.push(OwnedSend {
+            copy: copy.clone(),
+            upload: upload.clone(),
+            dst_at,
+            offset: send_offset,
+            at,
+            len: run_len,
+            arena,
+            owns_piece: i == 0,
+        });
+    }
+}
+
 /// Striped dirty-tracked close/open-use upload for a `LARP_OBJECT_DIRECT`
 /// buffer object. Returns `true` when handled (skip, direct, queued sub-ranges,
 /// or OOM reported); returns `false` if this shadow is not a direct object or
@@ -495,29 +534,17 @@ pub(super) fn close_striped(shadow: &Arc<Shadow>) -> bool {
                     match sends.staging.cut_from(plan.queued_bytes, &mut made) {
                         Ok(piece) => {
                             let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-                            for (i, (send_offset, at, run_len)) in
-                                queued_send_ranges(offset, &plan.queued_runs).enumerate()
-                            {
-                                let cursor = (send_offset - offset) as usize;
-                                // SAFETY: `piece` holds `plan.queued_bytes` bytes; `cursor + run_len <= plan.queued_bytes`.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        snap.as_ptr().add(at as usize),
-                                        data.add(cursor),
-                                        run_len as usize,
-                                    );
-                                }
-                                sends.sends.push(OwnedSend {
-                                    copy: shadow.clone(),
-                                    upload: upload.clone(),
-                                    dst_at: shadow.base_offset(),
-                                    offset: send_offset,
-                                    at,
-                                    len: run_len,
-                                    arena,
-                                    owns_piece: i == 0,
-                                });
-                            }
+                            push_queued_runs(
+                                &mut sends.sends,
+                                shadow,
+                                shadow.base_offset(),
+                                &upload,
+                                offset,
+                                data,
+                                arena,
+                                snap,
+                                &plan.queued_runs,
+                            );
                             for &(s, h) in &plan.queued_stripes {
                                 direct.marks[s][0].store(PENDING, Relaxed);
                                 state.hashes[s] = Some(h);
@@ -871,33 +898,73 @@ mod tests {
     #[test]
     fn multi_run_queued_send_ownership_marks_only_first_run() {
         let runs = [(0usize, STRIPE), (2 * STRIPE, 3 * STRIPE), (5 * STRIPE, 6 * STRIPE)];
-        // Arena-backed multi-run cut: exactly one send owns the staging piece
-        // (`staging.taken` and `copy` retirement run once per cut), and none
-        // report `own_buffer()`.
-        let arena_flags: Vec<(bool, bool)> = queued_send_ranges(128, &runs)
-            .enumerate()
-            .map(|(i, _)| {
-                let owns_piece = i == 0;
-                let arena = Some(0usize);
-                let own_buffer = owns_piece && arena.is_none();
-                (owns_piece, own_buffer)
-            })
-            .collect();
-        assert_eq!(arena_flags, vec![(true, false), (false, false), (false, false)]);
-        assert_eq!(arena_flags.iter().filter(|(o, _)| *o).count(), 1);
+        let mut snap = vec![0u8; 6 * STRIPE];
+        snap[0..STRIPE].fill(0x11);
+        snap[2 * STRIPE..3 * STRIPE].fill(0x22);
+        snap[5 * STRIPE..6 * STRIPE].fill(0x33);
 
-        // Dedicated-buffer multi-run cut: only run 0 owns `staging.taken`, `copy`,
-        // and the dedicated `upload` buffer retirement.
-        let own_flags: Vec<(bool, bool)> = queued_send_ranges(0, &runs)
-            .enumerate()
-            .map(|(i, _)| {
-                let owns_piece = i == 0;
-                let arena: Option<usize> = None;
-                let own_buffer = owns_piece && arena.is_none();
-                (owns_piece, own_buffer)
-            })
-            .collect();
-        assert_eq!(own_flags, vec![(true, true), (false, false), (false, false)]);
-        assert_eq!(own_flags.iter().filter(|(_, u)| *u).count(), 1);
+        let exercise = |arena: Option<usize>, base_offset: u64, sub: u64| {
+            let mut staging_buf = vec![0u8; 3 * STRIPE];
+            let mut out: Vec<OwnedSend<u32, u32>> = Vec::new();
+            push_queued_runs(
+                &mut out,
+                &77u32,
+                0x200,
+                &99u32,
+                base_offset,
+                staging_buf.as_mut_ptr(),
+                arena,
+                &snap,
+                &runs,
+            );
+            assert_eq!(out.len(), 3);
+            assert_eq!(&staging_buf[0..STRIPE], &vec![0x11u8; STRIPE][..]);
+            assert_eq!(&staging_buf[STRIPE..2 * STRIPE], &vec![0x22u8; STRIPE][..]);
+            assert_eq!(&staging_buf[2 * STRIPE..3 * STRIPE], &vec![0x33u8; STRIPE][..]);
+
+            // Seed `waiting = 2` so a bug that decrements on all 3 runs drops
+            // `waiting` to 0 instead of 1 (not masked by `saturating_sub`).
+            let mut staging = crate::staging::Staging::for_test_with_arena(0u32, 2);
+            let mut taken_runs: Vec<(u64, u64)> = Vec::new();
+            let drained = crate::shadow::take_owned_sends(out, &mut staging, sub, |send| {
+                taken_runs.push((send.at, send.len));
+            });
+            assert_eq!(
+                taken_runs,
+                vec![
+                    (0, STRIPE as u64),
+                    ((2 * STRIPE) as u64, STRIPE as u64),
+                    ((5 * STRIPE) as u64, STRIPE as u64),
+                ]
+            );
+
+            let mut retired_uploads = Vec::new();
+            let mut retired_copies = Vec::new();
+            for send in drained {
+                send.retire_with(|u| retired_uploads.push(u), |c| retired_copies.push(c));
+            }
+            (
+                staging.arena_waiting(0),
+                staging.arena_sent_in(0),
+                retired_uploads,
+                retired_copies,
+            )
+        };
+
+        // Shared arena: 1 `staging.taken` decrement (2 -> 1), 0 upload buffer
+        // retirements, and 1 copy retirement across 3 disjoint runs.
+        let (waiting, sent_in, retired_uploads, retired_copies) = exercise(Some(0), 128, 42);
+        assert_eq!(waiting, 1, "shared arena must decrement waiting once per cut");
+        assert_eq!(sent_in, 42);
+        assert!(retired_uploads.is_empty(), "shared arena must not retire upload buffer");
+        assert_eq!(retired_copies, vec![77u32], "copy must be retired once per cut");
+
+        // Dedicated upload: 0 arena decrements (stays 2), 1 dedicated upload
+        // retirement, and 1 copy retirement across 3 disjoint runs.
+        let (waiting, sent_in, retired_uploads, retired_copies) = exercise(None, 0, 43);
+        assert_eq!(waiting, 2, "dedicated upload must not decrement arena waiting");
+        assert_eq!(sent_in, 0);
+        assert_eq!(retired_uploads, vec![99u32], "dedicated upload must be retired once per cut");
+        assert_eq!(retired_copies, vec![77u32], "copy must be retired once per cut");
     }
 }
