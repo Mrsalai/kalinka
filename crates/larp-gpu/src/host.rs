@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod copy_keys;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -8698,16 +8699,9 @@ fn plan_card_order(
     let mut plan = PLANNED.take();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
-        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
-            return false;
-        }
-        reads.extend(from.iter().copied());
-        writes.push(to);
-        true
-    }
+    use copy_keys::{CopyKeys, take};
+    let mut reads = CopyKeys::default();
+    let mut writes = CopyKeys::default();
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             CardKind::Fill if fill_late() => {
