@@ -372,7 +372,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        self.linux.overrides()?;
+        {
+            self.linux.overrides()?;
+            self.linux.extra_env_vars()?;
+        }
         let options = &self.launch;
         ensure!(
             CONSOLES.contains(&options.console.as_str()),

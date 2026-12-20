@@ -26,7 +26,9 @@ function restoreRunnerField(key: string): void {
   const options = state.config.linux
   if (!field || !options) return
   field.value = pinKeys.includes(key as Pin) ? options.pins[key as Pin] ?? ''
-    : key === 'runner' ? options.runner : options[key as RunnerPath]
+    : key === 'runner' ? options.runner
+    : key === 'extraEnv' ? options.extraEnv ?? ''
+    : options[key as RunnerPath]
 }
 
 export function editRunner(key: string, value: string): Promise<void> {
@@ -49,6 +51,7 @@ export function editRunner(key: string, value: string): Promise<void> {
 
 async function commitRunner(key: string, value: string): Promise<void> {
   const path = Object.hasOwn(runnerLabels, key)
+  const extraEnv = key === 'extraEnv'
   const pin = pinKeys.includes(key as Pin)
   const field = document.getElementById('runner-' + key)
   state.setupBusy = 'runner-edit'
@@ -63,6 +66,8 @@ async function commitRunner(key: string, value: string): Promise<void> {
     } else if (path) {
       await invoke('check_path', { key, path: value })
       next[key as RunnerPath] = value
+    } else if (extraEnv) {
+      next.extraEnv = value.trim()
     } else if (pin) {
       if (value) next.pins[key as Pin] = value
       else delete next.pins[key as Pin]
@@ -82,7 +87,7 @@ async function commitRunner(key: string, value: string): Promise<void> {
         : check.status === 'bad' ? [{ ...check, detail: 'Check setup again after changing the runner or paths.' }] : [])
     }
   } catch (error) {
-    if (path) {
+    if (path || extraEnv) {
       // The event handler displays the validation error in the shell notice.
       // Do not repeat it as a second failed dry run.
       invalidPath = { key, message: String(error) }
@@ -94,8 +99,8 @@ async function commitRunner(key: string, value: string): Promise<void> {
   } finally {
     state.setupBusy = null
     setupReport.editing = undefined
-    if (!path) restoreRunnerField(key)
-    if (saved && path && field) field.title = value || field.getAttribute('placeholder') || ''
+    if (!path && !extraEnv) restoreRunnerField(key)
+    if (saved && (path || extraEnv) && field) field.title = value.trim() || field.getAttribute('placeholder') || ''
     if (saved && key === 'runner' && (state.tab === 'Play' || state.tab === 'System')) {
       const focused = document.activeElement === field
       views.renderPane()

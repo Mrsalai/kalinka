@@ -395,6 +395,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "Przed kontynuowaniem zapoznaj się z licencją Microsoft Windows SDK.",
   "Runner": "Warstwa zgodności",
   "Runner paths": "Ścieżki warstwy zgodności",
+  "Environment variables": "Zmienne środowiskowe",
   "Select an absolute installation path": "Wybierz bezwzględną ścieżkę instalacji",
   "Select the Wine executable": "Wybierz plik wykonywalny Wine",
   "Shader compiler installed.": "Zainstalowano kompilator shaderów.",

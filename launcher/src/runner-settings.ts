@@ -119,6 +119,12 @@ export function renderRunnerSetup(): string {
     <details id="runner-paths"${options.runner === 'wine' || requiredSetupFailure() ? ' open' : ''}>
       <summary>${tx('Runner paths')}</summary>
       ${paths.map(key => runnerPath(key, options)).join('')}
+      <div class="setting-row is-path-row">
+        <label class="setting-label" for="runner-extraEnv">${tx('Environment variables')}</label>
+        <input id="runner-extraEnv" class="input" dir="ltr" spellcheck="false" data-runner-field="extraEnv"
+          value="${esc(options.extraEnv ?? '')}" placeholder="PROTON_ENABLE_WAYLAND=1 MANGOHUD=1"
+          title="${esc(options.extraEnv || 'PROTON_ENABLE_WAYLAND=1 MANGOHUD=1')}"${disabled}>
+      </div>
     </details>
     <p class="runtime-detail" id="runner-hint"></p>
     <div class="runtime-actions">

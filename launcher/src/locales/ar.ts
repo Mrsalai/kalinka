@@ -395,6 +395,7 @@ export default {
   "Review the Microsoft Windows SDK license before continuing.": "راجع ترخيص Microsoft Windows SDK قبل المتابعة.",
   "Runner": "طبقة التوافق",
   "Runner paths": "مسارات طبقة التوافق",
+  "Environment variables": "متغيرات البيئة",
   "Select an absolute installation path": "اختر مسارًا مطلقًا للتثبيت",
   "Select the Wine executable": "اختر ملف تشغيل Wine",
   "Shader compiler installed.": "تم تثبيت مترجم المظللات.",
