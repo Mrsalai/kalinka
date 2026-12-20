@@ -105,6 +105,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_SKIP_INTRO",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -551,6 +552,9 @@ fn build_for_adapter(
     }
     child.arg("--");
     if launch.skip_intro {
+        // -skipToIIS passes the startup logos; LARP_SKIP_INTRO also skips the
+        // intro movie (MiniXS's Bink skipper, GPL-3.0).
+        child.env("LARP_SKIP_INTRO", "1");
         child.arg("-skipToIIS");
     }
     Ok(child)
