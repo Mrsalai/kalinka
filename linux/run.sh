@@ -109,6 +109,7 @@ fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
+runtime_dirs=()
 for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER LARP_LOG_FILE; do
     value=${!key:-}
     [[ -n $value ]] || continue
@@ -123,14 +124,46 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR L
         extra_paths+=("$(dirname -- "$path")")
     else
         extra_paths+=("$path")
+        runtime_dirs+=("$path")
     fi
     mapped=$(wine_path "$path")
     export "$key=$mapped"
 done
-export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+# Respect LARP_PIPELINE_BLOBS=0|off troubleshooting override (LarpCity #732).
+blobs_setting=${LARP_PIPELINE_BLOBS:-1}
+if [[ ${blobs_setting,,} != 0 && ${blobs_setting,,} != off ]]; then
+    export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+fi
+gpu_vendor=$(detect_gpu_vendor)
+gl_cache_dir=
+case $gpu_vendor in
+    nvidia)
+        if [[ $runner == proton ]]; then
+            export PROTON_FORCE_NVAPI=${PROTON_FORCE_NVAPI-1}
+        fi
+        export VKD3D_FILTER_DEVICE_NAME=${VKD3D_FILTER_DEVICE_NAME-NVIDIA}
+        export DXVK_FILTER_DEVICE_NAME=${DXVK_FILTER_DEVICE_NAME-NVIDIA}
+        export __GL_SHADER_DISK_CACHE=${__GL_SHADER_DISK_CACHE-1}
+        export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE-10737418240}
+        if [[ ! -v __GL_SHADER_DISK_CACHE_PATH ]]; then
+            export __GL_SHADER_DISK_CACHE_PATH="$cache/gl-shader-cache"
+        fi
+        if [[ -n ${__GL_SHADER_DISK_CACHE_PATH:-} && ${__GL_SHADER_DISK_CACHE_PATH} == /* ]]; then
+            gl_cache_dir=$(linux_path "$__GL_SHADER_DISK_CACHE_PATH")
+        fi
+        ;;
+    amd)
+        export AMD_VULKAN_ICD=${AMD_VULKAN_ICD-RADV}
+        if [[ $runner == proton ]] && proton_has_fsr4 "$PROTONPATH"; then
+            export PROTON_FSR4_UPGRADE=${PROTON_FSR4_UPGRADE-1}
+        fi
+        ;;
+esac
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
+    if [[ -n $gl_cache_dir ]]; then expose_paths "$gl_cache_dir"; fi
+    expose_runtime_symlinks "$bin/dlss" "$bin/fsr" "$bin/xess" "$bin/streamline" "$bin/dlss-int8" "${runtime_dirs[@]}"
     if [[ -n $game_dir ]]; then expose_paths "$game_dir"; fi
 else
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12,d3d12core,dxgi=n"
@@ -150,5 +183,6 @@ if ((print_env)); then
     exit 0
 fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
+if [[ -n $gl_cache_dir ]]; then mkdir -p -- "$gl_cache_dir"; fi
 cd -- "$data"
 exec "${cmd[@]}"

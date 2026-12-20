@@ -44,6 +44,11 @@ printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
 printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
+printf '%s\n' "${PROTON_FORCE_NVAPI-unset}" "${VKD3D_FILTER_DEVICE_NAME-unset}" \
+    "${DXVK_FILTER_DEVICE_NAME-unset}" "${__GL_SHADER_DISK_CACHE-unset}" \
+    "${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP-unset}" "${__GL_SHADER_DISK_CACHE_SIZE-unset}" \
+    "${__GL_SHADER_DISK_CACHE_PATH-unset}" "${AMD_VULKAN_ICD-unset}" \
+    "${PROTON_FSR4_UPGRADE-unset}" "${VKD3D_CONFIG-unset}" > "$RECORD.gpu"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -123,6 +128,46 @@ install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
 expect_proton "$flatpak/compatibilitytools.d/GE-Proton12-2"
 PROTONPATH="$system/GE-Proton11-15" bash "$run" --print-env --config > "$scratch/discovered"
 grep -Fxq "PROTONPATH=$system/GE-Proton11-15" "$scratch/discovered"
+
+# Secondary Steam libraries (libraryfolders.vdf), renamed GE-Proton version files,
+# CachyOS Proton dates, and vkd3d-proton < 5706 structurizer filtering.
+iso_home="$scratch/proton-matrix"
+ext_lib="$scratch/SteamLib [1]"
+mkdir -p "$iso_home/.local/share/Steam/steamapps" "$ext_lib/steamapps/common/Proton - Experimental"
+cp "$PROTONPATH/proton" "$ext_lib/steamapps/common/Proton - Experimental/proton"
+cat > "$iso_home/.local/share/Steam/steamapps/libraryfolders.vdf" <<VDF
+"libraryfolders"
+{
+    "1"
+    {
+        "path"		"$ext_lib"
+    }
+}
+VDF
+HOME="$iso_home" env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+grep -Fxq "PROTONPATH=$ext_lib/steamapps/common/Proton - Experimental" "$scratch/discovered"
+[[ ! -s $scratch/advisory ]]
+
+# Outdated vkd3d-proton (< 5706) in Experimental warns when alone, and yields to fixed CachyOS or renamed GE.
+mkdir -p "$ext_lib/steamapps/common/Proton - Experimental/files/lib/wine/vkd3d-proton"
+echo 'vkd3d-proton (vkd3d-1.1-5690-gdeadbeef)' > "$ext_lib/steamapps/common/Proton - Experimental/files/lib/wine/vkd3d-proton/version"
+HOME="$iso_home" env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+grep -Fxq "PROTONPATH=$ext_lib/steamapps/common/Proton - Experimental" "$scratch/discovered"
+grep -Fq 'GE-Proton 11-16' "$scratch/advisory"
+
+mkdir -p "$ext_lib/compatibilitytools.d/Proton-CachyOS"
+cp "$PROTONPATH/proton" "$ext_lib/compatibilitytools.d/Proton-CachyOS/proton"
+echo '1700000000 proton-cachyos-11.0-20261201' > "$ext_lib/compatibilitytools.d/Proton-CachyOS/version"
+HOME="$iso_home" env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+grep -Fxq "PROTONPATH=$ext_lib/compatibilitytools.d/Proton-CachyOS" "$scratch/discovered"
+[[ ! -s $scratch/advisory ]]
+
+mkdir -p "$ext_lib/compatibilitytools.d/GE-Proton Latest"
+cp "$PROTONPATH/proton" "$ext_lib/compatibilitytools.d/GE-Proton Latest/proton"
+echo '1700000000 GE-Proton12-5' > "$ext_lib/compatibilitytools.d/GE-Proton Latest/version"
+HOME="$iso_home" env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+grep -Fxq "PROTONPATH=$ext_lib/compatibilitytools.d/GE-Proton Latest" "$scratch/discovered"
+[[ ! -s $scratch/advisory ]]
 bash "$run" --print-env "$game" > "$scratch/env"
 grep -Fq 'LARP_SHADER_REPLACE=Z:' "$scratch/env"
 bash "$run" --print-env --prepare full 'Title %1' > "$scratch/preview"
@@ -301,6 +346,39 @@ cp "$RECORD.env" "$scratch/wine-play.env"
 bash "$run" --prepare fast "$game"
 check_prepare "$bin" "$game_dir" fast
 cmp "$scratch/wine-play.env" "$RECORD.env"
+
+# GPU environment defaults (NVIDIA isolated shader cache + NVAPI/device filters, AMD RADV + FSR4,
+# LARP_PIPELINE_BLOBS=0 opt-out, and symlinked runtime DLL container exposure).
+VODKA_RUNNER=proton LARP_LINUX_GPU=nvidia env -u VKD3D_CONFIG -u PROTON_FORCE_NVAPI \
+    -u VKD3D_FILTER_DEVICE_NAME -u DXVK_FILTER_DEVICE_NAME -u __GL_SHADER_DISK_CACHE \
+    -u __GL_SHADER_DISK_CACHE_SKIP_CLEANUP -u __GL_SHADER_DISK_CACHE_SIZE -u __GL_SHADER_DISK_CACHE_PATH \
+    bash "$run" --config
+mapfile -t nv_gpu < "$RECORD.gpu"
+[[ ${nv_gpu[0]} == 1 && ${nv_gpu[1]} == NVIDIA && ${nv_gpu[2]} == NVIDIA ]]
+[[ ${nv_gpu[3]} == 1 && ${nv_gpu[4]} == unset && ${nv_gpu[5]} == 10737418240 ]]
+[[ ${nv_gpu[6]} == "$LARP_LINUX_CACHE/gl-shader-cache" && -d $LARP_LINUX_CACHE/gl-shader-cache ]]
+[[ ${nv_gpu[9]} == pipeline_library_app_cache ]]
+
+LARP_PIPELINE_BLOBS=0 VODKA_RUNNER=proton LARP_LINUX_GPU=nvidia PROTON_FORCE_NVAPI=0 \
+    __GL_SHADER_DISK_CACHE_PATH='' env -u VKD3D_CONFIG bash "$run" --config
+mapfile -t nv_override < "$RECORD.gpu"
+[[ ${nv_override[0]} == 0 && -z ${nv_override[6]} && ${nv_override[9]} == unset ]]
+
+fsr4_proton="$scratch/ProtonFSR4"
+mkdir -p "$fsr4_proton/files/lib/wine/x86_64-windows"
+printf '#!/usr/bin/env bash\n# PROTON_FSR4_UPGRADE\n' > "$fsr4_proton/proton"
+chmod +x "$fsr4_proton/proton"
+printf 'UpdateFfxApiProviderEx' > "$fsr4_proton/files/lib/wine/x86_64-windows/amdxc64.dll"
+VODKA_RUNNER=proton PROTONPATH="$fsr4_proton" LARP_LINUX_GPU=amd env -u AMD_VULKAN_ICD -u PROTON_FSR4_UPGRADE \
+    bash "$run" --config
+mapfile -t amd_gpu < "$RECORD.gpu"
+[[ ${amd_gpu[7]} == RADV && ${amd_gpu[8]} == 1 ]]
+
+mkdir -p "$bin/dlss"
+ln -s '/run/media/deck/NvidiaWine/nvngx_dlssg.dll' "$bin/dlss/nvngx_dlssg.dll"
+VODKA_RUNNER=proton LARP_LINUX_GPU=nvidia bash "$run" --config
+grep -Eq '/run/media/deck/NvidiaWine(:|$)' "$RECORD.env"
+rm -rf "$bin/dlss"
 
 # The source helper must check prerequisites without installing a toolchain
 # or invoking Cargo. A real build must pass an absolute compiler path.

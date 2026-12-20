@@ -72,45 +72,198 @@ matches_hash() {
     [[ ${digest%% *} == "$2" ]]
 }
 
-# HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
-# versions across all Steam installs before choosing a fallback.
+# HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Proton discovery,
+# secondary Steam library scanning, vkd3d-proton translator checks, and GPU
+# environment helpers incorporate work from LarpCity (GPL-3.0).
+
+detect_gpu_vendor() {
+    local override=${LARP_LINUX_GPU:-auto}
+    case ${override,,} in
+        nvidia|amd|unknown) printf '%s\n' "${override,,}"; return 0 ;;
+    esac
+    local drm_dir=${LARP_DRM_SYSFS:-/sys/class/drm}
+    local vendor_file vendor has_nvidia=0 has_amd=0
+    for vendor_file in "$drm_dir"/card*/device/vendor; do
+        [[ -r $vendor_file ]] || continue
+        vendor=$(<"$vendor_file")
+        case ${vendor,,} in
+            0x10de) has_nvidia=1 ;;
+            0x1002) has_amd=1 ;;
+        esac
+    done
+    # Prefer NVIDIA on hybrid systems (e.g. AMD iGPU + discrete RTX dGPU) unless overridden.
+    if ((has_nvidia)); then
+        printf 'nvidia\n'
+    elif ((has_amd)); then
+        printf 'amd\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+proton_has_fsr4() {
+    [[ -f $1/proton ]] &&
+        grep -q 'PROTON_FSR4_UPGRADE' "$1/proton" 2>/dev/null &&
+        grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
+}
+
+# vkd3d-proton < 5706 uses the older dxil-spirv structurizer, which can emit
+# invalid SPIR-V for title shaders and crash NVIDIA/AMD shader compilers.
+proton_translator_state() {
+    local lib ver
+    for lib in files/lib files/lib64 dist/lib dist/lib64; do
+        [[ -r $1/$lib/wine/vkd3d-proton/version ]] || continue
+        ver=$(<"$1/$lib/wine/vkd3d-proton/version")
+        if [[ $ver =~ \(vkd3d-1\.1-([0-9]+)-g[0-9a-f]+\) ]]; then
+            if ((10#${BASH_REMATCH[1]} < 5706)); then
+                printf 'old\n'
+            else
+                printf 'fixed\n'
+            fi
+            return 0
+        fi
+    done
+    printf 'unknown\n'
+}
+
+ge_proton_version() {
+    local cand=$1 ver
+    if [[ -r $cand/version ]]; then
+        ver=$(<"$cand/version")
+        if [[ $ver =~ GE-Proton([0-9]+)-([0-9]+) ]]; then
+            printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+            return 0
+        fi
+    fi
+    if [[ ${cand##*/} =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
+        printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+        return 0
+    fi
+    return 1
+}
+
+cachyos_proton_date() {
+    local cand=$1 name=${1##*/} ver
+    if [[ -r $cand/version ]]; then
+        ver=$(<"$cand/version")
+        if [[ ${ver,,} =~ cachyos-[0-9]+\.[0-9]+-([0-9]{8})($|[-.[:space:]]) ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+    if [[ ${name,,} =~ cachyos-[0-9]+\.[0-9]+-([0-9]{8})($|[-.]) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
 find_proton() {
-    local steam candidate name major minor best_major=-1 best_minor=-1
-    local best='' experimental='' unversioned=''
+    local root vdf lib candidate state major minor cachy_date gpu
+    local best_major=-1 best_minor=-1 old_ge_major=-1 old_ge_minor=-1
+    local best_cachy=-1 old_cachy=-1
+    local best='' old_ge='' experimental='' old_experimental=''
+    local fixed_cachy='' fallback_cachy='' unversioned=''
+    local -a base_roots=(
+        "$HOME/.local/share/Steam"
+        "$HOME/.steam/root"
+        "$HOME/.steam/steam"
+        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+    )
+    local -a steam_roots=()
+    local -A seen_roots=()
+
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
             die "PROTONPATH must name an installed Proton directory containing executable proton: $PROTONPATH"
         linux_path "$PROTONPATH"
         return
     fi
-    for steam in "$HOME/.local/share/Steam" "$HOME/.steam/root" \
-        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" "/usr/share/steam"; do
-        for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
-            [[ -f $candidate/proton && -x $candidate/proton ]] || continue
-            name=${candidate##*/}
-            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
-                major=$((10#${BASH_REMATCH[1]}))
-                minor=$((10#${BASH_REMATCH[2]}))
-                if ((major > best_major || (major == best_major && minor > best_minor))); then
-                    best=$candidate
-                    best_major=$major
-                    best_minor=$minor
+
+    for root in "${base_roots[@]}"; do
+        if [[ -z ${seen_roots["$root"]:-} ]]; then
+            seen_roots["$root"]=1
+            steam_roots+=("$root")
+        fi
+        [[ -d $root ]] || continue
+        for vdf in "$root/steamapps/libraryfolders.vdf" "$root/config/libraryfolders.vdf"; do
+            [[ -r $vdf ]] || continue
+            while IFS= read -r lib; do
+                [[ $lib == /* && -d $lib && $lib != *$'\r'* && $lib != *$'\n'* ]] || continue
+                if [[ -z ${seen_roots["$lib"]:-} ]]; then
+                    seen_roots["$lib"]=1
+                    steam_roots+=("$lib")
                 fi
-            elif [[ -z $unversioned ]]; then
-                unversioned=$candidate
+            done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$vdf" | sed 's/\\\\/\//g')
+        done
+    done
+    if [[ -z ${seen_roots["/usr/share/steam"]:-} ]]; then
+        steam_roots+=("/usr/share/steam")
+    fi
+
+    gpu=$(detect_gpu_vendor)
+    for root in "${steam_roots[@]}"; do
+        for candidate in "$root"/compatibilitytools.d/*; do
+            [[ -f $candidate/proton && -x $candidate/proton ]] || continue
+            state=$(proton_translator_state "$candidate")
+            if read -r major minor < <(ge_proton_version "$candidate"); then
+                major=$((10#$major))
+                minor=$((10#$minor))
+                if [[ $state != old ]] && ((major > 11 || (major == 11 && minor >= 16))); then
+                    if ((major > best_major || (major == best_major && minor > best_minor))); then
+                        best=$candidate
+                        best_major=$major
+                        best_minor=$minor
+                    fi
+                elif ((major > old_ge_major || (major == old_ge_major && minor > old_ge_minor))); then
+                    old_ge=$candidate
+                    old_ge_major=$major
+                    old_ge_minor=$minor
+                fi
+            elif [[ ${candidate##*/} == GE-Proton* ]]; then
+                if [[ -z $unversioned ]]; then
+                    unversioned=$candidate
+                fi
+            elif read -r cachy_date < <(cachyos_proton_date "$candidate"); then
+                cachy_date=$((10#$cachy_date))
+                if [[ $state != old ]] && ((cachy_date >= 20261120)); then
+                    if ((cachy_date > best_cachy)); then
+                        fixed_cachy=$candidate
+                        best_cachy=$cachy_date
+                    fi
+                elif ((cachy_date > old_cachy)); then
+                    fallback_cachy=$candidate
+                    old_cachy=$cachy_date
+                fi
+            elif [[ ${candidate##*/} == [Pp]roton-[Cc]achy[Oo][Ss]* ]]; then
+                if [[ $state == fixed && -z $fixed_cachy ]]; then
+                    fixed_cachy=$candidate
+                elif [[ -z $fallback_cachy ]]; then
+                    fallback_cachy=$candidate
+                fi
             fi
         done
-        candidate="$steam/steamapps/common/Proton - Experimental"
-        if [[ -z $experimental && -f $candidate/proton && -x $candidate/proton ]]; then
-            experimental=$candidate
+        candidate="$root/steamapps/common/Proton - Experimental"
+        if [[ -f $candidate/proton && -x $candidate/proton ]]; then
+            state=$(proton_translator_state "$candidate")
+            if [[ $state == old ]]; then
+                old_experimental=${old_experimental:-$candidate}
+            elif [[ -z $experimental ]]; then
+                experimental=$candidate
+            fi
         fi
     done
-    if ((best_major > 11 || (best_major == 11 && best_minor >= 16))); then
+
+    if [[ -n $best ]]; then
         linux_path "$best"
+    elif [[ $gpu == amd && -n $fixed_cachy ]] && proton_has_fsr4 "$fixed_cachy"; then
+        linux_path "$fixed_cachy"
     elif [[ -n $experimental ]]; then
         linux_path "$experimental"
-    elif [[ -n $best || -n $unversioned ]]; then
-        candidate=${best:-$unversioned}
+    elif [[ -n $fixed_cachy ]]; then
+        linux_path "$fixed_cachy"
+    elif [[ -n $old_ge || -n $unversioned || -n $old_experimental || -n $fallback_cachy ]]; then
+        candidate=${old_ge:-${unversioned:-${old_experimental:-$fallback_cachy}}}
         printf 'VODKA: Using %s. Prefer GE-Proton 11-16 or later, or Proton Experimental.\n' "${candidate##*/}" >&2
         linux_path "$candidate"
     else
@@ -207,5 +360,18 @@ expose_paths() {
         esac
         case ":${PRESSURE_VESSEL_FILESYSTEMS_RW:-}:" in *":$path:"*) continue ;; esac
         export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$path"
+    done
+}
+
+# Expose resolved parent folders of symlinked runtime DLLs (e.g. external DLSS/FSR links).
+expose_runtime_symlinks() {
+    local dir dll target
+    for dir in "$@"; do
+        [[ -d $dir ]] || continue
+        for dll in "$dir"/*.[dD][lL][lL]; do
+            [[ -L $dll ]] || continue
+            target=$(linux_path "$dll") || continue
+            expose_paths "$(dirname -- "$target")"
+        done
     done
 }
