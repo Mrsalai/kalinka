@@ -104,25 +104,7 @@ fn hints(listening: bool) -> Vec<KeyHint> {
 fn value(opt: &Opt, number: Option<f64>) -> String {
     let Some(v) = number else { return "Game".into() };
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
-        use larp_core::i18n::{language_name, lookup, system_language_name, text};
-        if opt.def.key == "language" {
-            return language_name(c.text).map(str::to_owned)
-                .unwrap_or_else(|| format!("{} ({})", text("menu.choice.auto"), system_language_name()));
-        }
-        let word = c.text.replace('-', "_");
-        if opt.def.key == "perf_overlay" {
-            if let Some(t) = lookup(&format!("vmenu.perf.{word}")) {
-                return t.to_owned();
-            }
-        }
-        for prefix in ["vmenu.hud", "menu.choice"] {
-            if let Some(t) = lookup(&format!("{prefix}.{word}")) {
-                if matches!(opt.def.key, "panel_position" | "hud_colour" | "perf_overlay" | "panel_opacity" | "menu_opacity" | "perf_alerts") {
-                    return t.to_owned();
-                }
-            }
-        }
-        return catalog::choice(opt.def.key, c.text).into_owned();
+        return catalog::display_choice(opt.def.key, c.text).into_owned();
     }
     if opt.def.target == OptionTarget::PanelScale {
         return format!("{:.0}%", v * 100.0);

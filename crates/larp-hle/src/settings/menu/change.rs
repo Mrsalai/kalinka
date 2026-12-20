@@ -190,7 +190,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let value = to.map_or_else(|| "Default".into(), |i| catalog::display_choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({})", larp_core::i18n::ui(tag)),

@@ -1046,6 +1046,21 @@ fn dynamic_feedback_preserves_values_across_language_switches() {
     use larp_core::i18n::{format as message, language, languages, set_language};
     for (tag, _) in languages() {
         set_language(Some(tag));
+        for (setting, raw, expected) in [
+            ("perf_overlay", "off", "menu.choice.off"),
+            ("perf_overlay", "simple", "vmenu.perf.simple"),
+            ("perf_overlay", "full", "vmenu.perf.full"),
+            ("panel_opacity", "auto", "menu.choice.auto"),
+            ("menu_opacity", "auto", "menu.choice.auto"),
+            ("panel_position", "top-left", "vmenu.hud.top_left"),
+            ("hud_colour", "blue", "vmenu.hud.blue"),
+            ("gpu_temp", "on", "menu.choice.on"),
+            ("gpu_watts", "off", "menu.choice.off"),
+            ("perf_alerts", "always", "vmenu.choice.always"),
+        ] {
+            let value = catalog::display_choice(setting, raw);
+            assert_eq!(larp_core::i18n::ui(&value), larp_core::i18n::text(expected), "{tag}: {setting}/{raw}");
+        }
         assert_eq!(language(), tag);
         assert_eq!(larp_core::i18n::ui("(unbound)"), larp_core::i18n::text("controls.unbound"));
         for backend in ["DLSS", "FSR 3.1", "XeSS 2.0"] {
