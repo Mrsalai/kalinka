@@ -1927,6 +1927,8 @@ mod tests {
         press(UP);
         press(UP); // Overlay opacity
         press(UP); // Settings menu size
+        press(UP); // GPU power
+        press(UP); // GPU temperature
         press(UP); // Performance overlay position
         press(UP); // Performance overlay size
         if case == "50" {
