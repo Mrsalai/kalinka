@@ -18977,13 +18977,14 @@ impl Host {
             }
 
             let diagnostic_composed = diagnostic_capture && drawn && !crate::capture::scene_only();
-            let composed_capture = (diagnostic_composed || photo.is_some())
+            let photo_scene_only = photo.as_ref().is_some_and(|p| p.scene_only);
+            let composed_capture = (diagnostic_composed || (photo.is_some() && !photo_scene_only))
                 .then(|| {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     crate::capture::read_back(&self.device, list, &back)
                 })
                 .flatten();
-            let scene_capture = (diagnostic_capture && !diagnostic_composed)
+            let scene_capture = ((diagnostic_capture && !diagnostic_composed) || photo_scene_only)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             // This presenter always submits the list below before another
@@ -19028,9 +19029,20 @@ impl Host {
             if let Some((buffer, footprint)) = diagnostic {
                 crate::capture::save_read_back(frame, buffer, footprint);
             }
-            if let (Some(photo), Some((buffer, footprint))) = (photo, composed_capture) {
+            let photo_capture = if photo.as_ref().is_some_and(|p| p.scene_only) {
+                scene_capture
+            } else {
+                composed_capture
+            };
+            if let (Some(photo), Some((buffer, footprint))) = (photo, photo_capture) {
                 let hdr_paper_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
-                let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white });
+                let raw_scene = crate::capture::photo::take_raw_scene();
+                let _ = photo.sender.send(crate::capture::photo::PhotoFrame {
+                    buffer,
+                    footprint,
+                    hdr_paper_white,
+                    raw_scene,
+                });
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

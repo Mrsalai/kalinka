@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+pub(crate) mod exr;
 pub mod photo;
 
 /// The folder frames go to, if capturing.

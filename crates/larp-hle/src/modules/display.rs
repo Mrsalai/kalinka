@@ -4,6 +4,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::io::Write;
+#[cfg(any(test, not(windows)))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::xgameruntime::{
@@ -192,19 +193,171 @@ fn screenshot_with(
     }
 }
 
+#[cfg(windows)]
+fn windows_pictures_dir() -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct KnownFolderGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Pictures: {33E28130-4E1E-4676-835A-98395C3BC3BB}
+    const FOLDERID_PICTURES: KnownFolderGuid = KnownFolderGuid {
+        data1: 0x33e2_8130,
+        data2: 0x4e1e,
+        data3: 0x4676,
+        data4: [0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const KnownFolderGuid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> HRESULT;
+    }
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: valid GUID pointer and out pointer; freed via CoTaskMemFree on S_OK.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_PICTURES, 0, std::ptr::null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    // SAFETY: null-terminated UTF-16 string allocated by SHGetKnownFolderPath.
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let wide = std::slice::from_raw_parts(raw, len);
+        let os = OsString::from_wide(wide);
+        windows::Win32::System::Com::CoTaskMemFree(Some(raw.cast()));
+        std::path::PathBuf::from(os)
+    };
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+pub(crate) fn screenshot_dir() -> std::path::PathBuf {
+    if let Some(custom) = std::env::var_os("LARP_SCREENSHOT_DIR") {
+        if !custom.is_empty() {
+            return std::path::PathBuf::from(custom);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pics) = windows_pictures_dir() {
+        return pics.join("Grand Theft Auto VI");
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return std::path::PathBuf::from(profile)
+            .join("Pictures")
+            .join("Grand Theft Auto VI");
+    }
+    if let Ok(cfg) = larp_core::config::Config::load() {
+        if let Ok(dir) = cfg.data_subdir("screenshots") {
+            return dir;
+        }
+    }
+    std::path::PathBuf::from("screenshots")
+}
+
+pub(crate) fn screenshot_stem() -> String {
+    static LAST_SEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SAME_SEC_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer to SYSTEMTIME.
+        unsafe { GetLocalTime(&mut st) };
+        let key = (u64::from(st.wYear) << 36)
+            | (u64::from(st.wMonth) << 32)
+            | (u64::from(st.wDay) << 24)
+            | (u64::from(st.wHour) << 16)
+            | (u64::from(st.wMinute) << 8)
+            | u64::from(st.wSecond);
+        let prev = LAST_SEC.swap(key, std::sync::atomic::Ordering::Relaxed);
+        let n = if prev == key {
+            SAME_SEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        } else {
+            SAME_SEC_SEQ.store(1, std::sync::atomic::Ordering::Relaxed);
+            1
+        };
+        if n == 1 {
+            return format!(
+                "GTA6_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            );
+        }
+        return format!(
+            "GTA6_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{n}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let seq = SAME_SEC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = LAST_SEC.load(std::sync::atomic::Ordering::Relaxed);
+        format!("GTA6_{ts_ms}_{seq}")
+    }
+}
+
 fn save_screenshot() -> Screenshot {
-    let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
-    let (id, png) = larp_gpu::capture::photo::capture_png()?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let local_id = format!("photo-{timestamp}-{}-{id}", std::process::id());
+    let folder = screenshot_dir();
+    std::fs::create_dir_all(&folder)?;
+    let captured = larp_gpu::capture::photo::capture_photo()?;
+    let local_id = screenshot_stem();
     let result = XAppCaptureTakeScreenshotResult::sdr(&local_id).ok_or("screenshot ID too long")?;
     let path = folder.join(format!("{local_id}.png"));
     larp_core::policy::ensure_outside_repo(&path)?;
-    write_new(&path, |file| file.write_all(&png))?;
-    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    write_new(&path, |file| file.write_all(&captured.png))?;
+    if let Some(tiff) = captured.tiff {
+        let tiff_path = folder.join(format!("{local_id}.tif"));
+        larp_core::policy::ensure_outside_repo(&tiff_path)?;
+        write_new(&tiff_path, |file| file.write_all(&tiff))?;
+        tracing::info!(
+            path = %tiff_path.display(),
+            width = captured.width,
+            height = captured.height,
+            pre_tonemap_hdr = captured.pre_tonemap_hdr,
+            %local_id,
+            "screenshot: saved 16-bit TIFF"
+        );
+    }
+    if let Some(exr) = captured.exr {
+        let exr_path = folder.join(format!("{local_id}.exr"));
+        larp_core::policy::ensure_outside_repo(&exr_path)?;
+        write_new(&exr_path, |file| file.write_all(&exr))?;
+        tracing::info!(
+            path = %path.display(),
+            exr = %exr_path.display(),
+            width = captured.width,
+            height = captured.height,
+            pre_tonemap_hdr = captured.pre_tonemap_hdr,
+            %local_id,
+            "screenshot: saved PNG + RAW OpenEXR"
+        );
+    } else {
+        tracing::info!(
+            path = %path.display(),
+            width = captured.width,
+            height = captured.height,
+            %local_id,
+            "screenshot: saved PNG"
+        );
+    }
     Ok(result)
 }
 

@@ -1820,6 +1820,7 @@ fn resolved_input<'a>(
 
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
+#[allow(dead_code)]
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     output_resource(list, resource).map(ID3D12Resource::as_raw)
 }
@@ -2039,7 +2040,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let out_res = output_resource(list, out).cloned();
+        let found = (
+            color_res.as_ref().map(Interface::as_raw),
+            input(list, depth),
+            input(list, vectors),
+            out_res.as_ref().map(Interface::as_raw),
+        );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2199,6 +2206,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             if let Some((src, strength, mode)) = sharpen_src {
                 crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            }
+            if let Some(ref out_tex) = out_res {
+                if let Some(guard) =
+                    crate::capture::photo::maybe_capture_dlss_output(&list.list, out_tex, pre_exposure)
+                {
+                    list.hold(Box::new(guard));
+                }
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
