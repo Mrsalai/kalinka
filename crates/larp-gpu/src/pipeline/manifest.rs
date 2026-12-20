@@ -67,6 +67,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VIEW_AGE",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
+    "LARP_KEEP_SRV_LAYOUT",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
