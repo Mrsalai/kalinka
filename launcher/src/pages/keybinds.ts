@@ -4,7 +4,7 @@ import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
   autoPadLayoutControl,
-  gasRampOptions,
+  gasRampChoices,
   icons,
   keybindGroups,
   nearestGasRamp,
@@ -505,7 +505,7 @@ function renderKeybindsTab(bindingsOnly = true): string {
             <p class="setting-desc">${tx('How long W takes to reach full gas, like an analog trigger. A quick tap stays light. Cars and boats only.')}</p>
           </div>
           <div class="setting-control-cell">
-            ${renderChoices('kb-gasramp', 'gasRiseMs', 'Keyboard Gas Ramp', nearestGasRamp(b.gasRiseMs), gasRampOptions)}
+            ${renderChoices('kb-gasramp', 'gasRiseMs', 'Keyboard Gas Ramp', nearestGasRamp(b.gasRiseMs), gasRampChoices(t('Recommended')))}
           </div>
         </div>
 

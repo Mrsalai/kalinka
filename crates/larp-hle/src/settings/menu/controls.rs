@@ -146,7 +146,7 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             "How long W takes to reach full gas while driving, like an analog trigger. A quick tap stays light. \
              Off gives full gas at once.",
             Stepper {
-                names: &["Off", "300 ms", "500 ms", "700 ms", "1000 ms", "1500 ms"],
+                names: &["Off", "300 ms", "500 ms", "700 ms (recommended)", "1000 ms", "1500 ms"],
                 default: 0,
                 get: gas_ramp_index,
                 set: |i| mnk::set_gas_rise_ms(GAS_RAMP_STEPS[i.min(GAS_RAMP_STEPS.len() - 1)]),

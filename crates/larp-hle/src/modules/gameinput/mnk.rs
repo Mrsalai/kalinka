@@ -621,6 +621,7 @@ AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
 # Keyboard gas ramp: milliseconds for W to reach full throttle (0 = off, full gas at once).
+# 700 is a good starting point.
 GasRiseMs = 0
 # Milliseconds for the gas to ease back to zero after release (0 = at once).
 GasFallMs = 250

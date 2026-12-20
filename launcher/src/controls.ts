@@ -399,6 +399,15 @@ export const gasRampOptions: SegmentedOption[] = [
   { value: '1500', label: '1500 ms' },
 ]
 
+/** The step the launcher and F10 mark as recommended. The default stays off. */
+export const recommendedGasRamp = '700'
+
+/** The gas ramp choices with the recommended one marked, in the player's language. */
+export function gasRampChoices(recommendedLabel: string): SegmentedOption[] {
+  return gasRampOptions.map(option =>
+    option.value === recommendedGasRamp ? { ...option, label: `${option.label} · ${recommendedLabel}` } : option)
+}
+
 /** The option closest to a saved `GasRiseMs`, so a hand-edited value still shows a selection. */
 export function nearestGasRamp(ms: number): string {
   let best = gasRampOptions[0]
