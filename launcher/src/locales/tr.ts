@@ -1,4 +1,9 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Otomatik, Windows'ta çıkış ikiden fazla kanala ayarlıysa surround miksini kullanır. Otomatik yanlış seçerse Hoparlörler veya Kulaklık seçin.",
+  "Game default": "Oyun varsayılanı",
+  "Headphones": "Kulaklık",
+  "Speaker mix": "Hoparlör miksi",
+  "Speakers (surround)": "Hoparlörler (surround)",
   "Launcher and core builds differ. Shader preparation may fail.": "Başlatıcı ve çekirdek farklı derlemelerden. Shader hazırlığı başarısız olabilir.",
   "No matching bundled vodka.exe found.": "Pakette eşleşen bir vodka.exe bulunamadı.",
   "Use bundled vodka.exe": "Paketteki vodka.exe dosyasını kullan",

@@ -56,6 +56,7 @@ export interface LaunchOptions {
   autoMinimize: boolean
   autoRuntimes: boolean
   gameLanguage: string
+  speakerMix: 'auto' | 'speakers' | 'headphones' | 'game'
   ultrawide: boolean
   disableNativeMods: boolean
   allowTearing: boolean

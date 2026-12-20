@@ -1,4 +1,9 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "يستخدم الوضع التلقائي المزج المحيطي عندما يكون المخرج مضبوطًا في Windows على أكثر من قناتين. اختر السماعات أو سماعات الرأس إذا أخطأ الوضع التلقائي.",
+  "Game default": "الوضع الافتراضي للعبة",
+  "Headphones": "سماعات الرأس",
+  "Speaker mix": "مزج السماعات",
+  "Speakers (surround)": "سماعات (صوت محيطي)",
   "Launcher and core builds differ. Shader preparation may fail.": "إصدار المشغّل مختلف عن إصدار النواة. قد يفشل إعداد المظللات.",
   "No matching bundled vodka.exe found.": "لم يُعثر على ملف vodka.exe مرفق مطابق.",
   "Use bundled vodka.exe": "استخدام vodka.exe المرفق",

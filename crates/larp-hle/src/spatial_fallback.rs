@@ -108,6 +108,56 @@ fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones
     }
 }
 
+/// Which of its two mixes the title is asked for (`LARP_SPEAKER_MIX`, the
+/// launcher's "Speaker mix"). The title asks for its two-channel headphone
+/// mix on every output seen so far, which leaves a 5.1 or 7.1 output with
+/// front left and right only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum SpeakerMix {
+    /// The speaker mix on an output set up for more than two channels, else
+    /// the title's own choice.
+    Auto,
+    Speakers,
+    Headphones,
+    /// The title's own choice, untouched.
+    Game,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SpeakerMix {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("speakers") => Self::Speakers,
+            Some("headphones") => Self::Headphones,
+            Some("game") => Self::Game,
+            _ => Self::Auto,
+        }
+    }
+
+    fn from_env() -> Self {
+        static MIX: std::sync::OnceLock<SpeakerMix> = std::sync::OnceLock::new();
+        *MIX.get_or_init(|| Self::parse(std::env::var("LARP_SPEAKER_MIX").ok().as_deref()))
+    }
+
+    /// The `headphones` argument to give the title (it reads the low byte),
+    /// for an output of `channels` channels (`None`: unreadable).
+    fn headphones_flag(self, channels: Option<u16>, headphones: u32) -> u32 {
+        let wants_headphones = match self {
+            Self::Game => return headphones,
+            Self::Speakers => false,
+            Self::Headphones => true,
+            Self::Auto if channels.is_some_and(|n| n > 2) => false,
+            Self::Auto => return headphones,
+        };
+        if wants_headphones == (headphones & 0xFF != 0) {
+            headphones
+        } else {
+            u32::from(wants_headphones)
+        }
+    }
+}
+
 /// Filters and orders active render endpoint candidates for spatial fallback.
 ///
 /// Skips:
@@ -309,6 +359,24 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    #[cfg(windows)]
+    let headphones = {
+        let mix = SpeakerMix::from_env();
+        // SAFETY: the title owns `device` for the duration of this call.
+        let channels = std::panic::catch_unwind(|| unsafe { win_probe::endpoint_channels(device) }).unwrap_or(None);
+        let chosen = mix.headphones_flag(channels, headphones);
+        if chosen != headphones {
+            tracing::info!(
+                ?mix,
+                ?channels,
+                title_headphones = logged_flag(headphones),
+                headphones = logged_flag(chosen),
+                "audio: speaker mix setting overrides the title's headphones choice"
+            );
+        }
+        chosen
+    };
+
     if logged_flag(device_changed) != 0 {
         // Said before the title opens the new endpoint, so a fault inside
         // that call still names the device it was given.
@@ -321,7 +389,7 @@ unsafe extern "system" fn hook_spatial_init(
         );
     }
     let started = Instant::now();
-    // SAFETY: forwarding the title's exact arguments to the original function.
+    // SAFETY: forwarding the title's arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
@@ -412,7 +480,7 @@ mod win_probe {
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-    use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
+    use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR, VT_UI4};
     use windows::core::{GUID, Interface};
 
     use super::{
@@ -432,6 +500,43 @@ mod win_probe {
         fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
         pid: 0,
     };
+
+    /// `PKEY_AudioEngine_DeviceFormat`: the format chosen for the output in
+    /// Windows' sound settings, a `WAVEFORMATEX` blob.
+    const PKEY_AUDIO_ENGINE_DEVICE_FORMAT: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c),
+        pid: 0,
+    };
+
+    /// `nChannels` of a `WAVEFORMATEX` blob (bytes 2..4), if it is long enough.
+    pub(super) fn wave_format_channels(blob: &[u8]) -> Option<u16> {
+        Some(u16::from_le_bytes([*blob.get(2)?, *blob.get(3)?]))
+    }
+
+    /// Channels the title's output is set up for.
+    ///
+    /// # Safety
+    /// `device` is null or a valid COM `IMMDevice` pointer for the call.
+    pub(super) unsafe fn endpoint_channels(device: *mut c_void) -> Option<u16> {
+        // SAFETY: caller guarantees the pointer; a null one yields `None`.
+        let device = unsafe { IMMDevice::from_raw_borrowed(&device) }?;
+        // SAFETY: read-only property store; the PROPVARIANT is cleared after reading.
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+        let mut val = unsafe { store.GetValue(&PKEY_AUDIO_ENGINE_DEVICE_FORMAT) }.ok()?;
+        // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`;
+        // a VT_BLOB's pointer is valid for `cbSize` bytes until it is cleared.
+        unsafe {
+            let inner = &val.Anonymous.Anonymous;
+            let channels = (inner.vt == VT_BLOB && !inner.Anonymous.blob.pBlobData.is_null())
+                .then(|| {
+                    let blob = &inner.Anonymous.blob;
+                    wave_format_channels(std::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize))
+                })
+                .flatten();
+            let _ = PropVariantClear(&mut val);
+            channels
+        }
+    }
 
     struct DeviceProbe {
         id: Option<String>,
@@ -692,6 +797,51 @@ use win_probe::{endpoint_id, recover_spatial_init};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_mix_follows_the_setting_and_auto_goes_by_channel_count() {
+        use SpeakerMix::{Auto, Game, Headphones, Speakers};
+        for (raw, mix) in [
+            (None, Auto),
+            (Some("auto"), Auto),
+            (Some("nonsense"), Auto),
+            (Some(" Speakers "), Speakers),
+            (Some("headphones"), Headphones),
+            (Some("game"), Game),
+        ] {
+            assert_eq!(SpeakerMix::parse(raw), mix);
+        }
+        // The title leaves garbage above the low byte of the flag.
+        const ON: u32 = 0xBA29_4E01;
+        const OFF: u32 = 0x99E1_5A00;
+        for channels in [Some(6), Some(8)] {
+            assert_eq!(Auto.headphones_flag(channels, ON), 0);
+            assert_eq!(Auto.headphones_flag(channels, OFF), OFF);
+        }
+        // Stereo outputs (many headsets call themselves speakers) and an
+        // unreadable one keep the title's choice.
+        for channels in [Some(1), Some(2), None] {
+            assert_eq!(Auto.headphones_flag(channels, ON), ON);
+            assert_eq!(Auto.headphones_flag(channels, OFF), OFF);
+        }
+        for channels in [Some(2), Some(6), None] {
+            assert_eq!(Speakers.headphones_flag(channels, ON), 0);
+            assert_eq!(Speakers.headphones_flag(channels, OFF), OFF);
+            assert_eq!(Headphones.headphones_flag(channels, OFF), 1);
+            assert_eq!(Headphones.headphones_flag(channels, ON), ON);
+            assert_eq!(Game.headphones_flag(channels, ON), ON);
+            assert_eq!(Game.headphones_flag(channels, OFF), OFF);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn channel_count_is_read_from_a_wave_format_blob() {
+        // WAVE_FORMAT_EXTENSIBLE (0xFFFE), 6 channels, 48000 Hz.
+        let blob = [0xFE, 0xFF, 6, 0, 0x80, 0xBB, 0, 0];
+        assert_eq!(win_probe::wave_format_channels(&blob), Some(6));
+        assert_eq!(win_probe::wave_format_channels(&blob[..3]), None);
+    }
 
     #[test]
     fn logs_only_the_flag_bytes_and_forwards_the_original_arguments() {

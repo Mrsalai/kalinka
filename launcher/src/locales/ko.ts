@@ -1,6 +1,11 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "자동은 Windows에서 출력이 2채널보다 많게 설정된 경우 서라운드 믹스를 사용합니다. 자동이 맞지 않으면 스피커 또는 헤드폰을 선택하세요.",
+  "Game default": "게임 기본값",
+  "Headphones": "헤드폰",
+  "Speaker mix": "스피커 믹스",
+  "Speakers (surround)": "스피커 (서라운드)",
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",
   "No matching bundled vodka.exe found.": "빌드가 일치하는 동봉된 vodka.exe를 찾지 못했습니다.",
   "Use bundled vodka.exe": "동봉된 vodka.exe 사용",

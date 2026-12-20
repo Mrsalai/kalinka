@@ -1,4 +1,9 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Automático usa la mezcla envolvente cuando Windows tiene la salida configurada con más de dos canales. Elige Altavoces o Auriculares si Automático se equivoca.",
+  "Game default": "Predeterminado del juego",
+  "Headphones": "Auriculares",
+  "Speaker mix": "Mezcla de altavoces",
+  "Speakers (surround)": "Altavoces (envolvente)",
   "Launcher and core builds differ. Shader preparation may fail.": "El lanzador y el núcleo son de compilaciones distintas. La preparación de shaders puede fallar.",
   "No matching bundled vodka.exe found.": "No se encontró un vodka.exe incluido que coincida.",
   "Use bundled vodka.exe": "Usar vodka.exe incluido",

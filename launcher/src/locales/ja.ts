@@ -1,6 +1,11 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "自動では、Windows で出力が 2 チャンネルより多く設定されている場合にサラウンドミックスを使います。自動の判定が合わない場合は、スピーカーまたはヘッドホンを選んでください。",
+  "Game default": "ゲームの既定",
+  "Headphones": "ヘッドホン",
+  "Speaker mix": "スピーカーミックス",
+  "Speakers (surround)": "スピーカー (サラウンド)",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

@@ -1,5 +1,10 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Авто использует объёмный микс, когда выход в Windows настроен более чем на два канала. Выберите «Динамики» или «Наушники», если Авто ошибается.",
+  "Game default": "По умолчанию в игре",
+  "Headphones": "Наушники",
+  "Speaker mix": "Микс для динамиков",
+  "Speakers (surround)": "Динамики (объёмный звук)",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

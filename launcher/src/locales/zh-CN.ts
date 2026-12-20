@@ -1,5 +1,10 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "当 Windows 中的输出设置为两个以上声道时，自动会使用环绕声混音。如果自动判断有误，请选择扬声器或耳机。",
+  "Game default": "游戏默认",
+  "Headphones": "耳机",
+  "Speaker mix": "扬声器混音",
+  "Speakers (surround)": "扬声器（环绕声）",
   "Launcher and core builds differ. Shader preparation may fail.": "启动器与核心的构建版本不同，着色器准备可能失败。",
   "No matching bundled vodka.exe found.": "未找到匹配的随附 vodka.exe。",
   "Use bundled vodka.exe": "使用随附的 vodka.exe",

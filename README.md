@@ -173,6 +173,10 @@ With **Keyboard vehicle controls** on, pilots use **W/S** for throttle, **Shift/
 
 **Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
 
+### Surround sound
+
+The game asks for its two-channel headphone mix on every output, which leaves a 5.1 or 7.1 setup with front left and right only. **Speaker mix** in **Settings → Game** (`LARP_SPEAKER_MIX`) chooses the mix at launch. **Auto** (default) uses the surround mix when Windows has the output set to more than two channels and otherwise leaves the game's choice alone. **Speakers** (`speakers`) and **Headphones** (`headphones`) force one mix, and **Game default** (`game`) turns the override off.
+
 ### Photo mode export
 
 Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `screenshots` folder under Vodka's active data directory. Run `vodka.exe config` to see the directory, or set `LARP_DATA_DIR` to choose it. HDR10 captures are converted to SDR for the PNG.

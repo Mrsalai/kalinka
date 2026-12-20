@@ -1,6 +1,11 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Auto utilise le mixage surround lorsque la sortie est réglée sur plus de deux canaux dans Windows. Choisissez Haut-parleurs ou Casque si Auto se trompe.",
+  "Game default": "Par défaut du jeu",
+  "Headphones": "Casque",
+  "Speaker mix": "Mixage des haut-parleurs",
+  "Speakers (surround)": "Haut-parleurs (surround)",
   "Launcher and core builds differ. Shader preparation may fail.": "Le lanceur et le cœur proviennent de versions différentes. La préparation des shaders risque d’échouer.",
   "No matching bundled vodka.exe found.": "Aucun fichier vodka.exe fourni ne correspond au lanceur.",
   "Use bundled vodka.exe": "Utiliser le vodka.exe fourni",
