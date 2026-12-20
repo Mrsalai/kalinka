@@ -1563,10 +1563,10 @@ mod tests {
             ([PART + 1, 3, 1], [PART, 1, 0, 0, 0, 0]),
             // 393,210 * 65,535 overflows u32; division check must zero it safely.
             ([SPLIT * PART, PART, 1], [0, 0, 0, 0, 0, 0]),
+            ([1 << 18, 1 << 14, 1], [0, 0, 0, 0, 0, 0]),
         ] {
             let records = split_on_card_for("2561af9577c47289", given);
-            let y = if given == [SPLIT * PART, PART, 1] { 0 } else { given[1] };
-            let z = if given == [SPLIT * PART, PART, 1] { 0 } else { given[2] };
+            let [y, z] = if expected[0] == 0 { [0, 0] } else { [given[1], given[2]] };
             assert_eq!(records, expected.map(|x| [x, y, z]), "{given:?}");
         }
         // z > 1 stays clamped to a single part.
