@@ -2078,6 +2078,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        request_view: 0x041F_8D60,
+        set_base_view: 0x041F_8DC0,
+        set_current_view: 0x5711_1080,
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2269,6 +2272,13 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// The title's own view setters on that object, called (not hooked) by
+    /// `larp_hle::firstperson` so entering and leaving first person goes
+    /// through the title's transitions: request a view, set the base
+    /// (preferred) view, set the current view.
+    pub request_view: usize,
+    pub set_base_view: usize,
+    pub set_current_view: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
