@@ -15196,6 +15196,43 @@ mod tests {
     }
 
     #[test]
+    fn scaled_reciprocal_keeps_legacy_zero_guard() {
+        for reversed in [false, true] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let float = m.float();
+            let ptr = m.global("x", float, 3);
+            let input = m.load(b, ptr);
+            let mask = m.load(b, ptr);
+            let zero = m.f32(0);
+            let one = m.f32(1.0f32.to_bits());
+            let scale = m.f32(0.25f32.to_bits());
+            let ordinary = m.bin(b, Bin::Mul, scale, scale);
+            let inv = m.bin(b, Bin::SDiv, one, input);
+            let scaled = if reversed {
+                m.bin(b, Bin::Mul, scale, inv)
+            } else {
+                m.bin(b, Bin::Mul, inv, scale)
+            };
+            // At input = mask = 0 the raw product is NaN, but legacy mul returns zero.
+            let product = m.bin(b, Bin::Mul, mask, scaled);
+            let off = m.cmp(b, pred::OEQ, mask, zero);
+            let guarded = m.select(b, off, zero, product);
+            m.store(b, ptr, guarded);
+            m.terminate(b, Term::Ret);
+
+            m.simplify_legacy_muls();
+            let stored = m.blocks[b].body.iter().find_map(|&i| match m.insts[i as usize].op {
+                Op::Store(_, value) => Some(value),
+                _ => None,
+            });
+            assert_eq!(stored, Some(guarded));
+            assert!(m.may_be_non_finite(scaled, 3));
+            assert!(!m.may_be_non_finite(ordinary, 3));
+        }
+    }
+
+    #[test]
     fn fast_fp_folds_identities_fmad_and_legacy_f16_mask() {
         let mut m = Module::default();
         m.set_fast_fp(true);
