@@ -470,6 +470,15 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    // On Linux, loading fills paths the player left empty and records them as
+    // automatic. Compare what would be stored, as `Config::save` does.
+    fn stored(config: Config) -> Config {
+        #[cfg(target_os = "linux")]
+        return crate::platform::for_storage(&config);
+        #[cfg(not(target_os = "linux"))]
+        config
+    }
+
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -599,7 +608,7 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -613,7 +622,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
@@ -721,7 +730,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(stored(Config::load(base).unwrap()), config);
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 
