@@ -591,6 +591,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
   texture_detail: 'Lower this if you run out of VRAM.',
+  anisotropic_filtering: "Sharper textures on roads and floors seen at an angle. 16x raises the game's static samplers to 16x for a small GPU cost. Auto keeps the game's. Applies at the next start.",
   decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',

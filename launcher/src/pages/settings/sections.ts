@@ -40,7 +40,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Folders', ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']],
   ],
   advanced: [
-    ['Rendering', ['dlssPreset', 'dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'motion_blur_scale', 'motion_blur_limit']],
+    ['Rendering', ['dlssPreset', 'dlssInt8', 'frame_warp_reach', 'scaling_mode', 'taa', 'anisotropic_filtering', 'motion_blur_scale', 'motion_blur_limit']],
     ['Performance', ['asyncCompute', 'subrenderWorkers', 'prepareMode', 'lazyPipelines', 'gpuCrashDiagnostics']],
     ['Memory', ['cardBudget', 'streamBudget', 'keptMipsMb', 'mipBias', 'dstorageCacheGb']],
     ['Presentation', ['allowTearing', 'sync_interval']],
@@ -65,5 +65,5 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
-  'heat_haze', 'reflection_quality', 'prompts',
+  'heat_haze', 'reflection_quality', 'anisotropic_filtering', 'prompts',
 ])
