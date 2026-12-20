@@ -106,6 +106,10 @@ struct Choice {
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
+/// Original asset-linkage classes may use the probe only after its hook
+/// was installed. Keep this separate from the trampoline pointer.
+static LIVE_LINKAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The styles drawn; key caps until the hook is placed.
 fn styles() -> &'static [Style] {
     CHOICE.get().map_or(&[Style::KeyCaps], |choice| &choice.styles)
@@ -185,6 +189,7 @@ struct Stored {
 struct Combined {
     original: Box<[u8]>,
     base: Option<Style>,
+    link_originals: bool,
     movie: &'static [u8],
 }
 
@@ -279,6 +284,8 @@ pub unsafe fn install(
     });
     if let Err(error) = placed {
         tracing::warn!(%error, "prompts: icons on screen change look only when the icon movie loads again");
+    } else {
+        LIVE_LINKAGE.store(true, Ordering::Release);
     }
     Ok(())
 }
@@ -477,10 +484,23 @@ fn combined(
     driving: &OnceCell<Option<Vec<u8>>>,
     fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
+    let link_originals = LIVE_LINKAGE.load(Ordering::Acquire);
+    // Linkage/export consumers must share the live class as well. Their
+    // underlying geometry stays Xbox, so an AS3-less image consumer or a
+    // refused transform cannot retain a keyboard snapshot.
+    let (base, base_movie) = if link_originals {
+        (None, own_movie(original))
+    } else {
+        (base, base_movie)
+    };
     let made_before = |kept: &Kept| {
         kept.combined
             .iter()
-            .find(|made| made.base == base && *made.original == *original)
+            .find(|made| {
+                made.base == base
+                    && made.link_originals == link_originals
+                    && *made.original == *original
+            })
             .map(|made| made.movie)
     };
     {
@@ -504,7 +524,7 @@ fn combined(
             super::labels_for(Some(bound), controls)
         }).ok()
     });
-    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
+    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref(), link_originals) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -519,6 +539,7 @@ fn combined(
     kept.combined.push(Combined {
         original: original.into(),
         base,
+        link_originals,
         movie,
     });
     drop(kept);
@@ -1045,7 +1066,64 @@ mod tests {
         assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
-        assert_eq!(redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()), None);
+        assert_eq!(
+            redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()),
+            None
+        );
+
+        // With the lookup hook installed, an importer that caches the
+        // original exported class receives the same live movie regardless
+        // of the input device at load time. Its probe selects the style.
+        struct ResetLinkage(bool);
+        impl Drop for ResetLinkage {
+            fn drop(&mut self) {
+                super::LIVE_LINKAGE.store(self.0, Ordering::Release);
+            }
+        }
+        let _reset = ResetLinkage(super::LIVE_LINKAGE.swap(true, Ordering::AcqRel));
+        ask(0, &name, &two);
+        want(Some(Style::KeyCaps));
+        let cached_tip = ask(3, &name, &two);
+        for (style, marker) in [
+            (None, 0),
+            (Some(Style::PlayStation), 2),
+            (Some(Style::KeyCaps), 1),
+        ] {
+            want(style);
+            assert_eq!(
+                ask(3, &name, &two),
+                cached_tip,
+                "cached tips do not need to reload for {style:?}"
+            );
+            assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[marker]));
+        }
+
+        // An unsupported original ABC must preserve stock controller art
+        // rather than falling back to a keyboard-drawn snapshot.
+        let mut broken = icons.clone();
+        let end = super::super::fixtures::tag(0, &[]);
+        broken.truncate(broken.len() - end.len());
+        broken.extend(super::super::fixtures::tag(82, &[1, 0, 0, 0, 0, 0]));
+        broken.extend(end);
+        let len = broken.len() as u32;
+        broken[4..8].copy_from_slice(&len.to_le_bytes());
+        let fonts = std::cell::OnceCell::new();
+        let keys = super::redrawn(&broken, Style::KeyCaps, &fonts)
+            .ok()
+            .flatten()
+            .unwrap();
+        let own = super::own_movie(&broken);
+        assert_eq!(
+            super::combined(
+                &broken,
+                Some(Style::KeyCaps),
+                keys,
+                &[(None, own), (Some(Style::KeyCaps), keys)],
+                &std::cell::OnceCell::new(),
+                &fonts,
+            ),
+            own
+        );
     }
 
     /// What the stand-in lookup answers for a name of ours.
@@ -1089,7 +1167,14 @@ mod tests {
 
     #[test]
     fn a_lookup_of_ours_that_finds_no_class_falls_back_to_the_titles_name() {
-        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        struct RestoreLookup(usize);
+        impl Drop for RestoreLookup {
+            fn drop(&mut self) {
+                CLASS_LOOKUP.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore =
+            RestoreLookup(CLASS_LOOKUP.swap(stand_in as *const () as usize, Ordering::AcqRel));
         // The live icons' probe is always looked up as a name of ours.
         let asked = LOOK_PROBE;
         let object = |out: &[u32; 8]| {
