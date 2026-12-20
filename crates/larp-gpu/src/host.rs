@@ -18567,6 +18567,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::antilag::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -19039,6 +19040,9 @@ impl Host {
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
                     crate::xefg::before_present();
+                } else {
+                    // A rendered picture (FSR frame generation marks its own presents).
+                    crate::antilag::frame_type(false);
                 }
                 let (sync_interval, flags) = present_params();
                 let reflex_frame = crate::reflex::presenting_frame();

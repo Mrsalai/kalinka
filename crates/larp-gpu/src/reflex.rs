@@ -1405,6 +1405,8 @@ fn pace_now(api: &Api) -> (Option<u64>, bool) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    // AMD's Anti-Lag 2 delays here too (on an AMD card, where Reflex has none).
+    crate::antilag::tick();
     let Some(api) = api() else { return };
     let (activation, sleeps) = match api {
         Backend::Streamline => (frames().tick_activation(), sl_sleep_now()),

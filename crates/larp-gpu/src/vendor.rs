@@ -1463,6 +1463,10 @@ mod tests {
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),
             (
+                "antilag.rs",
+                "if crate::vendor::policy().vendor != crate::vendor::Vendor::Amd {",
+            ),
+            (
                 "sharpen/replay/telemetry.rs",
                 "if crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Nvidia {",
             ),

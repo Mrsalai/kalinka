@@ -1617,6 +1617,7 @@ impl Presenting {
             self.retire(Box::new(panel.submitted()));
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        crate::antilag::frame_type(matches!(shown, Shown::Generated(_)));
         let (sync_interval, flags) = crate::host::present_params();
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
