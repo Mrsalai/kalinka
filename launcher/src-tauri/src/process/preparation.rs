@@ -106,6 +106,34 @@ impl Preparation {
 }
 
 impl Preparation {
+    /// True when the child exited without delivering a summary line on stdout
+    /// or stderr (for example when Proton drops the Windows CLI pipes).
+    pub(super) fn needs_log_fallback(&self) -> bool {
+        self.report.is_none() && !self.malformed
+    }
+
+    /// Reads mirrored `prepare-shaders` summary and warning lines from
+    /// `LARP_LOG_FILE` when stdout/stderr did not deliver them.
+    pub(super) fn observe_log_file(&mut self, path: &Path) {
+        let Ok(file) = File::open(path) else {
+            return;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let Some(message) = line
+                .split_once("larp::translate::prepare: ")
+                .or_else(|| line.split_once("vodka::translate::prepare: "))
+                .map(|(_, rest)| rest)
+            else {
+                continue;
+            };
+            self.combined(&Line {
+                source: "log",
+                text: message.to_owned(),
+            });
+        }
+    }
+
     /// The wrapper may merge stdout and stderr. Only parse exact preparation
     /// records from that combined stream, never crash evidence.
     pub(super) fn combined(&mut self, line: &Line) {
