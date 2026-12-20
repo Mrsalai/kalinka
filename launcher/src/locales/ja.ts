@@ -1988,4 +1988,8 @@ export default {
   "Mods are off": "MOD はオフです",
   "Add a mod": "MOD を追加",
   "Open mods folder": "MOD フォルダーを開く",
+  "Memory tuning (RX 9000)": "メモリチューニング (RX 9000)",
+  "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).": "オン：保持テクスチャは段階的に解放され小さいものは最後に残り、1 秒間見えていないテクスチャは早めに解放されます（LARP_SMART_TRIM、LARP_VIEW_RESIDENCY）。",
+  "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.": "環境変数でオフになっています（LARP_SMART_TRIM または LARP_VIEW_RESIDENCY が 0）。RX 9000 の既定値を使うにはこれを削除してください。",
+  "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, set LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 in your environment variables.": "オフ：既定でオンになるのは RX 9000（RDNA 4）カードのみです。試すには環境変数に LARP_SMART_TRIM=1 と LARP_VIEW_RESIDENCY=1 を設定してください。",
 } satisfies Record<string, string>

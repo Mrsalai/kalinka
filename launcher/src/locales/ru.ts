@@ -2074,4 +2074,8 @@ export default {
   "Mods are off": "Моды выключены",
   "Add a mod": "Добавить мод",
   "Open mods folder": "Открыть папку модов",
+  "Memory tuning (RX 9000)": "Оптимизация памяти (RX 9000)",
+  "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).": "Вкл.: сохранённые текстуры очищаются поэтапно, мелкие освобождаются последними, а не отображавшиеся в течение секунды сбрасываются заранее (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).",
+  "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.": "Отключено в переменных среды (LARP_SMART_TRIM или LARP_VIEW_RESIDENCY задано как 0). Удалите это значение, чтобы использовать настройку по умолчанию для RX 9000.",
+  "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, set LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 in your environment variables.": "Выкл.: включено по умолчанию только для видеокарт RX 9000 (RDNA 4). Чтобы попробовать, задайте LARP_SMART_TRIM=1 и LARP_VIEW_RESIDENCY=1 в переменных среды.",
 } satisfies Record<string, string>

@@ -2036,4 +2036,8 @@ export default {
   "Mods are off": "모드가 꺼져 있습니다",
   "Add a mod": "모드 추가",
   "Open mods folder": "모드 폴더 열기",
+  "Memory tuning (RX 9000)": "메모리 튜닝 (RX 9000)",
+  "On: kept textures are trimmed in steps with small ones kept last, and textures unseen for a second are dropped early (LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).": "켜짐: 유지된 텍스처는 작은 텍스처를 마지막에 두고 단계적으로 정리하며, 1초 동안 보이지 않은 텍스처는 먼저 해제합니다(LARP_SMART_TRIM, LARP_VIEW_RESIDENCY).",
+  "Turned off in your environment variables (LARP_SMART_TRIM or LARP_VIEW_RESIDENCY set to 0). Remove that to use the RX 9000 default.": "환경 변수에서 꺼져 있습니다(LARP_SMART_TRIM 또는 LARP_VIEW_RESIDENCY가 0으로 설정됨). RX 9000 기본값을 사용하려면 이를 제거하세요.",
+  "Off: it is on by default for RX 9000 (RDNA 4) cards only. To try it, set LARP_SMART_TRIM=1 and LARP_VIEW_RESIDENCY=1 in your environment variables.": "꺼짐: RX 9000(RDNA 4) 카드에서만 기본으로 켜집니다. 사용해 보려면 환경 변수에 LARP_SMART_TRIM=1 및 LARP_VIEW_RESIDENCY=1을 설정하세요.",
 } satisfies Record<string, string>
