@@ -28,6 +28,18 @@ pub(super) const EXTRA: &[Setting] = &[
         env: Some("LARP_PANEL_POSITION"),
     },
     Setting {
+        key: "gpu_temp", page: Page::Picture, label: "GPU temperature",
+        about: "Show GPU temperature when available.", target: Target::PanelScale,
+        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
+        when: When::Now, env: None,
+    },
+    Setting {
+        key: "gpu_watts", page: Page::Picture, label: "GPU power",
+        about: "Show GPU power when available.", target: Target::PanelScale,
+        choices: &[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }],
+        when: When::Now, env: None,
+    },
+    Setting {
         key: "menu_scale",
         page: Page::Picture,
         label: "Settings menu size",
@@ -56,6 +68,8 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
     let percent = (value * 100.0).round() as u32;
     match def.key {
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
+        "gpu_temp" => overlay::show_gpu_temperature(value != 0.0),
+        "gpu_watts" => overlay::show_gpu_power(value != 0.0),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),
         "panel_scale" => overlay::ask_panel_scale(percent),
@@ -76,6 +90,10 @@ mod tests {
             assert!(def.choices.iter().any(|c| Some(c.text) == layer_default(def)));
             for (i, choice) in def.choices.iter().enumerate() {
                 assert_eq!(parse(def, choice.text), Some(Some(i)));
+            }
+            if matches!(def.key, "gpu_temp" | "gpu_watts") {
+                assert_eq!(parse(def, "50%"), None);
+                continue;
             }
             if def.key == "panel_position" {
                 assert_eq!(parse(def, "middle"), None);

@@ -13,6 +13,8 @@ use layout::Layout;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
+    pub temperature: Option<u32>,
+    pub watts: Option<u32>,
     /// The version of the `vodka.exe` that runs.
     pub version: String,
     /// The title's own frames a second, over the last second.
@@ -152,6 +154,23 @@ mod tests {
     }
 
     #[test]
+    fn sensor_rows_appear_independently_in_both_panel_sizes() {
+        for full in [None, Some(Box::default())] {
+            let mut view = PerfView { full, ..Default::default() };
+            let baseline = view.size().height;
+            view.temperature = Some(68);
+            let one = view.size().height;
+            assert!(one > baseline);
+            view.watts = Some(127);
+            assert!(view.size().height > one);
+            view.temperature = None;
+            assert_eq!(view.size().height, one);
+            view.watts = None;
+            assert_eq!(view.size().height, baseline);
+        }
+    }
+
+    #[test]
     fn compact_graph_ends_at_the_corners_and_joins_the_warning() {
         let mut v = PerfView {
             fps: Some(62.0), frame_ms: Some(16.1), render: Some(([1280, 720], [1920, 1080])),
@@ -210,6 +229,7 @@ mod tests {
         let long = "A very long name × ".repeat(20);
         let v = PerfView {
             version: long.clone(),
+            temperature: Some(70), watts: Some(115),
             fps: Some(f32::MAX),
             frame_ms: Some(f32::INFINITY),
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),

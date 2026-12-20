@@ -75,6 +75,8 @@ fn definitions() -> impl Iterator<Item = &'static Setting> {
 fn layer_default(def: &Setting) -> Option<&'static str> {
     match def.key {
         "panel_position" => Some("top-left"),
+        "gpu_temp" => Some("on"),
+        "gpu_watts" => Some("on"),
         "overlay_opacity" => Some("80%"),
         _ => def.target.layer_default(),
     }

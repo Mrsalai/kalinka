@@ -29,6 +29,17 @@ pub fn version() -> &'static str {
     VERSION.get().map_or("", String::as_str)
 }
 
+static SHOW_TEMPERATURE: AtomicU32 = AtomicU32::new(1);
+static SHOW_POWER: AtomicU32 = AtomicU32::new(1);
+
+pub fn show_gpu_temperature(enabled: bool) {
+    SHOW_TEMPERATURE.store(u32::from(enabled), Ordering::Relaxed);
+}
+
+pub fn show_gpu_power(enabled: bool) {
+    SHOW_POWER.store(u32::from(enabled), Ordering::Relaxed);
+}
+
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
 
 /// Resize the F9 panel on its next drawing, within 75% to 200%.

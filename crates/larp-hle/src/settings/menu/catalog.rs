@@ -268,6 +268,8 @@ options! {
             "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_position" => row("Performance overlay position",
             "Choose which corner of the screen shows F9."),
+        "gpu_temp" => row("GPU temperature", "Show GPU temperature when available."),
+        "gpu_watts" => row("GPU power", "Show GPU power when available."),
         "menu_scale" => row("Settings menu size",
             "Resize the F10 menu and its text. The menu stays centered.").slider(),
         "overlay_opacity" => row("Overlay opacity",

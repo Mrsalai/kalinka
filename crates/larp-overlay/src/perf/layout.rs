@@ -78,6 +78,12 @@ impl<'a> Layout<'a> {
             let height = 9.0 + ROW * (heading.len() + tip.len()) as f32 + 10.0;
             layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
+        if let Some(value) = view.temperature {
+            layout.line(6.0, "GPU temperature", format!("{value} °C"), false);
+        }
+        if let Some(value) = view.watts {
+            layout.line(6.0, "GPU power", format!("{value} W"), false);
+        }
         if let Some(full) = full {
             layout.resources(full);
             if let Some(warp) = &full.frame_warp {
