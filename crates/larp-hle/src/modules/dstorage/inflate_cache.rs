@@ -49,7 +49,14 @@ impl Shard {
         if cost > budget || self.data.contains_key(&key) {
             return;
         }
-        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+        self.trim_to(budget - cost, MAX_ENTRIES - 1, retired);
+        self.order.push_back(key);
+        self.used += cost;
+        self.data.insert(key, (value, false));
+    }
+
+    fn trim_to(&mut self, budget: usize, entries: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
+        while self.used > budget || self.order.len() > entries {
             let Some(old) = self.order.pop_front() else {
                 return;
             };
@@ -68,9 +75,6 @@ impl Shard {
                 }
             }
         }
-        self.order.push_back(key);
-        self.used += cost;
-        self.data.insert(key, (value, false));
     }
 }
 
@@ -89,7 +93,10 @@ fn insert_and_collect(
 ) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    // An in-flight decode can finish after this shard was trimmed.
+    let limit = admission_limit(limit, ACTIVE_MB.load(Relaxed));
+    guard.insert(key, decoded.clone(), limit, retired);
 }
 
 fn allocate_output(
@@ -143,21 +150,102 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
+fn adaptive_budget_mb(base_mb: usize, avail_commit_mib: u64, prev_mb: usize) -> usize {
+    // The 192 MiB tier needs smaller intermediate caps to shrink before 2.5 GiB.
+    let (moderate, tight) = if base_mb <= 192 { (96, 64) } else { (384, 256) };
+    for (cap, enter, recover) in [(32, 2560, 3072), (tight, 4096, 5121), (moderate, 6144, 6656)] {
+        if avail_commit_mib < enter || (prev_mb <= cap && avail_commit_mib < recover) {
+            return base_mb.min(cap);
+        }
+    }
+    base_mb
+}
+
+#[cfg(not(windows))]
+fn avail_commit_mib() -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn avail_commit_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid MEMORYSTATUSEX buffer with dwLength initialized.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPageFile >> 20)
+}
+
+static ACTIVE_MB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn admission_limit(requested: usize, active_mb: usize) -> usize {
+    requested.min(active_mb.saturating_mul(MIB / SHARDS))
+}
+
 fn budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = tests::LIMIT.get() {
         return limit;
     }
-    static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
+    static CONFIG: OnceLock<(usize, bool)> = OnceLock::new();
+    let &(base_mb, pinned) = CONFIG.get_or_init(|| {
+        if let Some(mb) = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
-        tracing::info!(mb, "dstorage: decoded zlib working set");
-        mb * MIB / SHARDS
-    })
+        {
+            let mb = mb.min(2048);
+            tracing::info!(mb, "dstorage: decoded zlib working set (pinned)");
+            (mb, true)
+        } else {
+            let mb = budget_mb(super::total_ram_gib()).min(2048);
+            tracing::info!(mb, "dstorage: decoded zlib working set (adaptive under commit pressure)");
+            (mb, false)
+        }
+    });
+    if pinned || base_mb == 0 {
+        return base_mb * MIB / SHARDS;
+    }
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    let current = ACTIVE_MB.load(Relaxed);
+    let prev_mb = if current == usize::MAX { base_mb } else { current };
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT_MS.load(Relaxed);
+    if now_ms < next {
+        return prev_mb * MIB / SHARDS;
+    }
+    if NEXT_MS
+        .compare_exchange(next, now_ms.saturating_add(1000), Relaxed, Relaxed)
+        .is_ok()
+        && let Some(commit_mib) = avail_commit_mib()
+    {
+        let next_mb = adaptive_budget_mb(base_mb, commit_mib, prev_mb);
+        ACTIVE_MB.store(next_mb, Relaxed);
+        if next_mb < prev_mb {
+            let per_shard = next_mb * MIB / SHARDS;
+            if let Some(shards) = CACHE.get() {
+                // Keep the normal second-chance policy. Reserve once outside
+                // the locks and release each shard's evictions after unlocking.
+                let mut retired = Vec::new();
+                let _ = retired.try_reserve_exact(MAX_ENTRIES);
+                for shard in shards {
+                    shard.lock().unwrap_or_else(|e| e.into_inner()).trim_to(per_shard, MAX_ENTRIES, &mut retired);
+                    retired.clear();
+                }
+            }
+        }
+        if next_mb != prev_mb {
+            tracing::info!(
+                prev_mb,
+                next_mb,
+                avail_commit_mib = commit_mib,
+                "dstorage: adjusted decoded zlib cache budget"
+            );
+        }
+        return next_mb * MIB / SHARDS;
+    }
+    prev_mb * MIB / SHARDS
 }
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
@@ -945,6 +1033,61 @@ pub(super) mod tests {
         });
         let shard = bucket.lock().unwrap();
         assert_eq!((shard.used, shard.order.len(), shard.data.len()), (8, 1, 1));
+    }
+
+    #[test]
+    fn a_late_decode_respects_a_lowered_limit_without_expanding_its_original_budget() {
+        let old = 512 * MIB / SHARDS;
+        assert_eq!(admission_limit(old, 32), 32 * MIB / SHARDS);
+        assert_eq!(admission_limit(old, 768), old);
+        assert_eq!(admission_limit(old, usize::MAX), old);
+    }
+
+    #[test]
+    fn adaptive_cache_shrinks_early_and_recovers_in_steps() {
+        for base in [0, 512, 768] {
+            let budget = |commit, prev| adaptive_budget_mb(base, commit, prev);
+            assert_eq!(budget(2559, base), base.min(32));
+            assert_eq!(budget(2560, base), base.min(256));
+            assert_eq!(budget(3071, 32), base.min(32));
+            assert_eq!(budget(3072, 32), base.min(256));
+            assert_eq!(budget(4095, base), base.min(256));
+            assert_eq!(budget(4096, base), base.min(384));
+            assert_eq!(budget(5120, 256), base.min(256));
+            assert_eq!(budget(5121, 256), base.min(384));
+            assert_eq!(budget(6655, 384), base.min(384));
+            assert_eq!(budget(6656, 384), base);
+        }
+    }
+
+    #[test]
+    fn small_automatic_cache_steps_down_and_recovers_with_hysteresis() {
+        let base = budget_mb(Some(16));
+        assert_eq!(base, 192);
+        let mut active = base;
+        for (commit, expected) in [
+            (6144, 192), (6143, 96), (4096, 96), (4095, 64), (2560, 64), (2559, 32),
+            (3071, 32), (3072, 64), (5120, 64), (5121, 96), (6655, 96), (6656, 192),
+        ] {
+            active = adaptive_budget_mb(base, commit, active);
+            assert_eq!(active, expected, "commit headroom {commit} MiB");
+        }
+    }
+
+    #[test]
+    fn pressure_trim_keeps_hot_entries_and_releases_cold_buffers_after_unlock() {
+        let bucket = Mutex::new(Shard::default());
+        let mut retired = Vec::new();
+        for i in 0..3 {
+            insert_and_collect(&bucket, key(i), &Arc::new(vec![i as u8; 8]), 24, &mut retired);
+        }
+        let mut shard = bucket.lock().unwrap();
+        let hot = shard.get(&key(0)).unwrap();
+        shard.trim_to(8, MAX_ENTRIES, &mut retired);
+        assert_eq!(shard.used, 8);
+        assert!(Arc::ptr_eq(&hot, &shard.get(&key(0)).unwrap()));
+        drop(shard);
+        assert_eq!(retired.len(), 2);
     }
 
     #[test]

@@ -352,16 +352,27 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UPLOAD_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
 }
 
-// Adapted from JamesCicada's #1675. The arena and upload reserve share
-// one sample and stay lean until both commit and physical RAM recover.
+// Keep the pager warm pool and mip limits on their original thresholds.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
     commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
+
+// Adapted from JamesCicada's #1675. Only upload spares shrink early
+// on a small commit budget. Video pressure must not latch this state.
+fn upload_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+    let Some((commit, physical)) = headroom else { return previous };
+    if previous {
+        commit <= 5 << 30 || physical < 3 << 30
+    } else {
+        commit < 4 << 30 || physical < 2 << 30
+    }
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -371,9 +382,9 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
     if !ram {
         return UPLOAD_LIMIT;
     }
-    // Match the pipeline workers' critical floor. A failed sample must
-    // not relax an existing critical limit.
-    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 1 << 30))
+    // Keep the physical RAM guard independent of the earlier commit guard.
+    // A failed sample must not relax an existing critical limit.
+    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit >= 2560 << 20 && physical >= 1 << 30))
 }
 
 fn upload_growth_allowed() -> bool {
@@ -444,7 +455,9 @@ pub(crate) fn second() {
         crate::pager::reclaim_kept();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
-    let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    let tight = upload_pressure(UPLOAD_PRESSURE.load(Ordering::Relaxed), headroom);
+    UPLOAD_PRESSURE.store(tight, Ordering::Relaxed);
+    let limit = upload_spares(tight, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
@@ -951,7 +964,7 @@ mod tests {
     fn repeated_upload_bursts_reuse_one_spare_unless_ram_is_critical() {
         let gib = 1 << 30;
         let allocations = |sample| {
-            let ram = ram_pressure(false, Some(sample));
+            let ram = upload_pressure(false, Some(sample));
             let limit = upload_spares(ram, Some(sample), None, UPLOAD_LIMIT);
             let mut made = 0;
             let mut spare = None;
@@ -970,10 +983,10 @@ mod tests {
             }
             made
         };
-        for (free, expected) in [(gib, 1), (gib - 1, 20)] {
-            assert_eq!(allocations((free, 8 * gib)), expected);
-            assert_eq!(allocations((8 * gib, free)), expected);
-        }
+        assert_eq!(allocations((2560 << 20, 8 * gib)), 1);
+        assert_eq!(allocations(((2560 << 20) - 1, 8 * gib)), 20);
+        assert_eq!(allocations((8 * gib, gib)), 1);
+        assert_eq!(allocations((8 * gib, gib - 1)), 20);
     }
 
     #[test]
@@ -987,6 +1000,33 @@ mod tests {
         assert!(!ram_pressure(true, Some((3 * gib, 3 * gib))));
         for previous in [true, false] {
             assert_eq!(ram_pressure(previous, None), previous);
+        }
+    }
+
+    #[test]
+    fn small_commit_headroom_shrinks_only_upload_spares() {
+        let gib = 1 << 30;
+        let sample = Some((3 * gib, 8 * gib));
+        for previous in [false, true] {
+            assert!(!ram_pressure(previous, sample));
+            assert!(upload_pressure(previous, sample));
+        }
+        assert_eq!(upload_spares(upload_pressure(false, sample), sample, None, UPLOAD_LIMIT), 1);
+    }
+
+    #[test]
+    fn upload_pressure_requires_both_headrooms_to_recover() {
+        let gib = 1 << 30;
+        for sample in [(gib, 8 * gib), (8 * gib, gib)] {
+            assert!(upload_pressure(false, Some(sample)));
+        }
+        assert!(upload_pressure(false, Some((4 * gib - 1, 8 * gib))));
+        assert!(!upload_pressure(false, Some((4 * gib, 2 * gib))));
+        assert!(upload_pressure(true, Some((5 * gib, 8 * gib))));
+        assert!(upload_pressure(true, Some((8 * gib, 3 * gib - 1))));
+        assert!(!upload_pressure(true, Some((5 * gib + 1, 3 * gib))));
+        for previous in [true, false] {
+            assert_eq!(upload_pressure(previous, None), previous);
         }
         assert_eq!(upload_spares(true, None, None, 0), 0);
         assert_eq!(upload_spares(true, None, None, 1), 1);

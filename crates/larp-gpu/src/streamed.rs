@@ -134,7 +134,7 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// (`crate::mips::hand_out_loaded`), and noted for this thread. Here the
 /// 4 KiB pages that lie wholly inside those of this place's chunks
 /// (`crate::mips::placed_pages`) have their content given up to the system
-/// with the range left committed ([`give_up`]). Nothing reads such a page
+/// by [`give_up`]. Nothing reads such a page
 /// after the place: its bytes are textures', whose views and objects are
 /// the handles' (a view or an object in a resource's chunk is counted,
 /// `crate::mips`); the write watch counts only writes; a final range is
@@ -160,7 +160,8 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 }
 
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
-/// to the system, the range left committed: `DiscardVirtualMemory`, which
+/// to the system. Decommit complete texture pages in eligible large GPU
+/// blocks. Keep other ranges committed with `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
 /// where it refuses, `VirtualAlloc` with `MEM_RESET` (under Wine both come
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
@@ -172,8 +173,9 @@ fn give_up(pages: &[(usize, usize)]) {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    let remaining = crate::pager::decommit_texture_pages(pages);
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
-    for &(a, b) in pages {
+    for &(a, b) in remaining.iter() {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and
