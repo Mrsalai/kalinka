@@ -19007,6 +19007,9 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            if xefg {
+                crate::xefg::order_graphics_before(&self.queues[crate::queues::GRAPHICS]);
+            }
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -19038,6 +19041,7 @@ impl Host {
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
+                    crate::xefg::order_after(&self.queues[crate::queues::GRAPHICS]);
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
@@ -19049,6 +19053,7 @@ impl Host {
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
+                    crate::xefg::interpolation_done();
                     crate::xefg::after_present();
                 }
                 if flown != 0 {
@@ -19143,11 +19148,21 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let compute = if crate::xefg::on() {
+                crate::xefg::queue_for(&self.device, &self.queues[crate::queues::COMPUTE])
+            } else {
+                None
+            };
+            let shared = compute.is_some();
+            let queue = compute.unwrap_or(&self.queues[crate::queues::GRAPHICS]);
             let swap_chain = if let Some(intel) =
-                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+                crate::xefg::swap_chain(&factory, &self.device, queue, hwnd, &desc)
             {
                 intel
             } else {
+                if shared {
+                    crate::xefg::compute_off();
+                }
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?
