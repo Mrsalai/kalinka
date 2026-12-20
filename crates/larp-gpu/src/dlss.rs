@@ -1038,6 +1038,10 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    /// The last dispatch Ray Reconstruction evaluated, and the output it wrote
+    /// (`LARP_RR_HOLD_FRAMES`).
+    last_rr: AtomicU64,
+    last_rr_out: AtomicUsize,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1199,6 +1203,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        last_rr: AtomicU64::new(0),
+        last_rr_out: AtomicUsize::new(0),
         fsr,
         xess,
     };
@@ -1594,6 +1600,43 @@ fn sr_override(value: &str) -> Option<bool> {
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     }
+}
+
+/// LARP_RR_HOLD_FRAMES: while SR is released, a Ray Reconstruction miss within
+/// this many of the context's dispatches (about the title's frames) after the
+/// last RR one repeats the last picture instead of creating SR for it
+/// (default 8, at most 60, 0 turns it off).
+fn rr_hold_frames() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LARP_RR_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8)
+            .min(60)
+    })
+}
+
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a dispatch without RR guides is skipped: the title drops its
+/// G-buffer pass for single frames, and creating a released SR for one of
+/// them can take seconds with the card full. Only into the output RR last
+/// wrote, so what stays on screen is the last RR picture.
+fn hold_rr_miss(
+    hold: u64,
+    last_rr: u64,
+    dispatch: u64,
+    same_output: bool,
+    rr_ready: bool,
+    sr_resident: bool,
+) -> bool {
+    hold > 0
+        && last_rr != 0
+        && same_output
+        && rr_ready
+        && !sr_resident
+        && dispatch.saturating_sub(last_rr) <= hold
 }
 
 /// LARP_DLSS_KEEP_SR: 1/true/on/yes keeps SR resident, 0/false/off/no
@@ -2143,6 +2186,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         }
                     }
                     crate::rr::took(true);
+                    ctx.last_rr.store(dispatch, Relaxed);
+                    ctx.last_rr_out.store(out as usize, Relaxed);
                     crate::rr::eval_succeeded();
                 }
             } else {
@@ -2154,6 +2199,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if evaluated_reset.is_none() {
+            let sr_resident = ctx
+                .feature
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feature
+                .is_some();
+            let last_rr = ctx.last_rr.load(Relaxed);
+            let same_output = ctx.last_rr_out.load(Relaxed) == out as usize;
+            let hold = u64::from(rr_hold_frames());
+            if hold_rr_miss(
+                hold,
+                last_rr,
+                dispatch,
+                same_output,
+                crate::rr::ready(),
+                sr_resident,
+            ) {
+                let held = RR_HELD.fetch_add(1, Relaxed) + 1;
+                if held <= 5 || held.is_multiple_of(100) {
+                    tracing::info!(
+                        held,
+                        since_rr = dispatch - last_rr,
+                        "DLSS: Ray Reconstruction missed this frame; the last picture held instead of making DLSS SR"
+                    );
+                }
+                return;
+            }
             if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
                 crate::rr::release_guides();
             }
@@ -2816,6 +2888,25 @@ mod tests {
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
+        // (hold, last RR dispatch, this dispatch, same output, RR ready, SR resident), held
+        let cases = [
+            ((8, 100, 101, true, true, false), true),
+            ((8, 100, 108, true, true, false), true),
+            ((8, 100, 109, true, true, false), false), // longer: SR as before
+            ((8, 100, 101, false, true, false), false), // another output
+            ((8, 100, 101, true, true, true), false),  // SR resident: used
+            ((0, 100, 101, true, true, false), false), // switched off
+            ((8, 0, 1, true, true, false), false),     // no RR frame yet
+            ((8, 100, 101, true, false, false), false),
+        ];
+        for ((hold, last, at, same, ready, resident), held) in cases {
+            let got = super::hold_rr_miss(hold, last, at, same, ready, resident);
+            assert_eq!(got, held, "{hold} {last} {at} {same} {ready} {resident}");
         }
     }
 }
