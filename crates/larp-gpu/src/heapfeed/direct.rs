@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acqu
 /// finer than 64 KiB; ~5.4 MiB for a 174 MiB fed heap) to eliminate false
 /// sharing and cascading `CopyPending` fallbacks between adjacent ~140 B
 /// constant/transient ring allocations in the fed heap.
-const SPAN: usize = 512;
+pub(super) const SPAN: usize = 512;
 
 /// Bytes per lock bucket for [`STRIPE_LOCKS`] (kept at 64 KiB so multi-page
 /// writes acquire minimal mutexes while tracking marks remain 512 B-granular).
@@ -173,7 +173,7 @@ enum Verdict {
 }
 
 /// The two marks of every stripe of the heap.
-struct Marks {
+pub(super) struct Marks {
     copy: Box<[AtomicU64]>,
     direct: Box<[AtomicU64]>,
 }
@@ -185,7 +185,7 @@ fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
 impl Marks {
     /// For a heap of `heap_len` bytes whose first fill is queued: every
     /// stripe waits for its cut.
-    fn new(heap_len: usize) -> Marks {
+    pub(super) fn new(heap_len: usize) -> Marks {
         let stripes = heap_len.div_ceil(SPAN);
         Marks {
             copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
@@ -236,7 +236,7 @@ impl Marks {
     /// Submission `number`'s cut took the queued copies into `[at, at + len)`
     /// of `ranges`: every copy queued so far (a take empties the feed's list, all
     /// under its lock), so each stripe's newest copy is among them.
-    fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
+    pub(super) fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in stripes_of(at as usize, (at + len) as usize) {
                 if let Some(c) = self.copy.get(s) {
@@ -338,13 +338,14 @@ pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<
     try_begin_fast_on(MARKS.get()?, pieces, start, post_cut)
 }
 
-/// Slow-path single-piece direct write decision (called under `FEED` lock):
-/// obeys `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS` order, logs fallback
-/// counters on miss, and returns `(StripeGuards, epoch)` on hit.
-pub(super) fn try_begin_slow(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
-    let m = MARKS.get()?;
+pub(super) fn try_begin_slow_on(
+    m: &Marks,
+    from: usize,
+    to: usize,
+    is_post_cut: impl FnOnce() -> bool,
+) -> Option<(StripeGuards, u64)> {
     let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
-    if post_cut() {
+    if is_post_cut() {
         COUNTS[4].fetch_add(1, Relaxed);
         COUNTS[5].fetch_add((to - from) as u64, Relaxed);
         return None;
@@ -374,6 +375,13 @@ pub(super) fn try_begin_slow(from: usize, to: usize) -> Option<(StripeGuards, u6
             None
         }
     }
+}
+
+/// Slow-path single-piece direct write decision (called under `FEED` lock):
+/// obeys `CARDS_OWN` -> `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS` order,
+/// logs fallback counters on miss, and returns `(StripeGuards, epoch)` on hit.
+pub(super) fn try_begin_slow(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
+    try_begin_slow_on(MARKS.get()?, from, to, post_cut)
 }
 
 /// Whether a cut submission has not been handed to the card yet (P0,

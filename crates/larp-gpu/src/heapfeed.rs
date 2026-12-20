@@ -813,8 +813,11 @@ struct Feed {
     block_buf: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
-    /// ([`cards_own`]).
+    /// ([`cards_own`]), plus the matching snapshot and generation so `drain()`
+    /// never acquires `CARDS_OWN` while holding `FEED` / `SUBMIT_COALESCE`.
     cards_own: Vec<(usize, usize)>,
+    cards_own_arc: Option<Arc<Vec<(usize, usize)>>>,
+    cards_own_gen: u64,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -841,6 +844,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    cards_own_arc: None,
+    cards_own_gen: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -1303,13 +1308,24 @@ impl Feed {
     /// direct write into the `GPU_UPLOAD` card buffer. Lock order:
     /// `FEED` -> `CUT_GATE.read()` -> `STRIPE_LOCKS`. Returns a deferred WC
     /// copy so the caller releases `FEED` before executing `take()` while
-    /// keeping `STRIPE_LOCKS` held.
+    /// keeping `CARDS_OWN.read()` and `STRIPE_LOCKS` held.
     fn put_direct(
         &mut self,
         start: usize,
         from: usize,
         to: usize,
         made: &mut Option<Made>,
+    ) -> Result<DirectWrite, Want> {
+        self.put_direct_with(start, from, to, made, direct::try_begin_slow)
+    }
+
+    fn put_direct_with(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        try_begin: impl FnOnce(usize, usize) -> Option<(direct::StripeGuards, u64)>,
     ) -> Result<DirectWrite, Want> {
         if self.direct == 0 {
             return Ok(DirectWrite::Queued);
@@ -1333,7 +1349,7 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
             return Ok(DirectWrite::Done);
         }
-        let Some((guards, epoch)) = direct::try_begin_slow(from - start, to - start) else {
+        let Some((guards, epoch)) = try_begin(from - start, to - start) else {
             return Ok(DirectWrite::Queued);
         };
         Ok(DirectWrite::Deferred(DeferredDirect {
@@ -1346,8 +1362,23 @@ impl Feed {
     }
 }
 
-/// A stripe-locked direct WC copy prepared under `FEED` to execute after
-/// `FEED` is dropped. `STRIPE_LOCKS` remain held until after `direct::written`.
+/// Executes a deferred slow-path WC copy after `FEED` is released, keeping
+/// `STRIPE_LOCKS` and `CARDS_OWN.read()` held until after `direct::written` so
+/// `cards_own()` cannot flip ownership mid-copy.
+fn finish_deferred_direct(
+    d: DeferredDirect,
+    cards_own_guard: std::sync::RwLockReadGuard<'_, Option<Arc<Vec<(usize, usize)>>>>,
+    copy: impl FnOnce(usize, *mut u8, usize),
+) {
+    copy(d.from, d.dst, d.len);
+    direct::written(d.epoch, 1);
+    drop(d.guards);
+    drop(cards_own_guard);
+}
+
+/// A stripe-locked direct WC copy prepared under `CARDS_OWN.read()` + `FEED`
+/// to execute after `FEED` is dropped. `CARDS_OWN.read()` and `STRIPE_LOCKS`
+/// remain held until after `direct::written`.
 struct DeferredDirect {
     from: usize,
     dst: *mut u8,
@@ -2561,11 +2592,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        // Global lock order: `CARDS_OWN` -> `FEED` -> `SUBMIT_COALESCE` -> `CUT_GATE` -> `STRIPE_LOCKS`.
+        // Keep `CARDS_OWN.read()` across any deferred direct WC copy after `FEED` drops so
+        // `cards_own()` cannot complete an ownership flip in that gap.
+        let cards_own_guard = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
         let mut feed = feed();
         let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
+            drop(cards_own_guard);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
@@ -2578,7 +2614,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         // the end offset of the covered piece.
         let mut deferred: Option<(DeferredDirect, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+            let pieces = outside(from, to, skip);
             let mut kept = 0;
             for (a, b) in pieces {
                 match feed.put_direct(start, a, b, &mut made) {
@@ -2634,16 +2671,16 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         if let Some((d, next_at)) = deferred {
-            // Execute WC memcpy after releasing `FEED`, while `STRIPE_LOCKS` stay held.
-            take(d.from, d.dst, d.len);
-            direct::written(d.epoch, 1);
-            drop(d.guards);
+            // Execute WC memcpy after releasing `FEED`, while `CARDS_OWN.read()`
+            // and `STRIPE_LOCKS` stay held.
+            finish_deferred_direct(d, cards_own_guard, take);
             if next_at >= end {
                 return;
             }
             at = next_at;
             continue;
         }
+        drop(cards_own_guard);
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -2686,26 +2723,41 @@ fn canonical_card_ranges(ranges: &[(usize, usize)]) -> OutsidePieces {
 /// The set of title address ranges `[from, to)` the card alone writes (the
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
-pub fn cards_own(ranges: &[(usize, usize)]) {
+fn cards_own_update(
+    shared_lock: &std::sync::RwLock<Option<Arc<Vec<(usize, usize)>>>>,
+    own_gen: &std::sync::atomic::AtomicU64,
+    own_any: &AtomicBool,
+    feed_lock: &Mutex<Feed>,
+    ranges: &[(usize, usize)],
+) {
     let joined = canonical_card_ranges(ranges);
     {
         // Told at every frame flip, mostly unchanged: avoid taking the write
         // lock and `FEED` mutex when the canonicalized ranges match.
-        let shared = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_lock.read().unwrap_or_else(|e| e.into_inner());
         if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
             return;
         }
     }
-    {
-        let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
-            return;
-        }
-        *shared = Some(Arc::new(joined.to_vec()));
-        CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
+    let mut shared = shared_lock.write().unwrap_or_else(|e| e.into_inner());
+    if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
+        return;
     }
-    CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
-    feed().cards_own = joined.into_vec();
+    let arc = Arc::new(joined.to_vec());
+    *shared = Some(Arc::clone(&arc));
+    let generation = own_gen.fetch_add(1, Ordering::Release) + 1;
+    own_any.store(!joined.is_empty(), Ordering::Release);
+    // Lock order: `CARDS_OWN` -> `FEED`. Keep `CARDS_OWN.write()` held until
+    // `FEED` reflects the new ownership so no in-flight deferred writer can
+    // observe the flip mid-copy.
+    let mut f = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+    f.cards_own = joined.into_vec();
+    f.cards_own_arc = Some(arc);
+    f.cards_own_gen = generation;
+}
+
+pub fn cards_own(ranges: &[(usize, usize)]) {
+    cards_own_update(&CARDS_OWN, &CARDS_OWN_GEN, &CARDS_OWN_ANY, &FEED, ranges);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3790,6 +3842,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+    if !sc.writes.is_empty() && sc.cards_own_gen != guard.cards_own_gen {
+        sc.cards_own = guard.cards_own_arc.clone();
+        sc.cards_own_gen = guard.cards_own_gen;
+    }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
@@ -3805,11 +3861,6 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     };
     let mut chunks = CHUNKS.take();
     if !sc.writes.is_empty() {
-        let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
-        if sc.cards_own_gen != own_gen {
-            sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
-            sc.cards_own_gen = own_gen;
-        }
         let SubmitCoalescer {
             staging,
             writes,
@@ -4725,6 +4776,107 @@ mod tests {
         assert!(!touches_cards_own(u64::MAX, 0));
         assert!(touches_cards_own(100, 4));
         assert!(touches_card_ranges(100, 4, &[]));
+    }
+
+    #[test]
+    fn deferred_slow_path_blocks_cards_own_flip_until_copy_finishes() {
+        use std::sync::{Barrier, RwLock};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+        let shared_lock: RwLock<Option<Arc<Vec<(usize, usize)>>>> = RwLock::new(None);
+        let own_gen = AtomicU64::new(0);
+        let own_any = AtomicBool::new(false);
+        let mut dst = [0u8; 256];
+        let src = [0xA5u8; 256];
+        let start = src.as_ptr() as usize;
+        let end = start + src.len();
+        let feed_lock = Mutex::new(Feed {
+            heap: None,
+            before_fill: 0,
+            direct: dst.as_mut_ptr() as usize,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("deferred test", |_, _| {}),
+            cards_own: Vec::new(),
+            cards_own_arc: None,
+            cards_own_gen: 0,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        });
+
+        let marks = direct::Marks::new(4 * direct::SPAN);
+        marks.sent([(0, (4 * direct::SPAN) as u64)].into_iter(), 0);
+
+        let paused_before_copy = Barrier::new(3);
+        let resume_copy = Barrier::new(2);
+        let seq = AtomicUsize::new(0);
+        let copy_order = AtomicUsize::new(0);
+        let flip_order = AtomicUsize::new(0);
+        let flip_done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let cards_own_guard = shared_lock.read().unwrap_or_else(|e| e.into_inner());
+                let mut feed = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+                let pieces = outside(start, end, skip);
+                assert_eq!(pieces.len(), 1);
+                let mut made = None;
+                let deferred = match feed.put_direct_with(start, start, end, &mut made, |f, t| {
+                    direct::try_begin_slow_on(&marks, f, t, || false)
+                }) {
+                    Ok(DirectWrite::Deferred(d)) => d,
+                    _ => panic!("expected deferred slow-path direct write"),
+                };
+                drop(feed);
+                finish_deferred_direct(deferred, cards_own_guard, |from, out, len| {
+                    // Confirm `FEED` is already dropped when pausing before the copy.
+                    assert!(feed_lock.try_lock().is_ok(), "FEED must be dropped before deferred copy");
+                    paused_before_copy.wait();
+                    resume_copy.wait();
+                    // SAFETY: `from..from+len` is `src` and `out..out+len` is `dst`.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, out, len) };
+                    copy_order.store(seq.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+                });
+            });
+
+            let flipper = s.spawn(|| {
+                paused_before_copy.wait();
+                cards_own_update(&shared_lock, &own_gen, &own_any, &feed_lock, &[(start, end)]);
+                flip_order.store(seq.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
+                flip_done.store(true, Ordering::Release);
+            });
+
+            // Wait until writer is paused after dropping `FEED` and flipper is ready.
+            paused_before_copy.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !flip_done.load(Ordering::Acquire),
+                "cards_own() completed ownership flip before deferred slow-path copy finished"
+            );
+            resume_copy.wait();
+            writer.join().unwrap();
+            flipper.join().unwrap();
+        });
+
+        assert!(flip_done.load(Ordering::Acquire));
+        assert!(copy_order.load(Ordering::Acquire) < flip_order.load(Ordering::Acquire));
+        assert_eq!(dst, src);
+
+        // Once the flip completes, a subsequent slow-path attempt skips the claimed range.
+        let cards_own_guard = shared_lock.read().unwrap_or_else(|e| e.into_inner());
+        let feed = feed_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let skip = cards_own_guard.as_deref().map_or(feed.cards_own.as_slice(), Vec::as_slice);
+        assert!(outside(start, end, skip).is_empty());
     }
 
     #[test]
