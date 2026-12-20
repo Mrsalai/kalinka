@@ -211,10 +211,14 @@ impl HostPolicy {
             (None, "n/a")
         };
         let setting = |key: &str| read(key).ok();
-        // Native AMD remains opt-in. Pool layout also checks both hardware tiers.
+        let whole_buffers = setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0");
+        let tiles_after_copies = new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref());
+        // Native behaves as before: AMD remains opt-in. Under Wine, the opt-in needs tiles
+        // ordered after copies (AMD by default) and no whole buffers (NVIDIA there keeps
+        // whole buffers, #204). Pool layout also checks both hardware tiers.
         let tiled_alias_allowed = match setting("LARP_ALIAS_TILED").as_deref().map(str::trim) {
             Some("0") => false,
-            Some("1") => !wine,
+            Some("1") => !wine || (tiles_after_copies && !whole_buffers),
             _ => !amd && !wine,
         };
         Self {
@@ -240,9 +244,9 @@ impl HostPolicy {
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
-            tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
+            tiles_after_copies,
             tiled_alias_allowed,
-            whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
+            whole_buffers,
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
@@ -787,7 +791,7 @@ mod tests {
             for wine in [false, true] {
                 let default = pci == NVIDIA && !wine;
                 assert_eq!(defaults(pci, id, wine).tiled_alias_allowed, default);
-                for (value, expected) in [(" 1 ", !wine), ("0", false), ("unknown", default)] {
+                for (value, expected) in [(" 1 ", pci == AMD || !wine), ("0", false), ("unknown", default)] {
                     let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
                         (key == "LARP_ALIAS_TILED").then(|| value.to_owned()).ok_or(VarError::NotPresent)
                     });
