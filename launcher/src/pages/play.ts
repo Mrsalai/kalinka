@@ -4,6 +4,7 @@ import { updateFrameMetrics } from '../frameMetrics'
 import { activeConsoleProfile } from '../graphics-presets'
 import { getLanguage, listSeparator, t } from '../i18n'
 import {
+  compactCpuName,
   compactGpuName,
   displayChoice,
   el,
@@ -135,7 +136,14 @@ function playHeading(): [string, string] {
   }
   const gpu = compactGpuName(state.hardware?.gpu)
   const vram = state.hardware?.vramBytes
-  return [firstRunReady() ? t('Ready to play') : firstRunPlayHint(), vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
+  const parts = [vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
+  const cpu = state.hardware?.cpu
+  if (cpu) {
+    const name = compactCpuName(cpu.name)
+    if (name) parts.push(name)
+    parts.push(t('Compute {0}', cpu.compute.toFixed(1)))
+  }
+  return [firstRunReady() ? t('Ready to play') : firstRunPlayHint(), parts.join(' · ')]
 }
 
 function renderFactsBarInner(): string {

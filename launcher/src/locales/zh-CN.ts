@@ -2021,4 +2021,10 @@ export default {
   "Mods are off": "模组已关闭",
   "Add a mod": "添加模组",
   "Open mods folder": "打开模组文件夹",
+  "Compute {0}": "算力 {0}",
+  "Entry-level": "入门级",
+  "Mid-range": "中端",
+  "High-end": "高端",
+  "Enthusiast": "旗舰级",
+  "RAM": "内存",
 } satisfies Record<string, string>

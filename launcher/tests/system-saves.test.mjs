@@ -6,7 +6,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
-  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
+  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactCpuName', 'compactGpuName', 'cpuTierLabel', 'formatBytes', 'larpRootDir',
   'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -77,6 +77,9 @@ test('System shows the preferred adapter driver even without an NVIDIA setup che
   s.setupChecks = []
   s.hardware.driverVersion = '32.0.21001.9024'
   assert.match(s.renderHardware(), /32\.0\.21001\.9024/)
+  s.hardware.cpu = { name: 'AMD Ryzen 7 7800X3D 8-Core Processor', arch: 'Zen4', pCores: 8, eCores: 0, threads: 16, compute: 11.2, tier: 'mid' }
+  s.hardware.ramBytes = 32 * 2 ** 30
+  assert.match(s.renderHardware(), /Ryzen 7 7800X3D · 16 threads · Mid-range[^]*RAM[^]*32 GB/)
 })
 
 test('components group by plan and preserve each secondary action and inline progress', () => {

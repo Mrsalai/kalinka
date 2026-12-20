@@ -11,9 +11,11 @@ fn hardware_fixture() -> hardware::Hardware {
         gpu: Some("Test GPU".into()),
         vendor_id: None,
         vram_bytes: Some(8 << 30),
+        ram_bytes: None,
         display_width: None,
         display_height: None,
         logical_cores: 8,
+        cpu: None,
     }
 }
 

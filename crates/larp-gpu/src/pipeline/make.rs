@@ -3032,13 +3032,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501, 2 on 6C/12T),
+/// (`!bulk_building()`): from [`larp_core::cpu::tuning`] (by compute, or
+/// `(logical / 6).clamp(1, 3)` on an unknown CPU / `LARP_CPU_PROFILE=off`),
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = larp_core::cpu::tuning().in_world;
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -3051,10 +3052,7 @@ fn in_world_worker_cap() -> usize {
 
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
-    })
+    *CAP.get_or_init(|| larp_core::cpu::tuning().in_world_requested.max(in_world_worker_cap()))
 }
 
 /// Whether burst worker `index` leaves once startup compilation ends
@@ -3259,26 +3257,27 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// Steady worker count: three quarters of logical processors, capped by RAM.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
+/// Steady worker count: the CPU's ([`larp_core::cpu::Tuning::compile_steady`],
+/// three quarters of logical processors on an unknown CPU), capped by RAM.
+fn default_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_steady.min(memory_cap(ram_gib)).max(2)
 }
 
-/// Startup menu-hold burst worker count: up to 100% of logical processors
-/// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// Startup menu-hold burst worker count: every logical processor (capped at
+/// 24 and by RAM) while the title waits at its menu; extra workers past
+/// `steady` exit once the hold ends (`larpcity/larp`).
+fn hold_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_burst.min(memory_cap(ram_gib)).max(default_workers_for(cpu, ram_gib))
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
 // (larp #208). Keep explicit overrides and the lower memory caps.
-fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, cap: Option<usize>) -> (usize, usize) {
+fn worker_limits(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>, asked: Option<usize>, cap: Option<usize>) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
     let cap = cap.unwrap_or(usize::MAX);
-    (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
+    (default_workers_for(cpu, ram_gib).min(cap), hold_workers_for(cpu, ram_gib).min(cap))
 }
 
 /// Free physical RAM each pipeline worker is sized for at the start
@@ -3308,7 +3307,7 @@ struct WorkerPlan {
 }
 
 fn worker_plan(
-    logical: usize,
+    cpu: &larp_core::cpu::Tuning,
     ram_gib: Option<u64>,
     asked: Option<usize>,
     cap: Option<usize>,
@@ -3316,7 +3315,7 @@ fn worker_plan(
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
-    let limits = worker_limits(logical, ram_gib, asked, cap);
+    let limits = worker_limits(cpu, ram_gib, asked, cap);
     let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
@@ -3351,7 +3350,8 @@ fn worker_count() -> (WorkerPlan, Option<usize>) {
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let cap = crate::vendor::policy().pipeline_worker_cap;
-    let plan = worker_plan(logical, ram_gib, asked, cap, avail_phys, in_world, recover);
+    let cpu = larp_core::cpu::tuning();
+    let plan = worker_plan(&cpu, ram_gib, asked, cap, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -4110,10 +4110,11 @@ mod tests {
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
-        assert_eq!(worker_limits(32, Some(128), None, Some(8)), (8, 8));
-        assert_eq!(worker_limits(32, Some(128), None, None), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, Some(8)), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), Some(8)), (12, 12));
+        let cpu32 = larp_core::cpu::Tuning::generic(32);
+        assert_eq!(worker_limits(&cpu32, Some(128), None, Some(8)), (8, 8));
+        assert_eq!(worker_limits(&cpu32, Some(128), None, None), (24, 24));
+        assert_eq!(worker_limits(&cpu32, Some(16), None, Some(8)), (4, 4));
+        assert_eq!(worker_limits(&cpu32, Some(128), Some(12), Some(8)), (12, 12));
     }
 
     const GIB: u64 = 1 << 30;
@@ -4941,8 +4942,9 @@ mod tests {
 
     #[test]
     fn startup_recovery_respects_overrides_and_fitted_retirement() {
+        let generic = larp_core::cpu::Tuning::generic;
         let plan = |asked, in_world, recover| {
-            worker_plan(12, Some(31), asked, None, Some(5 * GIB), in_world, recover)
+            worker_plan(&generic(12), Some(31), asked, None, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
         assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
@@ -4955,7 +4957,7 @@ mod tests {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, Some(8), Some(6 * GIB), None, true);
+        let amd = worker_plan(&generic(32), Some(128), None, Some(8), Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 
@@ -5151,7 +5153,8 @@ mod tests {
 
     /// The pool the defaults start on an idle PC, as a warm start finds it.
     fn warm_pool(logical: usize, ram_gib: u64, asked: Option<usize>, cap: Option<usize>, recover: bool, avail: u64) -> Pool {
-        let plan = worker_plan(logical, Some(ram_gib), asked, cap, Some(avail), None, recover);
+        let cpu = larp_core::cpu::Tuning::generic(logical);
+        let plan = worker_plan(&cpu, Some(ram_gib), asked, cap, Some(avail), None, recover);
         Pool { plan, ceiling: warm_ceiling(logical, asked, cap, recover), started: plan.spawn, prebind: false }
     }
 
@@ -5307,18 +5310,30 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
+        let generic = larp_core::cpu::Tuning::generic;
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
-        assert_eq!(default_workers_for(16, Some(15)), 4);
-        assert_eq!(hold_workers_for(16, Some(15)), 4);
+        assert_eq!(default_workers_for(&generic(16), Some(15)), 4);
+        assert_eq!(hold_workers_for(&generic(16), Some(15)), 4);
         // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
+        assert_eq!(default_workers_for(&generic(12), Some(31)), 8);
+        assert_eq!(hold_workers_for(&generic(12), Some(31)), 8);
         // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
-        assert_eq!(default_workers_for(16, Some(63)), 12);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
+        assert_eq!(default_workers_for(&generic(16), Some(63)), 12);
+        assert_eq!(hold_workers_for(&generic(16), Some(63)), 16);
         // 128 GB, 32-thread PC: 24 steady and 24 hold.
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(hold_workers_for(32, Some(127)), 24);
+        assert_eq!(default_workers_for(&generic(32), Some(127)), 24);
+        assert_eq!(hold_workers_for(&generic(32), Some(127)), 24);
+        // A tuned 8P+8E hybrid (24 threads) on 64 GB: 16 by RAM both ways; on 128 GB: 20 steady, 24 hold.
+        let hybrid = larp_core::cpu::Tuning {
+            compile_steady: 20,
+            compile_burst: 24,
+            in_world: 4,
+            in_world_requested: 4,
+            offline: 24,
+        };
+        assert_eq!(default_workers_for(&hybrid, Some(63)), 16);
+        assert_eq!(default_workers_for(&hybrid, Some(127)), 20);
+        assert_eq!(hold_workers_for(&hybrid, Some(127)), 24);
         // Burst workers only exit once menu hold ends.
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));

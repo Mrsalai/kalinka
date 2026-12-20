@@ -2074,4 +2074,10 @@ export default {
   "Mods are off": "Моды выключены",
   "Add a mod": "Добавить мод",
   "Open mods folder": "Открыть папку модов",
+  "Compute {0}": "Вычисления {0}",
+  "Entry-level": "Начальный уровень",
+  "Mid-range": "Средний уровень",
+  "High-end": "Высокий уровень",
+  "Enthusiast": "Энтузиаст",
+  "RAM": "ОЗУ",
 } satisfies Record<string, string>

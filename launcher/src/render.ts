@@ -105,6 +105,31 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
+function compactCpuName(cpu: string | null | undefined): string {
+  if (!cpu) return ''
+  return cpu
+    .replace(/\(TM\)|\(R\)/g, '')
+    .replace(/\b\d+(th|st|nd|rd) Gen\s+/i, '')
+    .replace(/^AMD\s+/i, '')
+    .replace(/^Intel\s+(Core\s+)?/i, '')
+    .replace(/\s+(\d+|Eight|Six|Twelve|Sixteen)-Core Processor$/i, '')
+    .replace(/\s+Processor$/i, '')
+    .replace(/\s+(CPU\s+)?@\s*[\d.]+\s*GHz$/i, '')
+    .replace(/\s+w(ith|\/)\s+Radeon.*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function cpuTierLabel(tier: string): string {
+  switch (tier) {
+    case 'low': return t('Entry-level')
+    case 'mid': return t('Mid-range')
+    case 'high': return t('High-end')
+    case 'enthusiast': return t('Enthusiast')
+    default: return tier
+  }
+}
+
 function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
@@ -773,7 +798,9 @@ function focusPath(key: string): void {
 
 export {
   baseName,
+  compactCpuName,
   compactGpuName,
+  cpuTierLabel,
   displayChoice,
   dlssFgStackState,
   el,

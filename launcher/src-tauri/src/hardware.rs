@@ -20,16 +20,60 @@ pub struct Hardware {
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_height: Option<u32>,
     pub logical_cores: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Cpu>,
     pub os: String,
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
+}
+
+/// The CPU as the game sizes its pipeline and shader compile workers by
+/// (`larp_core::cpu`): name, core design, cores and compute class.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Cpu {
+    /// The marketing name, `None` when the CPU reports none.
+    pub name: Option<String>,
+    /// The core design (`Zen4`, `AlderLake`, `Unknown`).
+    pub arch: String,
+    pub p_cores: usize,
+    pub e_cores: usize,
+    pub threads: usize,
+    /// Throughput in Zen 3 core equivalents, one decimal.
+    pub compute: f32,
+    /// `low`, `mid`, `high` or `enthusiast`.
+    pub tier: String,
+}
+
+pub(crate) fn cpu() -> Cpu {
+    use larp_core::cpu::Tier;
+    let p = larp_core::cpu::profile();
+    let compute = p.compute();
+    let t = &p.topology;
+    Cpu {
+        name: (!p.brand.is_empty()).then(|| p.brand.clone()),
+        arch: format!("{:?}", p.arch),
+        p_cores: t.p_cores,
+        e_cores: t.e_cores,
+        threads: t.logical,
+        compute: (compute.total() * 10.0).round() / 10.0,
+        tier: match compute.tier() {
+            Tier::Low => "low",
+            Tier::Mid => "mid",
+            Tier::High => "high",
+            Tier::Enthusiast => "enthusiast",
+        }
+        .into(),
+    }
 }
 
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
@@ -239,9 +283,11 @@ mod tests {
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
+                ram_bytes: None,
                 display_width: None,
                 display_height: None,
                 logical_cores: 8,
+                cpu: None,
                 os: "Windows".into(),
                 driver: None,
                 driver_version: None,

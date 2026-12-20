@@ -1832,4 +1832,10 @@ export default {
   "Mods are off": "التعديلات متوقفة",
   "Add a mod": "إضافة تعديل",
   "Open mods folder": "فتح مجلد التعديلات",
+  "Compute {0}": "الحوسبة {0}",
+  "Entry-level": "أساسي",
+  "Mid-range": "متوسط",
+  "High-end": "عالي الأداء",
+  "Enthusiast": "احترافي",
+  "RAM": "الذاكرة العشوائية",
 } satisfies Record<string, string>

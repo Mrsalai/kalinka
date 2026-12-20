@@ -1988,4 +1988,10 @@ export default {
   "Mods are off": "MOD はオフです",
   "Add a mod": "MOD を追加",
   "Open mods folder": "MOD フォルダーを開く",
+  "Compute {0}": "演算性能 {0}",
+  "Entry-level": "エントリー",
+  "Mid-range": "ミドルレンジ",
+  "High-end": "ハイエンド",
+  "Enthusiast": "エンスージアスト",
+  "RAM": "RAM",
 } satisfies Record<string, string>

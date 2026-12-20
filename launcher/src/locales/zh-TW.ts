@@ -2061,4 +2061,10 @@ export default {
   "Mods are off": "模組已關閉",
   "Add a mod": "新增模組",
   "Open mods folder": "開啟模組資料夾",
+  "Compute {0}": "算力 {0}",
+  "Entry-level": "入門級",
+  "Mid-range": "中階",
+  "High-end": "高階",
+  "Enthusiast": "旗艦級",
+  "RAM": "記憶體",
 } satisfies Record<string, string>

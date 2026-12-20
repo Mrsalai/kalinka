@@ -2036,4 +2036,10 @@ export default {
   "Mods are off": "모드가 꺼져 있습니다",
   "Add a mod": "모드 추가",
   "Open mods folder": "모드 폴더 열기",
+  "Compute {0}": "연산 성능 {0}",
+  "Entry-level": "엔트리급",
+  "Mid-range": "중급",
+  "High-end": "고급",
+  "Enthusiast": "최상급",
+  "RAM": "RAM",
 } satisfies Record<string, string>

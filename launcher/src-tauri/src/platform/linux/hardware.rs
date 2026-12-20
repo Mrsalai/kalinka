@@ -164,9 +164,11 @@ fn empty_hardware() -> Hardware {
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
+        ram_bytes: None,
         display_width: None,
         display_height: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        cpu: None,
         os: std::env::consts::OS.to_owned(),
         driver: None,
         driver_version: None,
@@ -230,6 +232,18 @@ fn probe() -> (Hardware, Inventory) {
             }
         }
     }
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        hardware.ram_bytes = meminfo.lines().find_map(|line| {
+            let kib = line
+                .strip_prefix("MemTotal:")?
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?;
+            Some(kib.saturating_mul(1024))
+        });
+    }
+    hardware.cpu = Some(crate::hardware::cpu());
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         hardware
             .os
