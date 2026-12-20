@@ -384,13 +384,18 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
     const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // A text editor may add a UTF-8 signature, but only at byte zero.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut first = true;
     let mut keys = HashSet::new();
-    let mut buf = Vec::with_capacity(MAX_LINE);
+    let mut buf = Vec::with_capacity(MAX_LINE + BOM.len());
     loop {
         buf.clear();
-        match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
+        let at_start = std::mem::take(&mut first);
+        let limit = if at_start { MAX_LINE + BOM.len() } else { MAX_LINE };
+        match (&mut reader).take(limit as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(MAX_LINE) => {
+            Ok(n) if n == limit => {
                 if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
                     break;
                 }
@@ -398,7 +403,8 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             let key = std::str::from_utf8(line).expect("ASCII hex");
             if !keys.contains(key) {
@@ -1237,6 +1243,21 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
+    }
+
+    #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
     }
 
     #[test]
