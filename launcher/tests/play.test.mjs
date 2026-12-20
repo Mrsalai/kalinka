@@ -11,7 +11,7 @@ const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvid
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'gameFileWarning', 'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
@@ -306,4 +306,18 @@ test('DLSS frame generation needs Streamline only with FSR or TAAU upscaling on 
     s.packages[1].status = 'Missing'
     assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
   }
+})
+
+test('a failed game file check replaces idle readiness until the next successful check', () => {
+  const s = fixture()
+  s.setupChecks = [{ id: 'gamefiles', status: 'bad' }]
+  assert.equal(s.playHeading()[0], 'Game files · Fix needed')
+  assert.equal(s.statusText()[0], 'Game files · Fix needed')
+  assert.equal(s.firstRunReady(), true)
+  s.process = { active: true, kind: 'play' }
+  assert.match(s.statusText()[0], /^Running/)
+  s.process = undefined
+  s.setupChecks = [{ id: 'gamefiles', status: 'ok' }, { id: 'driver', status: 'bad' }]
+  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.equal(s.statusText()[0], 'Ready to play')
 })
