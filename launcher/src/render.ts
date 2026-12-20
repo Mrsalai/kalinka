@@ -138,8 +138,16 @@ function selectedRuntimes() {
   }, state.boot?.platform?.agility)
 }
 
-function frameGenerationOptions(): SegmentedOption[] {
+// Auto starts XeSS where DLSS frame generation cannot run and XeSS is installed, as
+// FrameGenChoice::or_auto_xess does in the launcher backend.
+function frameGeneratorInUse(): string {
   const gen = settingValue('frame_generator')
+  const xess = state.packages?.some(pkg => pkg.id === 'xess' && pkg.status !== 'Missing')
+  return gen === 'default' && !isNvidiaGpu() && xess ? 'xess' : gen
+}
+
+function frameGenerationOptions(): SegmentedOption[] {
+  const gen = frameGeneratorInUse()
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
@@ -784,6 +792,7 @@ export {
   formatSliderReadout,
   formatTimestamp,
   frameGenerationOptions,
+  frameGeneratorInUse,
   getFieldDimState,
   isBulkSetupFix,
   isBusyProcess,

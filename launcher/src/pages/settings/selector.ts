@@ -1,7 +1,7 @@
 import { icons } from '../../controls'
 import { getLanguage, t } from '../../i18n'
 import {
-  el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
+  el, formatSliderReadout, frameGeneratorInUse, getFieldDimState, isIntelGpu, isNvidiaGpu,
   selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
@@ -234,7 +234,7 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
   if (fg === 'default' || fg === 'off') return { info, warn }
-  const gen = settingValue('frame_generator')
+  const gen = frameGeneratorInUse()
   const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
   if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
     info.push(t('FSR Frame Generation supports 2× only.'))

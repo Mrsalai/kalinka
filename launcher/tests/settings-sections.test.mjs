@@ -595,6 +595,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
     },
     getFieldDimState: () => ({}),
     settingValue: key => values[key] ?? 'default',
+    frameGeneratorInUse: () => values.frame_generator ?? 'default',
     isNvidiaGpu: () => true,
     isIntelGpu: () => false,
     selectedFrameGenProvider: () => 'none',

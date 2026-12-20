@@ -36,6 +36,14 @@ pub(super) struct FrameGenChoice<'a> {
     /// generator, whatever `generator` says.
     pub xess: Option<u32>,
     pub neural_rendering: bool,
+    /// `LARP_XESS_FG` was set, so it decides alone and Auto picks nothing.
+    xess_variable: bool,
+}
+
+/// A rate Intel's swap chain takes (`2`, `3x`, ...), as `xefg::asked` reads it.
+fn xess_rate(text: &str) -> Option<u32> {
+    let rate = text.trim_end_matches('x').parse().ok();
+    rate.filter(|n| (2..=4).contains(n))
 }
 
 impl<'a> FrameGenChoice<'a> {
@@ -68,14 +76,11 @@ impl<'a> FrameGenChoice<'a> {
         }
         .or_else(|| saved("frame_generation"))
         .unwrap_or("off");
-        let rate = |text: &str| {
-            let rate = text.trim_end_matches('x').parse().ok();
-            rate.filter(|n| (2..=4).contains(n))
-        };
         // Once set, the variable decides alone, also when it says off.
-        let xess = match env("LARP_XESS_FG") {
-            Some(text) => rate(&text),
-            None if generator == "xess" => rate(multiplier),
+        let variable = env("LARP_XESS_FG");
+        let xess = match &variable {
+            Some(text) => xess_rate(text),
+            None if generator == "xess" => xess_rate(multiplier),
             None => None,
         };
         Self {
@@ -83,7 +88,25 @@ impl<'a> FrameGenChoice<'a> {
             multiplier,
             xess,
             neural_rendering: saved("neural_rendering") == Some("on"),
+            xess_variable: variable.is_some(),
         }
+    }
+
+    /// Auto starts Intel's frame generation where `auto_xess` says DLSS frame
+    /// generation cannot run (no Streamline, or not an NVIDIA GPU) and Intel's
+    /// two libraries are installed, as the game's Auto does
+    /// (`dlssfg::asked_xess_multiplier`). FSR's frame generation draws out the
+    /// shadow and rear of a driven vehicle where XeSS's does not.
+    pub(super) fn or_auto_xess(mut self, auto_xess: impl FnOnce() -> bool) -> Self {
+        if self.xess.is_none()
+            && !self.xess_variable
+            && matches!(self.generator, DEFAULT | "")
+            && let Some(rate) = xess_rate(self.multiplier)
+            && auto_xess()
+        {
+            self.xess = Some(rate);
+        }
+        self
     }
 
     /// DLSS generates from the first frame. Auto tries DLSS on RTX.

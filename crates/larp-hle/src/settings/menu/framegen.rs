@@ -99,7 +99,7 @@ fn in_session(live: &Live, c: Choice) -> Option<Backend> {
 fn generator(live: &Live, c: Choice) -> Report {
     let Some(backend) = c.saved else {
         if live.xess_presents() && c.run.is_some() {
-            let text = "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.";
+            let text = "XeSS stays on until you restart the game. Auto then picks again.";
             return Report::blocked("Restart required", "After a restart", text.into());
         }
         return if live.auto.is_none() { none(live) } else { loaded(live, c) };
