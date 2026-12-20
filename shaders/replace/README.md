@@ -186,6 +186,10 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   the host top level at that view's address there, or the empty top level while there is none
   (`crates/larp-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
   Index only slots the title wrote with a structure view: any other slot holds another kind of view.
+- A line `user <index> group-base` declares `USER_GROUP_BASE` at user-data dword `index` on a translated
+  program whose own layout omits it (for example a 2D compute shader whose indirect dispatch is split in x).
+  Refused if `index` collides with another user-data word or disagrees with a translation that already has
+  `USER_GROUP_BASE`.
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in

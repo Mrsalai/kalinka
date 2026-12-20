@@ -201,6 +201,10 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Optional `user <index> group-base` declared in `.views` for a translated
+    /// program whose own layout omits `USER_GROUP_BASE` (e.g. a 2D compute pass
+    /// whose indirect dispatch is split in x).
+    group_base: Option<u32>,
     /// Native root CBVs declared by `<hash>.<stage>.cbvs`: `(b_reg, table_slot, entry)`.
     cbvs: Vec<(u8, u8, u32)>,
     /// Native root SRVs declared by `<hash>.<stage>.srvs`: `(t_reg, table_slot, entry, max_bytes)`.
@@ -515,6 +519,10 @@ impl Replacements {
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
             hash.update(&[u8::from(file.heap)]);
+            if let Some(index) = file.group_base {
+                hash.update(b"group-base");
+                hash.update(&index.to_le_bytes());
+            }
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
                 hash.update(&v.slot.to_le_bytes());
@@ -649,10 +657,11 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap)) => {
+                Ok((views, heap, group_base)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
+                    file.group_base = group_base;
                     Ok(())
                 }
                 Err(why) => {
@@ -832,12 +841,18 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
 /// parameter> <dword>` (decimal; `#` begins a comment), `k` below
 /// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
 /// descriptor is 32 bytes), optionally followed by the word `positions`
-/// ([`View`]); and a line `heap` for a replacement that also picks
-/// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+/// ([`View`]); a line `heap` for a replacement that also picks structures
+/// from the view heap; and an optional `user <index> group-base` line to
+/// expose `USER_GROUP_BASE` on a translated program.
+fn views(path: &Path) -> Result<(Vec<View>, bool, Option<u32>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    views_of(&text)
+}
+
+fn views_of(text: &str) -> Result<(Vec<View>, bool, Option<u32>), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
+    let mut group_base: Option<u32> = None;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -847,9 +862,20 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
             heap = true;
             continue;
         }
-        let bad =
-            |what: &str| format!("line {}: {what} (a line is `<k> <root parameter> <dword>` [positions])", n + 1);
+        let bad = |what: &str| {
+            format!(
+                "line {}: {what} (a line is `<k> <root parameter> <dword> [positions]`, `heap` or `user <index> group-base`)",
+                n + 1
+            )
+        };
         let mut words: Vec<&str> = line.split_whitespace().collect();
+        if let ["user", index, "group-base"] = words.as_slice() {
+            let index = index.parse().map_err(|_| bad("not a decimal user-data dword"))?;
+            if group_base.replace(index).is_some() {
+                return Err(bad("the group base declared twice"));
+            }
+            continue;
+        }
         let positions = words.len() == 4 && words[3] == "positions";
         if positions {
             words.pop();
@@ -874,10 +900,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() {
-        return Err("it declares no structure view".to_owned());
+    if views.is_empty() && group_base.is_none() {
+        return Err("it declares no structure view or group base".to_owned());
     }
-    Ok((views, heap))
+    Ok((views, heap, group_base))
 }
 
 /// Native root CBVs a `.cbvs` sidecar declares: one per line,
@@ -1190,6 +1216,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         bindings,
         views: Vec::new(),
         heap: false,
+        group_base: None,
         cbvs: Vec::new(),
         srvs: Vec::new(),
         srv_shift_dword: None,
@@ -1359,11 +1386,41 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Adds `.views` `user <index> group-base` to `user_data` unless the
+/// translation already declares it at the same index; refuses collisions or
+/// mismatched indices.
+fn apply_group_base(user_data: &mut Vec<UserData>, group_base: Option<u32>) -> Result<(), String> {
+    let Some(index) = group_base else {
+        return Ok(());
+    };
+    let root = RootType::Other(USER_GROUP_BASE);
+    if let Some(u) = user_data.iter().find(|u| u.root == root) {
+        if u.index != index {
+            return Err(format!(
+                ".views declares group-base at dword {index}, translation at {}",
+                u.index
+            ));
+        }
+        return Ok(());
+    }
+    if user_data.iter().any(|u| u.index == index) {
+        return Err(format!(
+            ".views group-base dword {index} collides with existing user_data"
+        ));
+    }
+    user_data.push(UserData { index, slot: 0, root, dword: 0 });
+    user_data.sort_by_key(|u| u.index);
+    Ok(())
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+    apply_file(hash, stage, file(hash, stage)?, host)
+}
+
+fn apply_file<'a>(hash: &str, stage: &str, file: &'a File, host: &mut HostShader) -> Option<&'a Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1470,6 +1527,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    if let Err(why) = apply_group_base(&mut with.user_data, file.group_base) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1829,6 +1896,7 @@ mod tests {
             bindings: vec![],
             views: vec![],
             heap: false,
+            group_base: None,
             cbvs: Vec::new(),
             srvs: Vec::new(),
             srv_shift_dword: None,
@@ -2072,6 +2140,7 @@ mod tests {
             views: Vec::new(),
             interface: None,
             heap: false,
+            group_base: None,
             cbvs,
             srvs: Vec::new(),
             srv_shift_dword: None,
@@ -2119,6 +2188,325 @@ mod tests {
             let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
+        }
+    }
+
+    #[test]
+    fn views_group_base_parsing_and_merge() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+
+        // Valid standalone group-base (used by 2561af9577c47289).
+        let (v, heap, gb) = super::views_of("# comment\nuser 8 group-base\n").unwrap();
+        assert!(v.is_empty() && !heap && gb == Some(8));
+
+        // Valid alongside a structure view and heap line.
+        let (v, heap, gb) = super::views_of("0 1 24\nheap\nuser 8 group-base\n").unwrap();
+        assert_eq!(v.len(), 1);
+        assert!(heap && gb == Some(8));
+
+        // Invalid cases.
+        assert!(super::views_of("heap\n").is_err());
+        assert!(super::views_of("user 8 group-base\nuser 9 group-base\n").is_err());
+        assert!(super::views_of("user x group-base\n").is_err());
+
+        // Merge adds USER_GROUP_BASE cleanly and sorts by index.
+        let mut ud = vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ];
+        super::apply_group_base(&mut ud, Some(8)).unwrap();
+        assert_eq!(ud.len(), 3);
+        assert_eq!(ud[2], UserData { index: 8, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+        // Idempotent when translation already declares the same index.
+        super::apply_group_base(&mut ud, Some(8)).unwrap();
+        assert_eq!(ud.len(), 3);
+        // Mismatched index refused.
+        assert!(super::apply_group_base(&mut ud, Some(9)).is_err());
+        // Collision with another user-data word refused.
+        assert!(super::apply_group_base(&mut vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+        ], Some(8)).is_err());
+
+        // Validate the shipped sidecar for 2561af9577c47289.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/2561af9577c47289.compute.views");
+        let (v, heap, gb) = super::views(&path).unwrap();
+        assert!(v.is_empty() && !heap && gb == Some(8));
+
+        // Optional end-to-end check against a DXC-compiled 2561af9577c47289.compute.dxil.
+        if let Some(dir) = std::env::var_os("VODKA_TEST_2561_DIR") {
+            let loaded = super::read(std::path::Path::new(&dir), true).expect("read compiled 2561");
+            let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+            let file = loaded.files.get(&key).expect("2561af9577c47289 accepted");
+            assert_eq!(file.group_base, Some(8));
+            assert!(file.bindings.iter().any(|b| b.kind == 2 && b.space == super::USER_DATA_SPACE && b.lower == 0 && b.upper == 0));
+            // Confirm apply() wires USER_GROUP_BASE at dword 8 and accepts the DXIL bindings.
+            let mut host = larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: vec![
+                    UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                    UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+                ],
+                samplers: vec![[0; 4]; 5],
+                static_samplers: vec![larp_shader::emit::StaticSampler::from_words([0; 4]); 5],
+                root_cbvs: Vec::new(),
+                root_srvs: vec![super::SLOT_TABLES, super::SLOT_SHIFTS],
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
+                promoted_table_srvs: Vec::new(),
+                promoted_bundle: 0,
+                promoted_samplers: Vec::new(),
+                promoted_table_uavs: Vec::new(),
+                raw_uav_shift_base: 0,
+                packed_shifts: false,
+            };
+            super::apply_group_base(&mut host.user_data, file.group_base).unwrap();
+            assert_eq!(host.user_data_dwords(), 12);
+            let undeclared = file.bindings.iter().find(|b| {
+                b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !super::declared(&host, b, r))
+            });
+            assert!(undeclared.is_none(), "undeclared binding in compiled 2561: {undeclared:?}");
+        }
+    }
+
+    fn test_compute_host(user_data: Vec<larp_shader::emit::UserData>) -> larp_shader::emit::HostShader {
+        larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: vec![[0; 4]; 5],
+            static_samplers: vec![larp_shader::emit::StaticSampler::from_words([0; 4]); 5],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![super::SLOT_TABLES, super::SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    fn test_replacement_file(group_base: Option<u32>) -> File {
+        File {
+            path: std::path::PathBuf::from("2561af9577c47289.compute.dxil"),
+            bytes: vec![1, 2, 3, 4],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            interface: None,
+            heap: false,
+            group_base,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn group_base_changes_replacement_identity() {
+        let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+        let id_of = |group_base| {
+            let folder = Replacements {
+                files: std::collections::HashMap::from([(key, test_replacement_file(group_base))]),
+                shadow_od: OnceLock::new(),
+            };
+            folder.identity(false)
+        };
+        let none = id_of(None);
+        let at_8 = id_of(Some(8));
+        let at_9 = id_of(Some(9));
+        assert_ne!(none, at_8);
+        assert_ne!(at_8, at_9);
+        assert_ne!(none, at_9);
+    }
+
+    #[test]
+    fn apply_file_wires_and_guards_group_base() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+
+        let gb_root = RootType::Other(USER_GROUP_BASE);
+        let file = test_replacement_file(Some(8));
+        let mut host = test_compute_host(vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ]);
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut host).is_some());
+        assert_eq!(host.user_data_dwords(), 12);
+        assert!(host.user_data.contains(&UserData { index: 8, slot: 0, root: gb_root, dword: 0 }));
+
+        // Collision at dword 8 is refused without mutating host.
+        let mut colliding = test_compute_host(vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+        ]);
+        let before = colliding.clone();
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut colliding).is_none());
+        assert_eq!(colliding, before);
+
+        // Mismatched existing USER_GROUP_BASE dword is refused without mutating host.
+        let mut mismatched = test_compute_host(vec![
+            UserData { index: 9, slot: 0, root: gb_root, dword: 0 },
+        ]);
+        let before = mismatched.clone();
+        assert!(super::apply_file("2561af9577c47289", "compute", &file, &mut mismatched).is_none());
+        assert_eq!(mismatched, before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires D3D12 and a compiled 2561af9577c47289.compute.dxil (VODKA_TEST_2561_DIR or target/shader-replace)"]
+    fn compiled_2561_builds_compute_pso_on_card() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{USER_GROUP_BASE, UserData};
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let dir = std::env::var_os("VODKA_TEST_2561_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace")
+            });
+        let loaded = super::read(&dir, true).expect("read shader-replace directory");
+        let key = (ReplacementHash(0x2561_af95_77c4_7289), "compute");
+        let file = loaded.files.get(&key).expect("2561af9577c47289 replacement present");
+        let mut host_shader = test_compute_host(vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ]);
+        assert!(super::apply_file("2561af9577c47289", "compute", file, &mut host_shader).is_some());
+        assert_eq!(host_shader.user_data_dwords(), 12);
+        assert!(host_shader.user_data.contains(&UserData {
+            index: 8,
+            slot: 0,
+            root: RootType::Other(USER_GROUP_BASE),
+            dword: 0,
+        }));
+
+        let device = &crate::host::host().expect("D3D12 host").device;
+        let table_range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(super::SLOT_TABLES),
+            RegisterSpace: super::ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: super::USER_DATA_SPACE,
+                        Num32BitValues: host_shader.user_data_dwords(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &table_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(super::SLOT_SHIFTS),
+                        RegisterSpace: super::ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = (0u32..5)
+            .map(|n| D3D12_STATIC_SAMPLER_DESC {
+                Filter: if n == 2 {
+                    D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT
+                } else {
+                    D3D12_FILTER_MIN_MAG_MIP_POINT
+                },
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                MaxLOD: f32::MAX,
+                ShaderRegister: n,
+                RegisterSpace: super::SAMPLER_SPACE,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                ..Default::default()
+            })
+            .collect();
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: samplers.len() as u32,
+                    pStaticSamplers: samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        // SAFETY: descriptor arrays and shader bytecode live through the calls.
+        unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            let mut error: Option<ID3DBlob> = None;
+            let res = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error));
+            if let Err(e) = res {
+                let msg = error.map(|b| {
+                    let s = std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+                    String::from_utf8_lossy(s).into_owned()
+                });
+                panic!("root signature serialization failed ({e}): {msg:?}");
+            }
+            let blob = blob.unwrap();
+            let rs_bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, rs_bytes).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: host_shader.dxil.as_ptr().cast(),
+                        BytecodeLength: host_shader.dxil.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("driver accepts compiled 2561af9577c47289 with 12-dword USER_GROUP_BASE root");
+            device.GetDeviceRemovedReason().unwrap();
+            drop(pso);
         }
     }
 }

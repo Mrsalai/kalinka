@@ -15,7 +15,8 @@
 // decompiled, its bindings restored as shaders/replace/README.md states them: heap
 // views through ResourceDescriptorHeap typed as the translation's handles (all 4 x F32), with its clamps
 // (min 999999; a constant view per README "Descriptors"); t252 table_lists, t253 view_shifts; user data
-// b0 space0, 8 dwords (dword 4 table 0, the console's s[4:5]; dword 5 table 1, s[68:69]); samplers s0-s4;
+// b0 space0, 12 dwords (dword 4 table 0, the console's s[4:5]; dword 5 table 1, s[68:69]; dword 8, ud[2].x,
+// USER_GROUP_BASE from 2561af9577c47289.compute.views for split x dispatches, #2652); samplers s0-s4;
 // [WaveSize(32)] and numthreads 64, the translation's. The names are the decompiler's SSA numbers.
 //
 // Lanes and meetings. The console runs the group as one wave of 64; here lane l is the thread with
@@ -103,7 +104,7 @@ static uint _151;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
@@ -252,7 +253,7 @@ void comp_main()
         uint vs_97_288 = view_shifts.Load(min(tl_97_288, 2097151u) << 2u);
         uint vs_97_320 = view_shifts.Load(min(tl_97_320, 2097151u) << 2u);
         uint vs_97_96 = view_shifts.Load(min(tl_97_96, 2097151u) << 2u);
-        uint _259 = (((gl_WorkGroupID.y * asuint(asfloat(heap_ByteAddressBuffer(_216).Load<uint>((min(((_238 < _227) ? _237 : _238), 2147483584u) >> 2u) * 4 + 0)))) + gl_WorkGroupID.x) << 6u) + _91;
+        uint _259 = (((gl_WorkGroupID.y * asuint(asfloat(heap_ByteAddressBuffer(_216).Load<uint>((min(((_238 < _227) ? _237 : _238), 2147483584u) >> 2u) * 4 + 0)))) + (gl_WorkGroupID.x + ud[2u].x)) << 6u) + _91;
         uint _269 = min(tl_97_64, 999999u);
         uint _285 = asuint(heap_Buffer_float4(_269).Load(min(_236, 134217727u)).x);
         uint _289 = ((_285 << 1u) & 30u) & 31u;
