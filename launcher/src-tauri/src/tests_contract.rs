@@ -89,7 +89,12 @@ fn empty_config_has_the_windows_wire_defaults() {
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
-            "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
+            "dsLightbar": "dynamic", "dsHaptics": true,
+            "dsGyro": false, "dsGyroActivation": "l2_hold", "dsGyroDriving": "r3_toggle",
+            "dsGyroSpace": "player", "dsGyroX": 100, "dsGyroY": 100, "dsGyroInvertY": false,
+            "dsGyroSmoothing": 10, "dsGyroTightening": 3.0, "dsGyroDeadzone": 0.5,
+            "dsGyroAccel": 1.0,
+            "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
     }"#,
