@@ -57,6 +57,7 @@ To watch the opening videos, turn off **Settings → Game → Skip intro videos*
 - **F9** cycles through the compact overlay, the full overlay and off. Both show the running VODKA version, FPS and frame time. The full view plots the last 120 frames and marks hitches with a dot and their duration.
 - **F10** opens **Graphics**, **Display**, **Controls**, **Key bindings** and **Advanced**. Click a tab, scroll the list and drag sliders, or use Tab and the arrow keys. On a controller, use the shoulder buttons and D-pad. The info panel shows when each change takes effect. Set the resolution in the launcher before starting the game.
 - To restore one setting, choose **Reset to default**, press Delete or use X on a controller. An orange dot marks a saved value that differs from the default.
+- If changing **Upscaler** or **Upscaler mode** in F10 loses the GPU device during play, set `LARP_DEFER_UPSCALER_RESET=1` before starting the game. F10 still saves both choices and applies them at the next start. Frame generation and other live options still switch at once. This only avoids the in-game resize, not device loss from other GPU work.
 
 Find these settings under **F10 → Display → Overlays**. The launcher also offers performance overlay size and alerts.
 
