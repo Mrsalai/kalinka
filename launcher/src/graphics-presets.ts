@@ -207,6 +207,8 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
 }
 
 // The saved values the console row's Pro replaced, given back when the row leaves Pro.
+// Kept after that: Undo can return to Pro without the row, and leaving it again gives
+// the same values back. Only keys still at their Pro value use it.
 let beforePro: { profile: string; dataDir: string; settings: Values } | undefined
 
 export function applyConsoleProfile(id: string): void {

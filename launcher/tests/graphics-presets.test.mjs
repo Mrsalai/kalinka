@@ -178,6 +178,21 @@ test('leaving Pro from the console row gives back the values chosen before Pro a
   }
 })
 
+test('leaving Pro ignores the values saved before Pro in another profile or data folder', () => {
+  for (const change of [app => { app.config.activeProfile = 'Other' }, app => { app.config.paths.dataDir = 'other' }]) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.config.launch.console = 'series-x'
+    Object.assign(app.values, { ray_reconstruction: 'on', texture_streaming_quality: 'high' })
+    app.applyConsoleProfile('ps5-pro')
+    change(app)
+    app.applyConsoleProfile('series-x')
+    assert.equal(app.activeConsoleProfile(), 'series-x')
+    assert.equal(app.settingValue('ray_reconstruction'), 'default')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
+  }
+})
+
 test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
   const app = fixture('rdna3')
   app.hardware.vendorId = 0x1002
