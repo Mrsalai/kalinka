@@ -96,6 +96,9 @@ fi
 if ((!print_env)) && [[ -n ${LARP_LOG_FILE:-} ]]; then
     printf 'VODKA log: %s\n' "$LARP_LOG_FILE" >&2
 fi
+# The Linux path of the log, before it is translated for the CLI below.
+guard_log=
+if [[ ${LARP_LOG_FILE:-} == /* ]]; then guard_log=$LARP_LOG_FILE; fi
 # Match the desktop launcher's FSR search order for direct and legacy launches.
 # An explicit override (including an empty value) always wins.
 if [[ ! -v LARP_FSR_PATH ]]; then
@@ -150,5 +153,72 @@ if ((print_env)); then
     exit 0
 fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
+
+# Opt-in NVIDIA shader cache guard (LARP_GL_CACHE_GUARD=1, #3842). The driver
+# keeps a consistent cache only when the process ends cleanly; after a crash
+# the next launch recompiles far more than the crashed run's own pipelines.
+# Snapshot the cache after each clean run and restore it after an unclean one.
+# A play run is clean when it exits 0 and its log says the title ended with
+# ExitProcess (#3844); a prepare run when it exits 0.
+gl_guard=0
+if [[ ${LARP_GL_CACHE_GUARD:-0} == 1 && ( $mode == play || $mode == prepare ) ]]; then
+    gl_cache=${__GL_SHADER_DISK_CACHE_PATH:-}
+    if [[ $gl_cache != /* || ! -d $gl_cache ]]; then
+        printf 'VODKA: LARP_GL_CACHE_GUARD needs __GL_SHADER_DISK_CACHE_PATH set to an existing absolute directory; guard off.\n' >&2
+    elif [[ $mode == play && -z $guard_log ]]; then
+        printf 'VODKA: LARP_GL_CACHE_GUARD needs a VODKA log (LARP_LOG_FILE) to tell a clean exit; guard off.\n' >&2
+    else
+        gl_guard=1
+        gl_cache=${gl_cache%/}
+        gl_snapshot=$gl_cache.clean
+        gl_state=$cache/gl-cache-guard.state
+    fi
+fi
+
+# Replace $2 with a copy of $1 (reflinked where the filesystem allows).
+gl_cache_copy() {
+    rm -rf -- "$2.new"
+    if cp -a --reflink=auto -- "$1" "$2.new"; then
+        rm -rf -- "$2" && mv -- "$2.new" "$2"
+    else
+        rm -rf -- "$2.new"
+        return 1
+    fi
+}
+
+if ((gl_guard)); then
+    # "running" left behind means the wrapper itself was killed.
+    last=$(cat -- "$gl_state" 2>/dev/null || true)
+    if [[ ( $last == running || $last == unclean ) && -f $gl_snapshot/.vodka-snapshot ]]; then
+        if gl_cache_copy "$gl_snapshot" "$gl_cache"; then
+            rm -f -- "$gl_cache/.vodka-snapshot"
+            printf 'VODKA: the last run did not end cleanly; restored the NVIDIA shader cache snapshot.\n' >&2
+        else
+            printf 'VODKA: could not restore the NVIDIA shader cache snapshot; using the cache as it is.\n' >&2
+        fi
+    fi
+    printf 'running\n' > "$gl_state"
+    cd -- "$data"
+    status=0
+    "${cmd[@]}" || status=$?
+    clean=0
+    if ((status == 0)); then
+        if [[ $mode == prepare ]] || grep -aq 'process ends with ExitProcess' -- "$guard_log" 2>/dev/null; then
+            clean=1
+        fi
+    fi
+    if ((clean)); then
+        if gl_cache_copy "$gl_cache" "$gl_snapshot"; then
+            : > "$gl_snapshot/.vodka-snapshot"
+            printf 'clean\n' > "$gl_state"
+        else
+            printf 'VODKA: could not snapshot the NVIDIA shader cache.\n' >&2
+            printf 'clean\n' > "$gl_state"
+        fi
+    else
+        printf 'unclean\n' > "$gl_state"
+    fi
+    exit "$status"
+fi
 cd -- "$data"
 exec "${cmd[@]}"
