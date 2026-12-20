@@ -2656,7 +2656,7 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
-/// Opt in to Lacia's two-queue policy for the existing kept budget.
+/// Opt in to the two-queue policy for the existing kept budget.
 /// Only a hit while kept earns protection on the next release.
 fn protect_reused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2838,6 +2838,41 @@ mod kept_queue_tests {
             assert_eq!(q.len(), 4);
             assert_eq!(q.remove(&2), enabled.then_some(name(1)));
             assert_eq!(q.hot_bytes, 0);
+        }
+    }
+
+    // Reproduce both sides of the tradeoff with unit-sized textures.
+    // Each lookup is followed by an immediate release.
+    #[test]
+    fn replay_short_returns_and_working_set_replacement() {
+        fn replay(scan: u32, repeats: u32, protect: bool) -> usize {
+            let mut q = Kept::default();
+            let mut ticks = std::collections::HashMap::new();
+            let mut hits = 0;
+            let mut tick = 0;
+            for round in 0..50 {
+                let start = 1000 + round * scan;
+                let fresh = start..start + scan;
+                for id in (0..48).chain(0..48).chain((0..repeats).flat_map(|_| fresh.clone())) {
+                    tick += 1;
+                    let old = ticks.insert(id, tick);
+                    if let Some(previous) = old {
+                        assert_eq!(q.remove(&previous), Some(name(id)));
+                        hits += 1;
+                    }
+                    q.insert(tick, name(id), 1, protect && old.is_some());
+                    q.rebalance(256);
+                    if q.len() > 256 {
+                        assert!(ticks.remove(&q.victim().unwrap().index).is_some());
+                    }
+                    assert_eq!(ticks.len(), q.len());
+                    assert!(q.hot_bytes <= 64);
+                }
+            }
+            hits
+        }
+        for (scan, repeats, expected) in [(240, 1, [2400, 4752]), (230, 2, [13900, 11500]), (300, 1, [2400, 2400])] {
+            assert_eq!([false, true].map(|on| replay(scan, repeats, on)), expected);
         }
     }
 
