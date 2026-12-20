@@ -645,7 +645,14 @@ fn scan_with_interval(
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths, cache).enumerate() {
+    // A walk in name order can read tens of GiB of asset packs, which hold no shaders,
+    // before it reaches the shader archive, and the workers wait meanwhile. Read the
+    // smaller files first, so that the rest of the scan runs while they translate. The
+    // sort is stable: files of one size keep their walk order. The containers found are
+    // the same, only sooner.
+    let mut entries: Vec<_> = super::input_files(paths, cache).collect();
+    entries.sort_by_cached_key(|entry| entry.metadata().map_or(u64::MAX, |m| m.len()));
+    for (i, entry) in entries.into_iter().enumerate() {
         let files = i + 1;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
@@ -1673,6 +1680,46 @@ mod tests {
         std::fs::remove_file(first)?;
         std::fs::remove_file(other)?;
         std::fs::remove_file(copy)?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn scan_reads_smaller_files_first_and_equal_sizes_in_walk_order() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-scan-order-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        // An asset pack with a shader at its end, ahead of the shader files in name and
+        // walk order. The two small files have one size and are not in name order.
+        let bulk = root.join("a-bulk");
+        let small = root.join("z-small");
+        let equal = root.join("b-small");
+        let middle = root.join("c-middle");
+        std::fs::write(&bulk, [&[0u8; 4096][..], &dxbc_fixture(1)].concat())?;
+        std::fs::write(&small, dxbc_fixture(2))?;
+        std::fs::write(&equal, dxbc_fixture(3))?;
+        std::fs::write(&middle, [&[0u8; 64][..], &dxbc_fixture(4)].concat())?;
+
+        let paths = [bulk.clone(), small.clone(), equal.clone(), middle.clone()];
+        let mut prepared = Vec::new();
+        let mut scanned = Vec::new();
+        let (n, _) = scan_with_interval(
+            &paths,
+            None,
+            Duration::ZERO,
+            |bytes, _, _| {
+                prepared.push(bytes[4]);
+                Ok(())
+            },
+            |files, unique| scanned.push((files, unique)),
+        )
+        .unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(prepared, [2, 3, 4, 1]);
+        // The progress still counts files as they are read.
+        assert_eq!(scanned.last(), Some(&(4, 4)));
+        for path in paths {
+            std::fs::remove_file(path)?;
+        }
         std::fs::remove_dir(root)
     }
 
