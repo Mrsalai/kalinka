@@ -5,8 +5,10 @@
 //! own calls passed on with what names the console replaced by the host's:
 //! the backend description, the command list and the resources.
 //!
-//! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
-//! cards that have it, else FSR 3.1); [`version`] says which.
+//! The upscaler version is the one `fsr_version` asks for ([`ask_version`]),
+//! by default FSR 4 on an RX 9000 card (RDNA 4) and FSR 3.1 on an older AMD
+//! card; on another vendor's card, and where the runtime does not offer the
+//! version, the runtime picks the newest it has. [`version`] says which.
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -24,7 +26,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -126,10 +128,111 @@ pub fn ready() -> bool {
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The FSR version that answers: the one the last context made runs, else
-/// the newest the runtime offers (the one it picks).
+/// the one the next context takes ([`pinned_version`], or the newest the
+/// runtime offers).
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        let offered = ffx::versions(ffx::CREATE_UPSCALE);
+        pinned_version(&offered)
+            .or_else(|| offered.into_iter().next())
+            .map(|v| v.1)
+    })
+}
+
+/// The FSR version asked for (`fsr_version` in `settings.ini`, or
+/// `LARP_FSR_VERSION`, through `larp_hle::settings`): 4, 3 (FSR 3.1), or 0
+/// for this card's default ([`crate::vendor::fsr_default_major`]). Taken by
+/// the next context the title makes, at its frame reset.
+static ASKED_VERSION: AtomicU32 = AtomicU32::new(0);
+
+/// [`ASKED_VERSION`] as the last context was made for it, or as a frame
+/// reset was last asked for it ([`reset_wanted`]); [`NOT_MADE`] before the
+/// first context.
+static MADE_FOR: AtomicU32 = AtomicU32::new(NOT_MADE);
+const NOT_MADE: u32 = u32::MAX;
+
+/// Asks for FSR 4 (`Some(4)`), FSR 3.1 (`Some(3)`) or the card's default
+/// (`None`), from any thread at any time.
+pub fn ask_version(major: Option<u32>) {
+    ASKED_VERSION.store(asked_code(major), Relaxed);
+}
+
+fn asked_code(major: Option<u32>) -> u32 {
+    match major {
+        Some(4) => 4,
+        Some(3) => 3,
+        _ => 0,
+    }
+}
+
+/// The major version asked for, or this card's default; `None`: the newest
+/// the runtime offers.
+fn wanted_major() -> Option<u32> {
+    match ASKED_VERSION.load(Relaxed) {
+        0 => crate::vendor::fsr_default_major(),
+        n => Some(n),
+    }
+}
+
+/// The name prefix of a major version's upscalers (`4.x`, `3.1.x`).
+fn prefix(major: u32) -> &'static str {
+    if major >= 4 { "4" } else { "3.1" }
+}
+
+/// Of the upscaler versions `offered`, the one to pin for the next context:
+/// the newest of the major version wanted; `None` (the runtime's newest)
+/// where nothing is wanted or the runtime offers none of it.
+fn pinned_version(offered: &[(u64, String)]) -> Option<(u64, String)> {
+    ffx::pick_version(offered, prefix(wanted_major()?))
+}
+
+/// The value the FSR version option comes to on this card when left at its
+/// default, as its choices number it (4 or 3.1), for the settings menu.
+pub fn default_choice() -> f64 {
+    let major = crate::vendor::fsr_default_major()
+        .or_else(|| version().map(|v| if v.trim().starts_with('4') { 4 } else { 3 }));
+    if major == Some(4) { 4.0 } else { 3.1 }
+}
+
+/// Whether a frame reset is wanted for a new FSR version: the version asked
+/// for changed since the last context was made. True once for each change,
+/// so a title that makes no new context at its reset is not reset again.
+pub(crate) fn reset_wanted() -> bool {
+    let made = MADE_FOR.load(Relaxed);
+    let asked = ASKED_VERSION.load(Relaxed);
+    made != NOT_MADE
+        && made != asked
+        && MADE_FOR
+            .compare_exchange(made, asked, Relaxed, Relaxed)
+            .is_ok()
+}
+
+/// The FSR version option's line for the settings menu: what is asked for
+/// and what runs.
+pub fn version_status() -> String {
+    let asked = ASKED_VERSION.load(Relaxed);
+    let wanted = match wanted_major() {
+        Some(4) => "FSR 4",
+        Some(_) => "FSR 3.1",
+        None => "the newest the runtime offers",
+    };
+    let by = if asked == 0 {
+        " (this card's default)"
+    } else {
+        ""
+    };
+    let made = MADE_FOR.load(Relaxed);
+    match RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(running) if made == asked => format!("Asked: {wanted}{by}. FSR {running} is active."),
+        Some(running) => {
+            format!("Asked: {wanted}{by}. FSR {running} runs until the title's frame reset.")
+        }
+        None => format!("Asked: {wanted}{by}. Taken when FSR next upscales."),
+    }
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -262,8 +365,42 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
+    // The version asked for or this card's default, chained ahead of the
+    // title's version description where the runtime offers it.
+    let asked = ASKED_VERSION.load(Relaxed);
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    let pinned = pinned_version(&offered);
+    match (&pinned, wanted_major()) {
+        (Some((_, name)), _) => tracing::info!(
+            version = %name,
+            by = if asked == 0 { "the card's default" } else { "fsr_version" },
+            "FSR: upscaler version pinned"
+        ),
+        (None, Some(major)) => tracing::warn!(
+            wanted = prefix(major),
+            offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            "FSR: the runtime offers no such upscaler version; the newest is taken"
+        ),
+        (None, None) => {}
+    }
+    let unpinned = backend.header.next;
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header {
+            kind: ffx::OVERRIDE_VERSION,
+            next: unpinned,
+        },
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        backend.header.next = &mut override_desc.header;
+    }
+    MADE_FOR.store(asked, Relaxed);
+    let chain: *mut Header = &mut backend.header;
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        header: Header {
+            kind: ffx::CREATE_UPSCALE,
+            next: chain,
+        },
         flags: title.flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
@@ -280,7 +417,19 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     memory("right before the FSR context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    if pinned.is_some() && (result != ffx::OK || context.is_null()) {
+        // The pinned version refused: the runtime's own pick, as unpinned.
+        tracing::warn!(
+            result,
+            "FSR: the pinned upscaler version was refused; made with the newest instead"
+        );
+        // SAFETY: `backend`, alive, through the pointer the chain holds.
+        unsafe { (*chain).next = unpinned };
+        context = std::ptr::null_mut();
+        // SAFETY: as above, the chain without the override.
+        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    }
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);

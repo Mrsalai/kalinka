@@ -24,6 +24,10 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Renders below your display resolution and rebuilds a sharp image from it. Auto picks the best method for your GPU. TAAU is the game’s own upscaler.',
     impact: { GPU: 2 },
   },
+  fsr_version: {
+    label: 'FSR version',
+    description: 'Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.',
+  },
   upscaler_mode: {
     label: 'Upscaling mode',
     description:

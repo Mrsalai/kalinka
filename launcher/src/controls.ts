@@ -585,6 +585,7 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
+  fsr_version: 'Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Lowers input lag. Boost keeps GPU clocks high.',
@@ -685,6 +686,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
     { value: '25%', label: '25%' },
+  ],
+  fsr_version: [
+    { value: 'default', label: 'Auto' },
+    { value: '4', label: 'FSR 4' },
+    { value: '3.1', label: 'FSR 3.1' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },

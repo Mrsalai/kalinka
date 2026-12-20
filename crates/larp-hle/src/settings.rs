@@ -282,6 +282,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" | "nis" => Some(2.0),
             _ => None,
         },
+        // FSR 4 or FSR 3.1, by number (`4`, `3.1.6`) or name (`fsr4`).
+        Target::FsrVersion => larp_game::settings::fsr_version_value(&text),
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `frame_warp` is intentionally settings-only (`env: None`).
@@ -384,6 +386,9 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::FsrVersion => {
+            larp_gpu::fsr::ask_version(value.map(|v| if v >= 4.0 { 4 } else { 3 }))
+        }
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
@@ -444,6 +449,7 @@ fn ours_status(def: &Setting) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::FsrVersion => larp_gpu::fsr::version_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -877,6 +883,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::FsrVersion
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
@@ -923,6 +930,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
+            | Target::FsrVersion
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale

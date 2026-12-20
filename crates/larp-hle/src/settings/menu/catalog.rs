@@ -183,6 +183,10 @@ options! {
         "upscaler_mode" => row("Upscaling mode",
             "Lower modes render fewer pixels for more FPS. Native renders at full resolution.")
             .when(|v| v("upscaler") > 0.0),
+        "fsr_version" => row("FSR version",
+            "By default FSR 4 on RX 9000 GPUs and FSR 3.1 on older AMD GPUs. The picture resets once when you \
+             change it.")
+            .when(|v| v("upscaler") == 2.0),
         "upscaler_sharpening" => row("Sharpness",
             "Raise it for crisper detail. Too high adds bright halos around edges.")
             .slider().when(|v| v("upscaler") > 0.0),
@@ -451,6 +455,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("panel_position", "bottom-right") => "Bottom right",
         ("upscaler", "off") => "TAAU",
         ("upscaler_sharpening", "1") => "1.0",
+        ("fsr_version", "4") => "FSR 4",
+        ("fsr_version", "3.1") => "FSR 3.1",
         ("texture_detail", "1 level down") => "Half",
         ("texture_detail", "2 levels down") => "Quarter",
         ("decoration_resolution_shift" | "lens_flares_screen_res_div_exponent", shift) => match shift {
@@ -572,6 +578,7 @@ mod tests {
         assert_eq!(control("rt_directional_shadows"), Kind::Stepper);
         assert_eq!(control("first_person_fov"), Kind::Slider);
         assert_eq!(choice("upscaler", "off"), "TAAU");
+        assert_eq!(choice("fsr_version", "3.1"), "FSR 3.1");
         assert_eq!(choice("hdr_paper_white", "150"), "150 nits");
         assert_eq!(choice("first_person_fov", "90"), "90°");
     }
@@ -626,6 +633,15 @@ mod tests {
             }
         }
         for upscaler in [0.0, 1.0, 2.0, 3.0] {
+            let shown = relevant("fsr_version", &|key| {
+                assert_eq!(key, "upscaler");
+                upscaler
+            });
+            assert_eq!(
+                shown,
+                upscaler == 2.0,
+                "FSR version with upscaler = {upscaler}"
+            );
             for strength in [0.0, 0.1] {
                 let shown = relevant("upscaler_sharpener", &|key| match key {
                     "upscaler" => upscaler,

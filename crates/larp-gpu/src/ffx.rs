@@ -10,7 +10,8 @@
 //! `ffx_framegeneration.h`): five calls taking chains of descriptions, each
 //! headed by its type and the next in the chain. The loader picks, for each
 //! effect, the newest version the device has (FSR 4 on the AMD cards that
-//! have it, else FSR 3.1); [`prepare`] says which versions it offers.
+//! have it, else FSR 3.1), unless a creation chains an
+//! [`OverrideVersion`]; [`prepare`] says which versions it offers.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -26,6 +27,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -238,6 +240,14 @@ struct GetVersions {
     names: *mut *const u8,
 }
 
+/// `ffxOverrideVersion`: chained to an effect's creation, the version (an
+/// id of [`versions`]) to make it with in place of the newest.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
 /// `ffxQueryGetProviderVersion`.
 #[repr(C)]
 pub struct ProviderVersion {
@@ -341,6 +351,31 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// Of the versions offered ([`versions`]), the newest named `asked` or
+/// `asked` and more parts (`3.1` takes `3.1.6` and `3.1.10`, not
+/// `3.10.1`; `4` takes `4.0.2`); `None` where none is.
+pub fn pick_version(offered: &[(u64, String)], asked: &str) -> Option<(u64, String)> {
+    let asked = asked.trim();
+    if asked.is_empty() {
+        return None;
+    }
+    let key = |name: &str| -> Vec<u32> {
+        name.trim()
+            .split('.')
+            .map(|part| part.trim().parse().unwrap_or(0))
+            .collect()
+    };
+    offered
+        .iter()
+        .filter(|(_, name)| {
+            name.trim()
+                .strip_prefix(asked)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+        .max_by(|(_, a), (_, b)| key(a).cmp(&key(b)))
+        .cloned()
+}
+
 /// The version a made context runs, as the runtime names it.
 pub fn provider(context: &mut Context) -> Option<String> {
     let api = api()?;
@@ -402,4 +437,33 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_version;
+
+    #[test]
+    fn a_version_is_picked_by_its_leading_parts_and_the_newest_wins() {
+        let offered = [
+            (1, "4.0.2".to_owned()),
+            (2, "3.1.6".to_owned()),
+            (3, "3.1.10".to_owned()),
+            (4, "2.3.4".to_owned()),
+        ];
+        let name = |asked| pick_version(&offered, asked).map(|(_, name)| name);
+        assert_eq!(name("4").as_deref(), Some("4.0.2"));
+        assert_eq!(
+            name("3.1").as_deref(),
+            Some("3.1.10"),
+            "3.1.10 is newer than 3.1.6"
+        );
+        assert_eq!(name(" 3.1.6 ").as_deref(), Some("3.1.6"));
+        assert_eq!(pick_version(&offered, "3.1").map(|(id, _)| id), Some(3));
+        assert_eq!(name("3.10"), None);
+        assert_eq!(name("3.1.7"), None);
+        assert_eq!(name(""), None);
+        assert_eq!(pick_version(&offered[1..], "4"), None, "no FSR 4 offered");
+        assert_eq!(pick_version(&[(5, "3.10.1".to_owned())], "3.1"), None);
+    }
 }

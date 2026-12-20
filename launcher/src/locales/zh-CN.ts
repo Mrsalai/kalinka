@@ -2021,4 +2021,9 @@ export default {
   "Mods are off": "模组已关闭",
   "Add a mod": "添加模组",
   "Open mods folder": "打开模组文件夹",
+  "FSR version": "FSR 版本",
+  "Which AMD FSR runs: FSR 4 or FSR 3.1. Auto uses FSR 4 on RX 9000 cards and FSR 3.1 on older AMD cards.": "使用哪个 AMD FSR：FSR 4 或 FSR 3.1。自动：RX 9000 显卡使用 FSR 4，较旧的 AMD 显卡使用 FSR 3.1。",
+  "Only when Upscaler is set to FSR.": "仅当超分辨率设为 FSR 时可用。",
+  "FSR 4": "FSR 4",
+  "FSR 3.1": "FSR 3.1",
 } satisfies Record<string, string>
