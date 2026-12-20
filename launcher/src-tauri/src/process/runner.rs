@@ -502,7 +502,7 @@ impl Runner {
             && diagnostics.preparation.needs_log_fallback()
             && let Some(path) = log_file.as_deref()
         {
-            diagnostics.preparation.observe_log_file(path);
+            diagnostics.preparation.observe_log_file(path, started);
         }
         Ok(RunReport {
             exit: exit.unwrap(),

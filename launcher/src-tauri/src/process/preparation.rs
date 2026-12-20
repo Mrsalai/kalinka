@@ -112,13 +112,39 @@ impl Preparation {
         self.report.is_none() && !self.malformed
     }
 
-    /// Reads mirrored `prepare-shaders` summary and warning lines from
-    /// `LARP_LOG_FILE` when stdout/stderr did not deliver them.
-    pub(super) fn observe_log_file(&mut self, path: &Path) {
-        let Ok(file) = File::open(path) else {
+    /// Reads mirrored `prepare-shaders` summary and warning lines from the tail
+    /// of `LARP_LOG_FILE` when stdout/stderr did not deliver them.
+    pub(super) fn observe_log_file(&mut self, path: &Path, started_unix_secs: u64) {
+        const MAX_TAIL_BYTES: u64 = 256 * 1024;
+        if !path.is_absolute() {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
-        let reader = BufReader::new(file);
+        if !meta.file_type().is_file() {
+            return;
+        }
+        if let Ok(modified) = meta.modified()
+            && modified
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|age| age.as_secs() < started_unix_secs)
+        {
+            return;
+        }
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let len = meta.len();
+        let seek_start = len.saturating_sub(MAX_TAIL_BYTES);
+        if seek_start > 0 && file.seek(SeekFrom::Start(seek_start)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(file);
+        if seek_start > 0 {
+            let mut discard = String::new();
+            let _ = reader.read_line(&mut discard);
+        }
         for line in reader.lines().map_while(Result::ok) {
             let Some(message) = line
                 .split_once("larp::translate::prepare: ")
