@@ -1,5 +1,6 @@
-//! Opt-in recovery for the Series X 1.0.2.1 parachute stage.
-//! The stage can clear its optional object before one unchecked virtual call.
+//! Opt-in recovery for script calls on an object that isn't there (Series 1.0.2.1).
+//! The parachute stage can clear its optional object before one unchecked virtual call.
+//! The catering delivery (skuza-oss/vodka #3573) makes several when its cutscene starts.
 //! Other exceptions continue through the ordinary crash diagnostics.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,18 +18,66 @@ const DISPATCH_CODE: [u8; 12] = [
     0x4c, 0x8d, 0x25, 0xb2, 0xda, 0x76, 0x02, 0xe9, 0xd2, 0x37, 0, 0,
 ];
 
-const PROGRAM_ID: u32 = 0x3f825ed2;
-const NEXT_PC: usize = 0x1d31e;
-const NEXT_CODE: [u8; 8] = [0x20, 0xa6, 0xc7, 0x7a, 0x08, 0xb2, 0xc9, 0xbd];
-const SUBJECT: usize = 0x863939b8;
-const METHOD_TYPE: u64 = 0x82a6;
-const METHOD_SLOT: u64 = 40;
-const ARG_COUNT: usize = 3;
+/// Virtual calls of one script that are known to meet an absent object, and whose single
+/// result the script tests or drops right after them.
+struct Call {
+    program: u32,
+    method_type: u64,
+    place: Place,
+}
+
+enum Place {
+    One {
+        /// Where the script goes on, from the start of its code, and the bytes there.
+        next_pc: usize,
+        next_code: [u8; 8],
+        method_slot: u64,
+        /// Argument slots, the object first.
+        args: usize,
+        /// The arguments behind the object have to be these.
+        known: &'static [usize],
+    },
+    /// Every call on an object of this type: the instruction's operation and its type, as
+    /// the script's code has them. Its other two bytes are the argument count and the slot.
+    Each { operation: [u8; 2], of_type: [u8; 2] },
+}
+
+/// Operation, argument count, type, slot.
+const INSTRUCTION: usize = 6;
+const MOST_ARGS: usize = 16;
+
+const CALLS: [Call; 2] = [
+    // The parachute stage: a false result takes the branch for a missing object.
+    Call {
+        program: 0x3f825ed2,
+        method_type: 0x82a6,
+        place: Place::One {
+            next_pc: 0x1d31e,
+            next_code: [0x20, 0xa6, 0xc7, 0x7a, 0x08, 0xb2, 0xc9, 0xbd],
+            method_slot: 40,
+            args: 3,
+            known: &[0x863939b8, 1],
+        },
+    },
+    // The catering delivery. The script asks the object for a state (the call before 0x11a29),
+    // compares the answer with 2, and goes on to the next call on it (before 0x11a90) when it
+    // is another: answering the first alone ends half a second later at the second. All its 150
+    // calls on this type leave one result, which the script compares or drops, so 0 is "not
+    // that", "none" or nothing for each.
+    Call {
+        program: 0xa06a51d6,
+        method_type: 0x7eec,
+        place: Place::Each { operation: [0x68, 0x40], of_type: [0x88, 0x11] },
+    },
+];
 const SLOT_BYTES: usize = size_of::<u64>();
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Recoveries so far, and how many of them are logged.
+static RECOVERED: AtomicUsize = AtomicUsize::new(0);
+const LOGGED: usize = 8;
 
-/// Enables the diagnostic recovery for one mapped Series X 1.0.2.1 image.
+/// Enables the recovery of the two [`CALLS`] for one mapped Series 1.0.2.1 image.
 /// Call before running title code, with the original title hash and mapped base.
 pub fn enable_parachute_guard(hash: &str, base: usize) -> bool {
     let enabled = hash == TITLE_HASH && matches_image(base);
@@ -62,33 +111,57 @@ fn word(base: usize, offset: usize) -> Option<usize> {
     Some(usize::from_le_bytes(read(base.checked_add(offset)?)?))
 }
 
-fn matched_call(ctx: &CONTEXT) -> Option<(usize, usize)> {
+/// The VM, its stack's top with the arguments behind the object dropped, and where in the
+/// script the call is, if the fault is one of `call`'s.
+fn matched_call(call: &Call, ctx: &CONTEXT) -> Option<(usize, usize, usize)> {
     let program = word(ctx.Rsp as usize, 0x50)?;
     let vm = word(ctx.Rsp as usize, 0x58)?;
     let stack_pointer = vm.checked_add(0x90)?;
     if stack_pointer != ctx.R13 as usize
         || !stack_pointer.is_multiple_of(SLOT_BYTES)
-        || read::<4>(program.checked_add(0x10)?)? != PROGRAM_ID.to_le_bytes()
+        || read::<4>(program.checked_add(0x10)?)? != call.program.to_le_bytes()
     {
         return None;
     }
     let code = word(program, 0xe8)?;
-    let pc = code.checked_add(NEXT_PC)?;
+    let pc = ctx.Rsi as usize;
     let frame = word(vm, 0x48)?;
-    if pc != ctx.Rsi as usize || word(frame, 0)? != pc || read::<8>(pc)? != NEXT_CODE {
+    if word(frame, 0)? != pc {
         return None;
+    }
+    let count = ctx.R14 as usize;
+    match &call.place {
+        Place::One { next_pc, next_code, method_slot, args, .. } => {
+            if code.checked_add(*next_pc)? != pc
+                || read::<8>(pc)? != *next_code
+                || ctx.Rbp != *method_slot
+                || count != *args
+            {
+                return None;
+            }
+        }
+        Place::Each { operation, of_type } => {
+            let at = pc.checked_sub(INSTRUCTION).filter(|at| *at >= code)?;
+            let [a, b, _, c, d, _] = read::<INSTRUCTION>(at)?;
+            if [a, b] != *operation || [c, d] != *of_type || !(1..=MOST_ARGS).contains(&count) {
+                return None;
+            }
+        }
     }
     let top = word(stack_pointer, 0)?;
-    let args = top.checked_sub(ARG_COUNT * SLOT_BYTES)?;
-    if !args.is_multiple_of(SLOT_BYTES)
-        || word(args, 0)? != 0
-        || word(args, SLOT_BYTES)? != SUBJECT
-        || word(args, 2 * SLOT_BYTES)? != 1
-    {
+    let args = top.checked_sub(count * SLOT_BYTES)?;
+    if !args.is_multiple_of(SLOT_BYTES) || word(args, 0)? != 0 {
         return None;
     }
-    // The zero receiver is already the false result consumed by the next branch.
-    Some((vm, args + SLOT_BYTES))
+    if let Place::One { known, .. } = &call.place {
+        for (i, &known) in known.iter().enumerate() {
+            if word(args, (1 + i) * SLOT_BYTES)? != known {
+                return None;
+            }
+        }
+    }
+    // The absent object's zero is already the result the script goes on with.
+    Some((vm, args + SLOT_BYTES, pc.checked_sub(code)?))
 }
 
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
@@ -107,20 +180,21 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
         || base.checked_add(FAULT_RVA) != Some(ctx.Rip as usize)
         || fault.ExceptionAddress as usize != ctx.Rip as usize
         || ctx.R15 != 0
-        || ctx.R14 != ARG_COUNT as u64
-        || ctx.Rbx != METHOD_TYPE
-        || ctx.Rbp != METHOD_SLOT
         || !matches_image(base)
     {
         return false;
     }
-    let Some((vm, top)) = matched_call(ctx) else {
+    let Some((call, (vm, top, place))) = CALLS
+        .iter()
+        .filter(|call| ctx.Rbx == call.method_type)
+        .find_map(|call| Some((call, matched_call(call, ctx)?)))
+    else {
         return false;
     };
 
     let mut copied = 0;
     // SAFETY: the OS checks the destination. matched_call verified that it is the
-    // faulting VM's stack pointer. The write only drops the two remaining args.
+    // faulting VM's stack pointer. The write only drops the args behind the object.
     let ok = unsafe {
         WriteProcessMemory(
             GetCurrentProcess(),
@@ -134,11 +208,25 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
         return false;
     }
 
+    let method = ctx.Rbp;
     // Resume the interpreter at its post-call dispatch. The script already
-    // defines the false branch, which handles the unavailable optional object.
+    // defines the branch for this result, which handles the unavailable object.
     ctx.Rbp = vm as u64;
-    ctx.Rdi = (ARG_COUNT * SLOT_BYTES) as u64;
+    ctx.Rdi = ctx.R14 * SLOT_BYTES as u64;
     ctx.Rip = (base + DISPATCH_RVA) as u64;
+    // The faulting thread is in the title's interpreter, so it can't hold a lock of the
+    // log itself. A script that tries again every frame must not fill the log, though.
+    let times = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= LOGGED {
+        tracing::warn!(
+            script = format_args!("{:#010x}", call.program),
+            at = format_args!("{:#x}", place),
+            slot = method,
+            times,
+            "script call on an absent object: answered with 0, where the title would have ended{}",
+            if times == LOGGED { " (not logged again)" } else { "" }
+        );
+    }
     true
 }
 
@@ -146,8 +234,63 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
 mod tests {
     use super::*;
 
+    /// The calls in the crash reports: the parachute stage's, and the catering delivery's
+    /// two (#3573; the second from #3887, with the first answered).
+    struct Captured {
+        call: usize,
+        next_pc: usize,
+        instruction: [u8; INSTRUCTION],
+        next_code: [u8; 8],
+        slot: u64,
+        args: Vec<usize>,
+    }
+
+    fn captured() -> [Captured; 3] {
+        let catering = |next_pc, instruction, next_code, slot, args| Captured {
+            call: 1,
+            next_pc,
+            instruction,
+            next_code,
+            slot,
+            args,
+        };
+        [
+            Captured {
+                call: 0,
+                next_pc: 0x1d31e,
+                instruction: [0; INSTRUCTION],
+                next_code: [0x20, 0xa6, 0xc7, 0x7a, 0x08, 0xb2, 0xc9, 0xbd],
+                slot: 40,
+                args: vec![0x863939b8, 1],
+            },
+            catering(
+                0x11a29,
+                [0x68, 0x40, 0x7c, 0x88, 0x11, 0x9e],
+                [0x57, 0x14, 0x45, 0x4c, 0xcb, 0x94, 0xa7, 0xb6],
+                8,
+                vec![0x700, 0x701, 0x702, 0x703],
+            ),
+            catering(
+                0x11a90,
+                [0x68, 0x40, 0x11, 0x88, 0x11, 0xde],
+                [0x80, 0x1e, 0x03, 0x8b, 0x85, 0x7b, 0xe1, 0xa8],
+                72,
+                vec![0x700, 0x701, 0x702],
+            ),
+        ]
+    }
+
     #[test]
-    fn recovers_only_the_captured_parachute_call() {
+    fn recovers_only_the_captured_calls() {
+        // One test: the enabled image is the process's.
+        for case in captured() {
+            recovers_only(case);
+        }
+    }
+
+    fn recovers_only(case: Captured) {
+        let call = &CALLS[case.call];
+        let other = &CALLS[1 - case.call];
         let offset = DISPATCH_RVA - FAULT_RVA;
         let mut image = vec![0u8; offset + DISPATCH_CODE.len()];
         image[..FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
@@ -156,14 +299,19 @@ mod tests {
         assert!(!enable_parachute_guard("other image", base));
         assert!(!enable_parachute_guard(TITLE_HASH, usize::MAX));
         assert!(matches_image(base));
-        let mut code = vec![0; NEXT_PC + NEXT_CODE.len()];
-        code[NEXT_PC..].copy_from_slice(&NEXT_CODE);
-        let pc = code.as_ptr() as usize + NEXT_PC;
+        let mut code = vec![0; case.next_pc + case.next_code.len()];
+        code[case.next_pc - INSTRUCTION..case.next_pc].copy_from_slice(&case.instruction);
+        code[case.next_pc..].copy_from_slice(&case.next_code);
+        let pc = code.as_ptr() as usize + case.next_pc;
         let mut program = [0usize; 30];
-        program[0x10 / SLOT_BYTES] = PROGRAM_ID as usize;
+        program[0x10 / SLOT_BYTES] = call.program as usize;
         program[0xe8 / SLOT_BYTES] = code.as_ptr() as usize;
         let mut vm = [0usize; 19];
-        let mut stack = [123usize, 0, SUBJECT, 1];
+        // Something of the script's, the absent object, and the arguments behind it.
+        let args = 1 + case.args.len();
+        let mut stack = vec![123usize, 0];
+        stack.extend(&case.args);
+        let kept = stack.clone();
         let stack_top = stack.as_mut_ptr().wrapping_add(stack.len()) as usize;
         vm[0x48 / SLOT_BYTES] = &pc as *const usize as usize;
         vm[0x90 / SLOT_BYTES] = stack_top;
@@ -177,10 +325,10 @@ mod tests {
         ctx.Rip = (base + FAULT_RVA) as u64;
         ctx.Rsp = frame.as_ptr() as u64;
         ctx.R13 = vm.as_mut_ptr().wrapping_add(0x90 / SLOT_BYTES) as u64;
-        ctx.R14 = ARG_COUNT as u64;
+        ctx.R14 = args as u64;
         ctx.Rsi = pc as u64;
-        ctx.Rbx = METHOD_TYPE;
-        ctx.Rbp = METHOD_SLOT;
+        ctx.Rbx = call.method_type;
+        ctx.Rbp = case.slot;
         fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
         fault.ExceptionAddress = ctx.Rip as *mut _;
         fault.NumberParameters = 2;
@@ -205,24 +353,63 @@ mod tests {
         fault.ExceptionInformation[0] = 0;
         program[0x10 / SLOT_BYTES] ^= 1;
         assert!(!recover_for(base, &fault, &mut ctx));
-        program[0x10 / SLOT_BYTES] ^= 1;
-        stack[2] ^= 1;
+        program[0x10 / SLOT_BYTES] = other.program as usize;
         assert!(!recover_for(base, &fault, &mut ctx));
-        stack[2] ^= 1;
-        code[NEXT_PC] ^= 1;
+        program[0x10 / SLOT_BYTES] = call.program as usize;
+        stack[1] = 1; // an object
         assert!(!recover_for(base, &fault, &mut ctx));
-        code[NEXT_PC] ^= 1;
-        assert_eq!(program[0x10 / SLOT_BYTES], PROGRAM_ID as usize);
+        stack[1] = 0;
+        // The code that has to be there, and what a call of this kind may differ in.
+        let checked: Vec<usize> = match call.place {
+            Place::One { known, .. } => {
+                for i in 0..known.len() {
+                    stack[2 + i] ^= 1;
+                    assert!(!recover_for(base, &fault, &mut ctx));
+                    stack[2 + i] ^= 1;
+                }
+                ctx.Rbp += 1;
+                assert!(!recover_for(base, &fault, &mut ctx));
+                ctx.Rbp -= 1;
+                ctx.R14 += 1;
+                assert!(!recover_for(base, &fault, &mut ctx));
+                ctx.R14 -= 1;
+                (0..8).collect()
+            }
+            Place::Each { .. } => {
+                for count in [0, MOST_ARGS as u64 + 1] {
+                    let was = std::mem::replace(&mut ctx.R14, count);
+                    assert!(!recover_for(base, &fault, &mut ctx));
+                    ctx.R14 = was;
+                }
+                vec![0, 1, 3, 4]
+            }
+        };
+        let first = match call.place {
+            Place::One { .. } => case.next_pc,
+            Place::Each { .. } => case.next_pc - INSTRUCTION,
+        };
+        for i in checked {
+            code[first + i] ^= 1;
+            assert!(!recover_for(base, &fault, &mut ctx));
+            code[first + i] ^= 1;
+        }
+        // A call on another type of object.
+        ctx.Rbx = other.method_type;
+        assert!(!recover_for(base, &fault, &mut ctx));
+        ctx.Rbx = call.method_type;
+        assert_eq!(program[0x10 / SLOT_BYTES], call.program as usize);
         assert_eq!(vm[0x90 / SLOT_BYTES], stack_top);
 
         assert!(enable_parachute_guard(TITLE_HASH, base));
         assert!(recover(&fault, &mut ctx));
         assert!(!enable_parachute_guard(TITLE_HASH, 0));
-        assert_eq!(vm[0x90 / SLOT_BYTES], stack_top - 2 * SLOT_BYTES);
+        assert_eq!(vm[0x90 / SLOT_BYTES], stack_top - (args - 1) * SLOT_BYTES);
         assert_eq!(ctx.Rip, (base + DISPATCH_RVA) as u64);
         assert_eq!(ctx.Rbp, vm.as_ptr() as u64);
-        assert_eq!(ctx.Rdi, (ARG_COUNT * SLOT_BYTES) as u64);
+        assert_eq!(ctx.Rdi, (args * SLOT_BYTES) as u64);
         assert_eq!(ctx.Rsi, pc as u64);
-        assert_eq!(stack, [123, 0, SUBJECT, 1]);
+        // What the script finds on top is the object's zero, and nothing on the stack was written.
+        assert_eq!(unsafe { *((vm[0x90 / SLOT_BYTES] - SLOT_BYTES) as *const usize) }, 0);
+        assert_eq!(stack, kept);
     }
 }
