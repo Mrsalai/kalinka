@@ -1740,6 +1740,8 @@ export default {
   "Turned off. The game needs one: crashes are likely.": "Désactivé. Le jeu en a besoin : plantages probables.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Désactivé. Le jeu en a besoin : des plantages avec l’erreur système 1455 sont probables.",
   "Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.": "Deux étapes : indiquez à VODKA le jeu et vodka.exe. Tout le reste est déjà configuré.",
+  "Enable the Rockstar Account Linking Reward.": "Active la récompense de liaison du compte Rockstar.",
+  "Rockstar Account Reward": "Récompense du compte Rockstar",
   "Ultimate Edition": "Édition Ultime",
   "Ultra": "Ultra",
   "Ultra Performance": "Ultra performances",

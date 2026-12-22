@@ -16,6 +16,7 @@ mod mods;
 mod pieces;
 mod rain;
 mod record_room;
+mod rsg_account;
 mod run;
 mod shader;
 mod subrender;

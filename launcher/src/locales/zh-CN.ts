@@ -1710,6 +1710,8 @@ export default {
   "Turned off. The game needs one: crashes are likely.": "页面文件已关闭。游戏需要页面文件，否则容易崩溃。",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "页面文件已关闭。游戏需要页面文件，否则很容易崩溃并报错 os error 1455。",
   "Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.": "只需指定游戏文件夹和 vodka.exe，其他设置由 VODKA 自动处理。",
+  "Enable the Rockstar Account Linking Reward.": "启用 Rockstar 账户关联奖励。",
+  "Rockstar Account Reward": "Rockstar 账户奖励",
   "Ultimate Edition": "终极版",
   "Ultra": "极高",
   "Ultra Performance": "超高性能",

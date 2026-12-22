@@ -1535,6 +1535,8 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS, CAS or NIS.": "Włącz powyżej wyostrzanie po skalowaniu, aby wybrać RCAS, CAS lub NIS.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Plik stronicowania jest wyłączony, a gra go wymaga. Może się zamykać z błędem os error 1455.",
   "Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.": "Wskaż folder gry i plik vodka.exe. VODKA zajmie się resztą.",
+  "Enable the Rockstar Account Linking Reward.": "Włącza nagrodę za połączenie konta Rockstar.",
+  "Rockstar Account Reward": "Nagroda konta Rockstar",
   "Ultimate Edition": "Ultimate Edition",
   "Ultra": "Ultra",
   "Ultra Performance": "Wydajn. ultra",

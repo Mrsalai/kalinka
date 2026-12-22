@@ -85,6 +85,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_DLSS_INT8_FG",
     "LARP_OWNED",
+    "LARP_RSG_ACCOUNT",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
@@ -464,6 +465,10 @@ fn build_for_adapter(
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
+    child.env(
+        "LARP_RSG_ACCOUNT",
+        if launch.rsg_account { "1" } else { "0" },
+    );
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),

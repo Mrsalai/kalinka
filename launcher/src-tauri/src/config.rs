@@ -87,6 +87,7 @@ pub struct LaunchOptions {
     pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
+    pub rsg_account: bool,
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
@@ -130,6 +131,7 @@ impl LaunchOptions {
             mfg_unlocker: defaults.mfg_unlocker,
             ultimate_edition: defaults.ultimate_edition,
             vice_city_pack: defaults.vice_city_pack,
+            rsg_account: defaults.rsg_account,
             game_language: defaults.game_language,
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
@@ -147,6 +149,7 @@ impl LaunchOptions {
             mfg_unlocker: local.mfg_unlocker.clone(),
             ultimate_edition: local.ultimate_edition,
             vice_city_pack: local.vice_city_pack,
+            rsg_account: local.rsg_account,
             game_language: local.game_language.clone(),
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
@@ -168,6 +171,7 @@ impl Default for LaunchOptions {
             kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
+            rsg_account: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
@@ -637,6 +641,14 @@ mod tests {
     }
 
     #[test]
+    fn older_configs_default_rsg_account_to_off() {
+        let config: Config =
+            serde_json::from_str(r#"{"launch":{"ultimateEdition":true}}"#).unwrap();
+        assert!(!config.launch.rsg_account);
+        assert!(config.launch.ultimate_edition);
+    }
+
+    #[test]
     fn runner_check_uses_both_selected_and_resolved_names() {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
@@ -846,6 +858,7 @@ mod tests {
         config.active_profile = "Profile 1".into();
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
+        config.launch.rsg_account = true;
         config.theme.preset = "paper".into();
         config
             .theme

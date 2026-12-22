@@ -1535,6 +1535,8 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS, CAS or NIS.": "RCAS, CAS veya NIS seçmek için yukarıdaki “Yükseltici keskinleştirmesi” ayarını açın.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Kapalı. Oyunun disk belleği dosyasına ihtiyacı var. Oyun büyük olasılıkla os error 1455 hatasıyla çökecek.",
   "Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.": "VODKA'ya önce oyunun, ardından vodka.exe dosyasının konumunu gösterin. Diğer her şey otomatik ayarlanır.",
+  "Enable the Rockstar Account Linking Reward.": "Rockstar hesabı bağlama ödülünü etkinleştirir.",
+  "Rockstar Account Reward": "Rockstar Hesap Ödülü",
   "Ultimate Edition": "Ultimate Edition",
   "Ultra": "Ultra",
   "Ultra Performance": "Ultra Perf.",

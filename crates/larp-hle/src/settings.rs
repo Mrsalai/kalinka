@@ -470,6 +470,49 @@ fn ours_status(def: &Setting) -> String {
     }
 }
 
+/// Startup settings read by the layer, outside the in-game graphics menu.
+pub const LAYER_KEYS: &[&str] = &["rsg_account"];
+
+/// The last value of a layer key, preserving explicit off and default values.
+pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
+    let text = read_settings(settings).ok()??;
+    layer_value_in(&text, key)
+}
+
+fn layer_value_in(text: &str, key: &str) -> Option<String> {
+    let file = file::File::parse(text);
+    file.entries()
+        .filter(|entry| entry.key == key)
+        .last()
+        .map(|entry| entry.value.to_owned())
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+
+    #[test]
+    fn layer_values_trim_comments_in_any_section() {
+        let text = "[picture]\nrsg_account = on ; enabled\n";
+        assert_eq!(layer_value_in(text, "rsg_account").as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn last_layer_value_wins_and_missing_key_is_none() {
+        let text = "[layer]\nrsg_account = on\nrsg_account = off\n";
+        assert_eq!(layer_value_in(text, "rsg_account").as_deref(), Some("off"));
+        assert_eq!(layer_value_in("[layer]\n", "rsg_account"), None);
+    }
+
+    #[test]
+    fn layer_keys_are_optional_and_not_graphics_options() {
+        for key in LAYER_KEYS {
+            assert!(SETTINGS.iter().all(|setting| setting.key != *key));
+            assert_eq!(layer_value_in(&file::default_text(), key).as_deref(), None);
+        }
+    }
+}
+
 fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.contains('\0') => Err(std::io::Error::new(
@@ -612,6 +655,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         );
     }
     for e in file.entries() {
+        if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",

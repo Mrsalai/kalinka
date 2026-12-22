@@ -1473,6 +1473,8 @@ export default {
   "Turn on HDR10 above to adjust this.": "調整するには、上の「HDR10」をオンにしてください。",
   "{0} nits": "{0} ニト",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "オフになっています。ゲームにはページング ファイルが必要で、OS エラー 1455 でクラッシュする可能性が高くなります。",
+  "Enable the Rockstar Account Linking Reward.": "Rockstarアカウント連携特典を有効にします。",
+  "Rockstar Account Reward": "Rockstarアカウント特典",
   "Ultimate Edition": "アルティメット エディション",
   "Ultra": "ウルトラ",
   "Ultra Performance": "ウルトラパフォーマンス",

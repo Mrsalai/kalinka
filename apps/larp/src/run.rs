@@ -274,6 +274,15 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
+    let rsg_account = larp_hle::modules::xstore::rsg_account_enabled();
+    println!(
+        "reward         RSG Account: {}",
+        if rsg_account {
+            "local reward enabled (rsg_account)"
+        } else {
+            "original title behavior (rsg_account is off)"
+        }
+    );
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -353,6 +362,11 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // SAFETY: the verified image is mapped and no title thread has started.
+    // An unavailable reward never stops the title.
+    if let Err(error) = unsafe { crate::rsg_account::install(&hash, image.base(), rsg_account) } {
+        tracing::warn!("RSG Account: {error:#}");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

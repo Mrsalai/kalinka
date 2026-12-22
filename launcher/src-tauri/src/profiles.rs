@@ -143,6 +143,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "mfgUnlocker",
         "ultimateEdition",
         "viceCityPack",
+        "rsgAccount",
         "gameLanguage",
         "disableNativeMods",
         "autoMinimize",
