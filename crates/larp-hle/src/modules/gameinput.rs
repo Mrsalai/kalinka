@@ -397,6 +397,123 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The achievements page (`crate::achievements`): its key, F4 by default,
+/// and the pad's own button (Xbox, PS) show or hide it; a reveal key, when
+/// one is set, shows the hidden achievements. While it shows it takes the
+/// input, as the F10 menu does: the d-pad, the left stick and the arrows
+/// choose a card, the shoulders, triggers and Page Up / Down a list's
+/// height, A and Enter show the hidden ones, the shoulders and Tab the
+/// filters, Y the search's on-screen keyboard (X erases there), B and
+/// Escape clear the search or hide it (what is typed goes to the search as
+/// `WM_CHAR`); the title gets a pad at rest and no keys (and the mouse is
+/// the page's), until what was held is let go.
+fn achievements_input(
+    pad: PadState,
+    mut keys: Vec<KeyState>,
+    back: crate::settings::BackPads,
+    chord: bool,
+) -> (Option<PadState>, Vec<KeyState>) {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::achievements as page;
+    static HELD: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    static DRAIN: AtomicBool = AtomicBool::new(false);
+    // Backspace is the search's (`WM_CHAR`), and so is a space once
+    // something is typed.
+    const KEYS: [(u8, u32); 9] = [
+        (0x26, page::NAV_UP),
+        (0x28, page::NAV_DOWN),
+        (0x21, page::NAV_PAGE_UP),
+        (0x22, page::NAV_PAGE_DOWN),
+        (0x0D, page::NAV_CONFIRM),
+        (0x20, page::NAV_CONFIRM),
+        (0x1B, page::NAV_BACK),
+        (0x09, page::NAV_FILTER),
+        (0x72, page::NAV_SORT),
+    ];
+    const BUTTONS: [(u32, u32); 13] = [
+        (UP, page::NAV_UP),
+        (DOWN, page::NAV_DOWN),
+        (LEFT, page::NAV_LEFT),
+        (RIGHT, page::NAV_RIGHT),
+        (LEFT_SHOULDER, page::NAV_FILTER_BACK),
+        (RIGHT_SHOULDER, page::NAV_FILTER),
+        (A, page::NAV_CONFIRM),
+        (B, page::NAV_BACK),
+        (X, page::NAV_ERASE),
+        (Y, page::NAV_SEARCH),
+        (LEFT_STICK, page::NAV_CAPS),
+        (MENU, page::NAV_MENU),
+        (RIGHT_STICK, page::NAV_SORT),
+    ];
+    let page_key = page::page_key();
+    let reveal_key = page::reveal_key();
+    let down = [
+        page_key.is_some_and(|key| keys.iter().any(|k| k.virtual_key == key)),
+        page::pad_button_down(),
+        reveal_key.is_some_and(|key| keys.iter().any(|k| k.virtual_key == key)),
+    ];
+    let pressed: Vec<bool> = down
+        .iter()
+        .zip(&HELD)
+        .map(|(&down, held)| held.swap(down, Ordering::Relaxed) != down && down)
+        .collect();
+    // Use overlay::menu_shown() instead of f10_open() because setting
+    // mnk::MENU_OPEN while the achievements board is open must not look like
+    // F10 is open on the next poll.
+    let menu_shown = larp_gpu::overlay::menu_shown();
+    if !menu_shown {
+        if pressed[0] || pressed[1] {
+            page::page_key_pressed();
+        } else if pressed[2] && !reveal_key.is_some_and(|key| (0x30..=0x5A).contains(&key)) {
+            // A letter or digit types into the page's search instead.
+            page::reveal_key_pressed();
+        }
+    }
+    keys.retain(|k| Some(k.virtual_key) != page_key && Some(k.virtual_key) != reveal_key);
+    if page::board_open() && !menu_shown {
+        let searching = page::board_searching();
+        let mut held = KEYS
+            .iter()
+            .filter(|(vk, _)| !(searching && *vk == 0x20))
+            .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+            .fold(0, |all, (_, action)| all | action);
+        if held != 0 {
+            note_input(LastInput::KeyboardMouse);
+        }
+        held |= BUTTONS
+            .iter()
+            .filter(|(bit, _)| pad.buttons & bit != 0)
+            .fold(0, |all, (_, action)| all | action);
+        for (on, action) in [
+            (pad.left_y > 0.5, page::NAV_UP),
+            (pad.left_y < -0.5, page::NAV_DOWN),
+            (pad.left_x < -0.5, page::NAV_LEFT),
+            (pad.left_x > 0.5, page::NAV_RIGHT),
+            (pad.left_trigger > 0.5, page::NAV_PAGE_UP),
+            (pad.right_trigger > 0.5, page::NAV_PAGE_DOWN),
+        ] {
+            if on {
+                held |= action;
+            }
+        }
+        page::board_input(held);
+        mnk::MENU_OPEN.store(true, Ordering::Release);
+        larp_gpu::framewarp::set_menu_locked(true);
+        DRAIN.store(true, Ordering::Release);
+        return (None, Vec::new());
+    }
+    if DRAIN.load(Ordering::Acquire) {
+        if pad.pressed() || !keys.is_empty() {
+            mnk::MENU_OPEN.store(false, Ordering::Release);
+            larp_gpu::framewarp::set_menu_locked(true);
+            return (None, Vec::new());
+        }
+        DRAIN.store(false, Ordering::Release);
+    }
+    menu_input(pad, keys, back, chord)
+}
+
 /// The performance advisor's key (`larp_gpu::overlay::advisor::hotkey`):
 /// a press dismisses the alert shown for the rest of the session, or with
 /// `perf_alerts = always` hides and shows the limiter bar. F11, because F8
@@ -415,7 +532,7 @@ fn hotkeys_and_menu(
     back: crate::settings::BackPads,
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>) {
-    let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
+    let (pad, keys) = achievements_input(pad, perf_key(keys), back, chord);
     (pad, alert_key(keys))
 }
 
@@ -2810,6 +2927,38 @@ mod host {
         }
     }
 
+    /// The guide button's bit in `XInputGetStateEx`'s state.
+    const GUIDE: u16 = 0x0400;
+
+    type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+
+    /// `XInputGetStateEx` (`xinput1_4.dll`'s ordinal 100): `XInputGetState`
+    /// with the guide button as well; `None` where the system has none.
+    fn get_state_ex() -> Option<GetState> {
+        static FOUND: std::sync::OnceLock<Option<GetState>> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
+            // SAFETY: the system's own DLL (from System32 only, never the
+            // search path) and an export by ordinal, whose signature is
+            // XInputGetState's.
+            unsafe {
+                let module = LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return None;
+                }
+                GetProcAddress(module, 100 as *const u8)
+                    .map(|f| std::mem::transmute::<_, GetState>(f))
+            }
+        })
+    }
+
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
         (XINPUT_GAMEPAD_BACK, VIEW),
@@ -2875,12 +3024,28 @@ mod host {
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
             // SAFETY: room for the state.
-            let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            // The guide button is read (and kept from the title) only when
+            // it shows the achievements page.
+            let guide = crate::achievements::guide_wanted();
+            let failed = unsafe {
+                match get_state_ex().filter(|_| guide) {
+                    Some(get) => get(slot as u32, &mut state),
+                    None => XInputGetState(slot as u32, &mut state),
+                }
+            } != 0;
             stats::get_state(asked.elapsed(), !failed);
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
                 return None;
+            }
+            // The guide button, which the title is not given, shows the
+            // achievements page.
+            if guide {
+                if state.Gamepad.wButtons & GUIDE != 0 {
+                    crate::achievements::pad_button_held();
+                }
+                state.Gamepad.wButtons &= !GUIDE;
             }
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)

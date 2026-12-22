@@ -578,10 +578,39 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
+/// The title's own icon movies, as [`own_movie`] keeps them.
+static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
+
+/// The icon movie in the title's own look (`None`) or as redrawn in `look`,
+/// once the title has loaded it and it could be drawn in that look.
+#[must_use]
+pub fn icon_movie(look: Option<Style>) -> Option<&'static [u8]> {
+    match look {
+        None => OWN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .copied(),
+        Some(style) => kept()
+            .drawn
+            .iter()
+            .find(|drawn| drawn.style == style)
+            .map(|drawn| drawn.redrawn),
+    }
+}
+
+/// The picture of icon `number` (the number of its class) in `look`, as
+/// [`icon_movie`] has it; for drawing prompts outside the title's UI.
+#[must_use]
+pub fn icon_picture(look: Option<Style>, number: u32) -> Option<gfx::Picture> {
+    let mut class = ICON_CLASS.to_vec();
+    class.extend(number.to_string().bytes());
+    gfx::Movie::parse(icon_movie(look)?)?.picture(&class)
+}
+
 /// The title's own icon movie, kept for as long as it runs: once for each
 /// distinct movie.
 fn own_movie(original: &[u8]) -> &'static [u8] {
-    static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
     let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
         return movie;

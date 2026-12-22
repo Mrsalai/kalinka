@@ -886,6 +886,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn redrawn_icons_read_back_as_pictures() {
+        let redrawn = playstation(&title_like(), &square).unwrap();
+        let movie = Movie::parse(&redrawn).unwrap();
+        for number in [30, 31, 34, 36, 10] {
+            let class = format!("platform_xbsx.input_icons.Main_Button_{number}");
+            let picture = movie.picture(class.as_bytes()).unwrap();
+            assert!(!picture.layers.is_empty(), "icon {number}");
+            let [left, top, right, bottom] = picture.bounds().unwrap();
+            // Within the cell, but for the shoulders' tags, which reach past it.
+            assert!(left > -640.0 && top > -640.0 && right < 1920.0 && bottom < 1920.0);
+        }
+        // The cross is in the letters' colour.
+        let cross = movie
+            .picture(b"platform_xbsx.input_icons.Main_Button_30")
+            .unwrap();
+        assert!(
+            cross
+                .layers
+                .iter()
+                .any(|layer| layer.paint == gfx::Paint::Solid(LETTERS))
+        );
+    }
+
+    #[test]
     fn every_redrawn_icon_changes_and_the_sticks_directions_keep_theirs() {
         let original = title_like();
 

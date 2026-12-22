@@ -126,6 +126,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// A file of the achievements' (`crate::achievements`): beside the
+    /// settings.
+    pub fn achievements_file(&self, name: &str) -> PathBuf {
+        self.storage.with_file_name(name)
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)

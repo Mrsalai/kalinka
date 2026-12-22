@@ -18,16 +18,44 @@ pub(super) enum Place {
     Corner,
     Top,
     Alert,
+    /// The middle, under the menu: a painted page (the achievements).
+    Board,
+    /// A painted notice in a corner or the middle of an edge (an
+    /// achievement unlocked).
+    Toast,
 }
 
 // Notices avoid the panels recorded before them. F10 has the advisor's
 // information already and must stay above the non-interactive F9 panel.
+#[cfg(test)]
 pub(super) const PLACES: [Place; 4] = [Place::Corner, Place::Top, Place::Alert, Place::Middle];
+
+/// The order panels are drawn in: the painted page first, under everything;
+/// the painted notice over the HUD and notices; the menu last.
+pub(super) const DRAW_ORDER: [Place; 6] = [
+    Place::Board,
+    Place::Corner,
+    Place::Top,
+    Place::Alert,
+    Place::Toast,
+    Place::Middle,
+];
+
+/// Where a painted picture goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaintedAt {
+    /// Centred on the output.
+    Middle,
+    /// The notice's place (`anchor`, see [`set_toast_anchor`]), moved
+    /// `slide` away from it as it slides in or out.
+    Toast { slide: u32, anchor: u8 },
+}
 
 enum Scene {
     Settings(SettingsView),
     Perf(PerfView),
     Notice(Notice),
+    Painted(super::Painter, PaintedAt),
 }
 
 struct Slot {
@@ -50,7 +78,7 @@ struct Drawn {
     panel: Option<Arc<Prepared>>,
 }
 
-static SLOTS: [Mutex<Option<Slot>>; 4] = [const { Mutex::new(None) }; 4];
+static SLOTS: [Mutex<Option<Slot>>; 6] = [const { Mutex::new(None) }; 6];
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 
 impl Place {
@@ -97,7 +125,9 @@ impl Place {
         let slot = guard.as_mut()?;
         let room = if matches!(self, Self::Top | Self::Alert) { room } else { Room::default() };
         if let Some(job) = slot.request(output, room) {
-            if matches!(self, Self::Middle | Self::Corner) && let Some(worker) = worker() {
+            if matches!(self, Self::Middle | Self::Corner | Self::Board)
+                && let Some(worker) = worker()
+            {
                 // A full channel already guarantees a scan of both slots.
                 let _ = worker.try_send(());
             } else {
@@ -174,10 +204,22 @@ impl Job {
     /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
         let size = self.output.size;
+        if let Scene::Painted(painter, at) = &*self.scene {
+            let Some(image) = painter(size.0, size.1) else {
+                return Ok(None);
+            };
+            let Some((picture, fit)) = painted(image, size, *at) else {
+                return Ok(None);
+            };
+            return copy::prepare(host, &self.pool, self.output, &picture, fit)
+                .map(Some)
+                .ok_or(());
+        }
         let fit = match &*self.scene {
             Scene::Settings(_) => fit::settings(size, self.output.percent),
             Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
             Scene::Notice(view) => fit::notice(size, self.room, view),
+            Scene::Painted(..) => unreachable!(),
         };
         let Some(fit) = fit else { return Ok(None) };
         static THEME: OnceLock<Theme> = OnceLock::new();
@@ -187,6 +229,7 @@ impl Job {
             Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
             Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
+            Scene::Painted(..) => unreachable!(),
         };
         copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
     }
@@ -208,7 +251,7 @@ fn worker() -> Option<&'static SyncSender<()>> {
 
 fn draw_panels(requests: Receiver<()>) {
     while requests.recv().is_ok() {
-        for place in [Place::Middle, Place::Corner] {
+        for place in [Place::Middle, Place::Corner, Place::Board] {
             let job = place.slot().as_ref().and_then(|s| s.pending.clone());
             let Some(job) = job else { continue };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -315,12 +358,136 @@ pub(crate) fn hide_alert() {
     Place::Alert.hide();
 }
 
+/// `image` as an uploadable picture at its place on an output `size`, cut
+/// to what of it is inside the output (a notice sliding in); `None` when
+/// none of it is, or the image is malformed. A pixel the mask leaves out is
+/// fully transparent.
+fn painted(
+    image: super::Image,
+    (width, height): (u32, u32),
+    at: PaintedAt,
+) -> Option<(larp_overlay::Picture, fit::Fit)> {
+    let (w, h) = (image.width, image.height);
+    let count = (w as usize).checked_mul(h as usize)?;
+    if w == 0
+        || h == 0
+        || image.pixels.len() != count
+        || image.mask.as_ref().is_some_and(|m| m.len() != count)
+    {
+        return None;
+    }
+    let (iw, ih, ow, oh) = (
+        i64::from(w),
+        i64::from(h),
+        i64::from(width),
+        i64::from(height),
+    );
+    let (x, y) = match at {
+        PaintedAt::Middle => ((ow - iw) / 2, (oh - ih) / 2),
+        PaintedAt::Toast { slide, anchor } => {
+            let inset = i64::from((28 * height).div_ceil(1080));
+            let (right, middle) = (ow - iw - inset, (ow - iw) / 2);
+            let (top, bottom) = (inset, oh - ih - inset);
+            let slide = i64::from(slide.min(1120));
+            // In the middle it slides from above or below, by its height.
+            let off = ((ih + inset) * slide + 1119) / 1120;
+            match anchor {
+                1 => (middle, top - off),
+                2 => (middle, bottom + off),
+                3 => (right + slide, bottom),
+                _ => (right + slide, top),
+            }
+        }
+    };
+    let (x0, y0) = ((-x).max(0), (-y).max(0));
+    let (x1, y1) = (iw.min(ow - x), ih.min(oh - y));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let mut pixels = Vec::with_capacity(cw as usize * ch as usize);
+    let mut alpha = Vec::with_capacity(pixels.capacity());
+    for row in y0..y1 {
+        for col in x0..x1 {
+            let i = (row * iw + col) as usize;
+            let on = image.mask.as_ref().is_none_or(|m| m[i]);
+            pixels.push(if on { image.pixels[i] } else { [0; 3] });
+            alpha.push(if on { 255 } else { 0 });
+        }
+    }
+    let fit = fit::Fit {
+        x: (x + x0) as u32,
+        y: (y + y0) as u32,
+        scale: 1.0,
+        most: 1.0,
+    };
+    Some((
+        larp_overlay::Picture {
+            width: cw,
+            height: ch,
+            pixels,
+            alpha,
+            corner: 0,
+        },
+        fit,
+    ))
+}
+
+static TOAST_SLIDE: AtomicU32 = AtomicU32::new(0);
+static TOAST_ANCHOR: AtomicU32 = AtomicU32::new(0);
+
+fn toast_at() -> PaintedAt {
+    PaintedAt::Toast {
+        slide: TOAST_SLIDE.load(Ordering::Relaxed),
+        anchor: TOAST_ANCHOR.load(Ordering::Relaxed) as u8,
+    }
+}
+
+/// Shows the notice `painter` paints from the next present on, in place of
+/// the one shown.
+pub fn show_toast_painted(painter: super::Painter) {
+    Place::Toast.show(Scene::Painted(painter, toast_at()));
+}
+
+/// Shows no notice from the next present on.
+pub fn hide_toast() {
+    Place::Toast.hide();
+}
+
+/// Moves the notice `pixels` away from its place (0: in place).
+pub fn slide_toast(pixels: u32) {
+    if TOAST_SLIDE.swap(pixels, Ordering::Relaxed) == pixels {
+        return;
+    }
+    let painter = match Place::Toast.slot().as_ref().map(|s| &*s.scene) {
+        Some(Scene::Painted(painter, _)) => painter.clone(),
+        _ => return,
+    };
+    show_toast_painted(painter);
+}
+
+/// Where notices are shown: 0 the top right corner, 1 the middle of the
+/// top, 2 the middle of the bottom, 3 the bottom right corner.
+pub fn set_toast_anchor(anchor: u8) {
+    TOAST_ANCHOR.store(u32::from(anchor.min(3)), Ordering::Relaxed);
+}
+
+/// Shows the page `painter` paints in the middle, under the menu.
+pub fn show_board_painted(painter: super::Painter) {
+    Place::Board.show(Scene::Painted(painter, PaintedAt::Middle));
+}
+
+/// Shows no page in the middle's own place from the next present on.
+pub fn hide_board() {
+    Place::Board.hide();
+}
+
 /// The progress card is at the top of the picture.
 pub(crate) fn top_shown() -> bool {
     SHOWN.load(Ordering::Acquire) & (1 << Place::Top as u32) != 0
 }
 
-pub(crate) fn menu_shown() -> bool {
+pub fn menu_shown() -> bool {
     SHOWN.load(Ordering::Acquire) & (1 << Place::Middle as u32) != 0
 }
 

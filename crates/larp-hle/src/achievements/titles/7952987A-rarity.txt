@@ -1,0 +1,59 @@
+# VODKA's built-in share of players for each of GTA VI's achievements (title 7952987A), in percent:
+# the mean of the public Xbox figures (TrueAchievements: gamers / 426,380 tracked) and PS5 figures (PSNProfiles),
+# both read on 18.12.2026, rounded to 0.01. One per line: <number> <percent>  # <name>: Xbox, PS5.
+# The user's own achievements-rarity.txt beside the settings replaces any of them.
+1 99.52%  # Just Like Paradise: Xbox 99.99%, PS5 99.06%
+2 84.34%  # Paradise Lost: Xbox 86.48%, PS5 82.21%
+3 72.69%  # T**s Ass Drug Money: Xbox 76.75%, PS5 68.62%
+4 35.43%  # Vice City, Baby!: Xbox 38.95%, PS5 31.91%
+5 18.75%  # Top Of The World, Ma: Xbox 19.81%, PS5 17.68%
+6 16.60%  # You Gotta Know When to Get Off: Xbox 17.28%, PS5 15.91%
+7 79.89%  # Trust: Xbox 82.90%, PS5 76.87%
+8 35.59%  # Break the Bank: Xbox 39.13%, PS5 32.05%
+9 24.24%  # Family Matters: Xbox 26.33%, PS5 22.16%
+10 21.37%  # DWNFALL: Xbox 22.82%, PS5 19.91%
+11 21.06%  # Hi-Jacked: Xbox 22.48%, PS5 19.64%
+12 18.23%  # Snow Storm: Xbox 19.25%, PS5 17.20%
+13 0.63%  # A Long Road: Xbox 0.23%, PS5 1.02%
+14 1.07%  # Cunning Stunts: Xbox 0.52%, PS5 1.63%
+15 4.97%  # Master of None: Xbox 3.18%, PS5 6.75%
+16 5.65%  # The Shootist: Xbox 3.15%, PS5 8.14%
+17 2.94%  # Top Fun: Xbox 1.38%, PS5 4.49%
+18 6.50%  # Earn Cash, Not Kudos: Xbox 4.80%, PS5 8.20%
+19 49.67%  # Baited My Tackle: Xbox 43.34%, PS5 56.01%
+20 11.32%  # Stick Fiddler: Xbox 6.16%, PS5 16.49%
+21 33.49%  # Road to Rehabilitation: Xbox 34.62%, PS5 32.36%
+22 26.35%  # This Was No Boat Accident: Xbox 24.59%, PS5 28.11%
+23 27.14%  # The Lone Rider: Xbox 27.94%, PS5 26.34%
+24 5.97%  # Strangers & Freaks: Xbox 5.13%, PS5 6.82%
+25 12.92%  # Supply & Demand: Xbox 12.65%, PS5 13.19%
+26 22.19%  # Spin On This!: Xbox 23.03%, PS5 21.34%
+27 6.74%  # Positive Mental Attitude: Xbox 4.76%, PS5 8.72%
+28 7.78%  # Fair Game: Xbox 6.19%, PS5 9.37%
+29 1.91%  # Don't Touch My Deck: Xbox 0.97%, PS5 2.85%
+30 1.78%  # You WAiNKer!: Xbox 0.89%, PS5 2.67%
+31 1.10%  # One Last Thing: Xbox 0.59%, PS5 1.61%
+32 41.21%  # Hot Together: Xbox 44.76%, PS5 37.67%
+33 11.67%  # Retail Therapy: Xbox 8.04%, PS5 15.31%
+34 71.75%  # Whip It Good: Xbox 75.02%, PS5 68.47%
+35 8.35%  # Gunslinger: Xbox 6.04%, PS5 10.66%
+36 8.60%  # Catch Me If You Can: Xbox 6.18%, PS5 11.01%
+37 6.34%  # Challenging Tank: Xbox 4.04%, PS5 8.63%
+38 18.93%  # Sneakthief: Xbox 17.32%, PS5 20.53%
+39 6.88%  # Maximum Withdrawal: Xbox 6.38%, PS5 7.37%
+40 11.87%  # A Classic Blitz Play: Xbox 11.08%, PS5 12.66%
+41 5.70%  # The Goodtime State: Xbox 4.56%, PS5 6.85%
+42 15.31%  # Pest Control: Xbox 15.19%, PS5 15.42%
+43 9.94%  # In The Beginning…: Xbox 6.67%, PS5 13.22%
+44 21.78%  # Capital Offense: Xbox 21.42%, PS5 22.13%
+45 51.02%  # Let’s Go Bowling: Xbox 50.89%, PS5 51.15%
+46 29.48%  # Personal Best: Xbox 29.72%, PS5 29.23%
+47 9.65%  # Actions Speak Louder: Xbox 11.32%, PS5 7.99%
+48 9.70%  # Bad Luck, I Guess: Xbox 7.49%, PS5 11.92%
+49 35.91%  # The Truth Is Out There: Xbox 36.50%, PS5 35.33%
+50 6.82%  # Ten Pin: Xbox 3.58%, PS5 10.05%
+51 26.03%  # Dime on the Dollar: Xbox 29.26%, PS5 22.80%
+52 46.73%  # Treat Yo Self: Xbox 56.65%, PS5 36.80%
+53 25.41%  # Little Boxes: Xbox 25.20%, PS5 25.62%
+54 23.69%  # On the Spot: Xbox 26.51%, PS5 20.87%
+55 0.61%  # Vice Got a Price!: Xbox 0.22%, PS5 1.00%

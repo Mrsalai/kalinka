@@ -838,7 +838,7 @@ impl FlightControls {
     }
 }
 
-fn key(name: &str) -> Option<u8> {
+pub(crate) fn key(name: &str) -> Option<u8> {
     let name = name.trim().to_ascii_uppercase();
     if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
         return Some(name.as_bytes()[0]);
@@ -3237,6 +3237,10 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
 
 /// The message handler shared by the title's window and our own.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // The achievements page, while it shows, has the mouse.
+    if let Some(r) = crate::achievements::window_message(hwnd, message, wparam, lparam) {
+        return Some(r);
+    }
     if message == WM_MENU_CURSOR && wparam == hwnd as usize {
         sync_menu_cursor(hwnd);
         return Some(0);

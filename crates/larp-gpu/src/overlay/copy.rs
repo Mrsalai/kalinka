@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{PanelPosition, blend};
 use super::fit::{Fit, Room};
-use super::places::{Job, Place, PLACES};
+use super::places::{DRAW_ORDER, Job, Place};
+#[cfg(test)]
+use super::places::PLACES;
 use crate::host::{Host, transition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +248,7 @@ pub(crate) fn record(
     } else {
         None
     };
-    for place in PLACES {
+    for place in DRAW_ORDER {
         if menu && matches!(place, Place::Top | Place::Alert) {
             continue;
         }
@@ -272,7 +274,7 @@ pub(crate) fn record(
             Place::Corner => room.reserve(output.position, panel.fit, f.Width, f.Height),
             Place::Top => room.top_bottom = panel.fit.y + f.Height,
             Place::Middle => batch.menu = Some(job),
-            Place::Alert => {}
+            Place::Alert | Place::Board | Place::Toast => {}
         }
         batch.panels.push((panel, first));
     }
@@ -314,6 +316,7 @@ mod tests {
             assert!(!hud(compact, 75).intersects(&large));
         }
         assert_eq!(PLACES.last(), Some(&Place::Middle));
+        assert_eq!(super::DRAW_ORDER.last(), Some(&Place::Middle));
     }
 
     #[test]
