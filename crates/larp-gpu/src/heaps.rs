@@ -760,6 +760,23 @@ fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
     }
 }
 
+/// Effective idle timeout before releasing a 100%-empty `DEFAULT` card spare
+/// heap (`64–128 MiB`). Normal gameplay (`!recent_transition`) matches
+/// [`card_spare_idle_ms`] identically; immediately after a `>300m` camera cut
+/// or blocking scene load with `< 1 GiB` headroom under `target`, shortens the
+/// grace period to [`OVER_BUDGET_IDLE_MS`].
+fn card_spare_idle_ms_with(
+    f: crate::cardmem::Figures,
+    tight: bool,
+    recent_transition: bool,
+) -> Option<u64> {
+    const TIGHT_HEADROOM: u64 = 1 << 30;
+    if recent_transition && f.budget != 0 && f.target().saturating_sub(f.used) < TIGHT_HEADROOM {
+        return Some(OVER_BUDGET_IDLE_MS);
+    }
+    card_spare_idle_ms(f, tight)
+}
+
 // Adapted from hodenbaer's VODKA #1541. A pool that cannot grow may
 // still be able to serve the next allocation from its spare.
 fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
@@ -771,8 +788,14 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
+    let Some(idle_ms) = card_spare_idle_ms_with(
+        f,
+        crate::cardmem::tight_budget(),
+        crate::cutscene::recent_camera_cut(now),
+    ) else {
+        return;
+    };
     let released = CARD_KINDS.map(|kind| {
         let mut pool = pool(kind);
         let growth = pool.growth;
@@ -1007,6 +1030,24 @@ mod tests {
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+    }
+
+    #[test]
+    fn card_spare_trim_preserves_normal_gameplay_and_accelerates_on_tight_transitions() {
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let f12 = Figures { budget: 11 * GIB, system: 11 * GIB, used: 0 };
+        let f16 = Figures { budget: 15 * GIB, system: 15 * GIB, used: 0 };
+
+        // Normal gameplay (!recent_transition) matches `card_spare_idle_ms` identically.
+        assert_eq!(card_spare_idle_ms_with(Figures { used: f12.target(), ..f12 }, false, false), None);
+        assert_eq!(card_spare_idle_ms_with(Figures { used: f12.target(), ..f12 }, true, false), Some(SPARE_IDLE_MS));
+        assert_eq!(card_spare_idle_ms_with(Figures { used: f12.budget + 1, ..f12 }, false, false), Some(OVER_BUDGET_IDLE_MS));
+        // Roomy GPU (>= 1 GiB headroom) keeps spare even after a transition.
+        assert_eq!(card_spare_idle_ms_with(Figures { used: 8 * GIB, ..f16 }, false, true), None);
+        // Tight headroom (< 1 GiB under target) + recent transition trims fast.
+        assert_eq!(card_spare_idle_ms_with(Figures { used: f12.target() - (512 << 20), ..f12 }, false, true), Some(OVER_BUDGET_IDLE_MS));
+        assert_eq!(card_spare_idle_ms_with(Figures { used: f12.target(), ..f12 }, false, true), Some(OVER_BUDGET_IDLE_MS));
     }
 
     #[test]

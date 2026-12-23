@@ -2667,6 +2667,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// Last observed `>300m` camera-cut epoch (`crate::cutscene::camera_cut_epoch`).
+    last_camera_cut_epoch: u64,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2796,7 +2798,24 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let now_ms = crate::host::now_ms();
+        let cut_epoch = crate::cutscene::camera_cut_epoch();
+        // Gate the one-shot flush on `recent_camera_cut(now_ms)` so a cut that
+        // happened while `self.kept` was empty never triggers a delayed flush
+        // minutes later during normal gameplay.
+        let camera_cut =
+            cut_epoch != self.last_camera_cut_epoch && crate::cutscene::recent_camera_cut(now_ms);
+        self.last_camera_cut_epoch = cut_epoch;
+        let prestream_or_cut = crate::cutscene::active_or_recent_cut(now_ms);
+        let pressure = crate::cardmem::pressure_level();
+        self.limit = kept_limit_for(
+            f.target(),
+            f.used,
+            pressure,
+            kept_cap(),
+            prestream_or_cut,
+            camera_cut,
+        );
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2864,6 +2883,77 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// Free VRAM headroom under `target` below which cutscene/camera-cut kept
+/// texture trimming activates (1 GiB). When plenty of VRAM is free, kept
+/// textures remain cached so back-and-forth cutscene cuts get instant cache
+/// hits with zero texture pop-in.
+const CUTSCENE_TRIM_HEADROOM: u64 = 1 << 30;
+
+/// Effective kept-texture ceiling, aligned with the console's Cutscene Prestream
+/// and `>300m` camera-cut eviction while avoiding pop-in on cards with ample VRAM:
+/// - Explicit `LARP_KEPT_MIPS_MB` (`cap`) always takes precedence.
+/// - When VRAM has `>= 1 GiB` free under `target` and `pressure == 0`, keeps
+///   normal [`kept_limit`] (at most halving on a `>300m` cut) so back-and-forth
+///   cuts never re-stream textures unnecessarily.
+/// - When VRAM is tight (`pressure >= 1` or `< 1 GiB` free under `target`):
+///   - On a `>300m` camera cut (`camera_cut`), flushes dead prior-location kept
+///     textures immediately (`0`).
+///   - During active cutscene Prestream or a recent shot switch (`prestream_or_shot`),
+///     tightens to `(target / 48).clamp(64 MiB, 128 MiB)`.
+/// - Normal gameplay is identical to [`kept_limit`].
+fn kept_limit_for(
+    target: u64,
+    used: u64,
+    pressure: u32,
+    cap: Option<u64>,
+    prestream_or_shot: bool,
+    camera_cut: bool,
+) -> u64 {
+    if let Some(c) = cap {
+        return c;
+    }
+    let normal = kept_limit(target, None);
+    let tight = pressure >= 1 || target.saturating_sub(used) < CUTSCENE_TRIM_HEADROOM;
+    if !tight {
+        return if camera_cut { normal / 2 } else { normal };
+    }
+    if camera_cut {
+        return 0;
+    }
+    if prestream_or_shot {
+        return (target / 48).clamp(64 << 20, 128 << 20);
+    }
+    normal
+}
+
+#[test]
+fn kept_limit_tightens_during_cutscenes_and_flushes_on_camera_cut() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let target_16g = 14 * GIB;
+    let target_8g = 7 * GIB;
+    let roomy_16g = 9 * GIB; // 5 GiB headroom
+    let tight_16g = 13 * GIB + 512 * MIB; // 512 MiB headroom
+    let tight_8g = 6 * GIB + 512 * MIB; // 512 MiB headroom
+
+    // Normal gameplay matches `kept_limit` regardless of headroom.
+    assert_eq!(kept_limit_for(target_16g, roomy_16g, 0, None, false, false), kept_limit(target_16g, None));
+    assert_eq!(kept_limit_for(target_8g, tight_8g, 0, None, false, false), kept_limit(target_8g, None));
+    // With ample VRAM headroom (>= 1 GiB free, pressure 0): Prestream preserves full cache
+    // (zero back-and-forth pop-in), >300m cut halves rather than flushing to zero.
+    assert_eq!(kept_limit_for(target_16g, roomy_16g, 0, None, true, false), kept_limit(target_16g, None));
+    assert_eq!(kept_limit_for(target_16g, roomy_16g, 0, None, true, true), kept_limit(target_16g, None) / 2);
+    // Under tight VRAM headroom (< 1 GiB free or pressure >= 1): Prestream tightens to [64, 128] MiB,
+    // and >300m camera cut flushes dead prior-location kept textures immediately.
+    assert_eq!(kept_limit_for(target_16g, tight_16g, 0, None, true, false), 128 * MIB);
+    assert_eq!(kept_limit_for(target_16g, roomy_16g, 1, None, true, false), 128 * MIB);
+    assert_eq!(kept_limit_for(2 * GIB, 2 * GIB, 0, None, true, false), 64 * MIB);
+    assert_eq!(kept_limit_for(target_8g, tight_8g, 0, None, false, true), 0);
+    assert_eq!(kept_limit_for(target_16g, roomy_16g, 1, None, true, true), 0);
+    // Explicit `LARP_KEPT_MIPS_MB` override always wins.
+    assert_eq!(kept_limit_for(target_8g, tight_8g, 2, Some(256 * MIB), true, true), 256 * MIB);
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

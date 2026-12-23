@@ -2178,7 +2178,12 @@ fn let_go_idle_with<T>(
     if !have_windows {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(available);
+    let now = crate::host::now_ms();
+    let idle_ms = crate::host::shadow_idle_ms(
+        available,
+        crate::cutscene::prestream_active() || crate::cutscene::recent_shot_cut(now),
+        crate::cutscene::recent_camera_cut(now),
+    );
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.

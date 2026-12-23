@@ -2031,6 +2031,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+    let fov = read(desc, 0x1A4);
+    let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+    let reset = reset || crate::dlssfg::detect_upscaler_camera_cut(planes, fov, depth_inverted, reset);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
@@ -2075,9 +2079,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
         let request = feature_request(crate::console::current(), native_output, ctx.max_render, render, upscale, auto_exposure);
         let hdr = ctx.flags & FFX_HDR != 0;
-        let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
-        let fov = read(desc, 0x1A4);
-        let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
             list.keep(r);

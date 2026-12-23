@@ -75,15 +75,27 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
+/// How long a mapped chunk stands with no user before it is unmapped under
+/// normal VRAM headroom, in microseconds.
 const NORMAL_IDLE_US: u64 = 2_000_000;
+/// Shortened idle grace period under severe VRAM pressure (`level >= 3` or over
+/// budget) or during a cutscene Prestream / `>300m` camera cut transition.
 const PRESSURE_IDLE_US: u64 = 500_000;
 
-fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
-    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool, cutscene_cut: bool) -> u64 {
+    if level >= 3 || over_budget() || cutscene_cut { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
 }
 
 fn idle_timeout_us() -> u64 {
-    idle_timeout_for(crate::cardmem::pressure_level(), || {
+    const TIGHT_HEADROOM: u64 = 1 << 30;
+    let level = crate::cardmem::pressure_level();
+    if level >= 3 {
+        return PRESSURE_IDLE_US;
+    }
+    let now_ms = crate::host::now_ms();
+    let recent_cut = crate::cutscene::recent_camera_cut(now_ms);
+    let active_cut = recent_cut || crate::cutscene::active_or_recent_cut(now_ms);
+    let (over, tight) = {
         // Avoid taking the card figures lock on every calm submission.
         // Like cardmem's frame sample, expire the hint even if frames stop.
         thread_local! {
@@ -91,15 +103,20 @@ fn idle_timeout_us() -> u64 {
         }
         let frame = crate::frame::current();
         let now = crate::host::now_us();
-        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
-            return false;
+        if !active_cut && CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            (false, false)
+        } else {
+            let figs = crate::cardmem::figures();
+            let over = figs.is_some_and(|f| f.over_budget());
+            let tight = level >= 1
+                || figs.is_some_and(|f| f.target().saturating_sub(f.used) < TIGHT_HEADROOM);
+            if !over && !active_cut {
+                CALM.set(Some((frame, now + 50_000)));
+            }
+            (over, tight)
         }
-        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
-        if !over {
-            CALM.set(Some((frame, now + 50_000)));
-        }
-        over
-    })
+    };
+    idle_timeout_for(level, || over, recent_cut || (tight && active_cut))
 }
 
 /// Last idle start eligible this submission. Sample pressure only once
@@ -751,11 +768,18 @@ mod tests {
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
-        assert_eq!(idle_timeout_for(0, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(2, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(0, || true), 500_000);
-        assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
-        assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
+        assert_eq!(idle_timeout_for(0, || false, false), 2_000_000);
+        assert_eq!(idle_timeout_for(2, || false, false), 2_000_000);
+        assert_eq!(idle_timeout_for(0, || true, false), 500_000);
+        assert_eq!(idle_timeout_for(3, || unreachable!(), false), 500_000);
+        assert_eq!(idle_timeout_for(4, || unreachable!(), false), 500_000);
+    }
+
+    #[test]
+    fn sparse_idle_timeout_shortens_on_cutscene_cuts() {
+        assert_eq!(idle_timeout_for(0, || false, true), 500_000);
+        assert_eq!(idle_timeout_for(2, || false, true), 500_000);
+        assert_eq!(idle_timeout_for(3, || unreachable!(), true), 500_000);
     }
 
     #[test]
@@ -763,7 +787,7 @@ mod tests {
         let at = 100;
         assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
         assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
-        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over, false));
         assert_eq!(cutoff(500_000, false), None);
         assert_eq!(cutoff(500_000, true), Some(at));
         assert_eq!(cutoff(1_999_999, false), None);
