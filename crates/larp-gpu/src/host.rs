@@ -9236,6 +9236,11 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`] for a synchronous host operation (present, resize, pause).
+pub(crate) fn settle_for_sync() {
+    settle_now(WHY_SYNC);
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
