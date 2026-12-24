@@ -290,8 +290,18 @@ pub fn start() {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-fn spare_cores(allowed: u64, fast: u64) -> u64 {
+
+/// The processors for background work: the allowed ones outside the fastest
+/// class. Of three classes (Core Ultra: P-cores, E-cores and the SoC tile's
+/// LP E-cores without L3 cache), the lowest is left out while the middle one
+/// has enough processors by itself. `cores` is every processor of the host:
+/// if the process may not use the lowest class at all, leaving it out changes
+/// nothing.
+fn spare_cores(cores: &[(u8, u64)], allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
+    let lowest = cores.iter().map(|core| core.0).min();
+    let middle = cores.iter().filter(|core| Some(core.0) == lowest).fold(slow, |rest, core| rest & !core.1);
+    let slow = if middle.count_ones() >= 4 { middle } else { slow };
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
@@ -429,7 +439,7 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(spare_cores(&cores, allowed as u64, fast), Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
@@ -1334,10 +1344,32 @@ pub(crate) mod tests {
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
-        assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
-        assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
-        assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
-        assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+        // Two classes (6P+4E): the lowest class is the one to use.
+        let hybrid = [(1, 0x0fff), (0, 0xf000)];
+        assert_eq!(super::spare_cores(&hybrid, 0xffff, 0x0fff), 0xf000);
+        assert_eq!(super::spare_cores(&hybrid, 0x7fff, 0x0fff), 0);
+        assert_eq!(super::spare_cores(&hybrid, 0xf001, 0x0fff), 0);
+        assert_eq!(super::spare_cores(&[(0, 0xffff)], 0xffff, 0xffff), 0);
+    }
+
+    #[test]
+    fn background_work_skips_the_lowest_of_three_core_classes() {
+        // Core Ultra 9 185H: P-cores 0-1 and 10-19, E-cores 2-9, LP E-cores 20-21.
+        const P: u64 = 0x0f_fc03;
+        const E: u64 = 0x00_03fc;
+        const LP: u64 = 0x30_0000;
+        let mut cores = vec![(2, 0x3)];
+        cores.extend((10..20).step_by(2).map(|cpu| (2, 0x3 << cpu)));
+        cores.extend((2..10).map(|cpu| (1, 1 << cpu)));
+        cores.extend((20..22).map(|cpu| (0, 1 << cpu)));
+        let spare = |allowed| super::spare_cores(&cores, allowed, P);
+        assert_eq!(spare(P | E | LP), E);
+        assert_eq!(spare(P | E), E);
+        // Four E-cores left to the process still suffice without the LP ones.
+        assert_eq!(spare(P | 0x3c | LP), 0x3c);
+        // With fewer, the LP ones keep the background work off the P-cores.
+        assert_eq!(spare(P | 0x0c | LP), 0x0c | LP);
+        assert_eq!(spare(P | LP), 0);
     }
 
     #[test]
