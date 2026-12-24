@@ -1256,3 +1256,137 @@ fn blocks_rebuild_from_the_dictionary_and_from_history() {
         }
     }
 }
+
+/// Benchmark, not a test. The shipped decoder (`fast-bcpack`) beside the
+    /// frozen reference on the same streams, alone on one core:
+    /// `taskset -c 3 cargo test --release --lib -p larp-formats -- --ignored
+    /// --nocapture --test-threads=1 bcpack_shipped_throughput`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_shipped_throughput() {
+        let reference = Tables::builtin().unwrap();
+        let shipped = crate::bcpack::Tables::builtin().unwrap();
+        fn median_mbs(out_mb: f64, trials: usize, mut f: impl FnMut()) -> f64 {
+            let mut vals = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let t0 = std::time::Instant::now();
+                f();
+                vals.push(out_mb / t0.elapsed().as_secs_f64());
+            }
+            vals.sort_by(f64::total_cmp);
+            vals[trials / 2]
+        }
+        for &(mode_name, realistic) in &[
+            ("Real-shaped compressible (median of 7 trials, 1 core, 8-16 MiB per trial)", true),
+            ("High-entropy stress (median of 7 trials, 1 core, 8-16 MiB per trial)", false),
+        ] {
+            println!("\n=== {mode_name} ===");
+            println!("{:<4} | {:>14} | {:>14} | {:>7}", "Fmt", "reference/s", "shipped/s", "speedup");
+            for &bc in &[1u8, 3, 4, 5, 6, 7] {
+                let (block_sz, _, _) = bc_params(bc);
+                let blocks = 32768;
+                let (src, _) = if realistic {
+                    build_stream(&reference, bc, blocks, 0xABCD_0000 + u64::from(bc), 4096, true)
+                } else {
+                    build_stream(&reference, bc, blocks, 0x1234_5678 + u64::from(bc), 2048, false)
+                };
+                let iters = 32usize;
+                let out_mb = (blocks * block_sz * iters) as f64 / (1024.0 * 1024.0);
+                let mut a = vec![0u8; blocks * block_sz];
+                let mut b = vec![0u8; blocks * block_sz];
+                decode(bc, &src, &mut a, &reference).unwrap();
+                crate::bcpack::decode(bc, &src, &mut b, &shipped).unwrap();
+                assert_eq!(a, b, "BC{bc}: the shipped decoder differs from the reference");
+                let mut dst = vec![0u8; blocks * block_sz];
+                let reference_mbs = median_mbs(out_mb, 7, || {
+                    for _ in 0..iters {
+                        decode(bc, &src, &mut dst, &reference).unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                });
+                let shipped_mbs = median_mbs(out_mb, 7, || {
+                    for _ in 0..iters {
+                        crate::bcpack::decode(bc, &src, &mut dst, &shipped).unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                });
+                println!(
+                    "BC{bc:<2} | {reference_mbs:>8.1} MB/s | {shipped_mbs:>8.1} MB/s | {:>6.2}x",
+                    shipped_mbs / reference_mbs
+                );
+            }
+        }
+    }
+
+    /// Benchmark, not a test. The shipped decoder split into its two stages:
+    /// the entropy-coded lanes (`Mode::decode_symbols`) and the block rebuild
+    /// that follows, taken as the difference from the whole decode:
+    /// `taskset -c 3 cargo test --release --lib -p larp-formats -- --ignored
+    /// --nocapture --test-threads=1 bcpack_shipped_stages`
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_shipped_stages() {
+        use fast_bcpack::format::Mode;
+        let shipped = crate::bcpack::Tables::builtin().unwrap();
+        let reference = Tables::builtin().unwrap();
+        let modes: [(u8, Mode); 6] = [
+            (1, Mode::Bc1),
+            (3, Mode::Bc3),
+            (4, Mode::Bc4),
+            (5, Mode::Bc5),
+            (6, Mode::Bc6h),
+            (7, Mode::Bc7),
+        ];
+        fn median_secs(trials: usize, mut f: impl FnMut()) -> f64 {
+            let mut vals = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let t0 = std::time::Instant::now();
+                f();
+                vals.push(t0.elapsed().as_secs_f64());
+            }
+            vals.sort_by(f64::total_cmp);
+            vals[trials / 2]
+        }
+        for &(mode_name, realistic) in &[("Real-shaped compressible", true), ("High-entropy stress", false)] {
+            println!("\n=== {mode_name}: shipped decoder, median of 7 trials, 1 core, 8-16 MiB per trial ===");
+            println!(
+                "{:<4} | {:>10} | {:>10} | {:>11} | {:>12} | {:>17}",
+                "Fmt", "full MB/s", "lanes MB/s", "lanes share", "rebuild share", "ceiling, lanes free"
+            );
+            for &(bc, mode) in &modes {
+                let (block_sz, _, _) = bc_params(bc);
+                let blocks = 32768;
+                let (src, _) = if realistic {
+                    build_stream(&reference, bc, blocks, 0xABCD_0000 + u64::from(bc), 4096, true)
+                } else {
+                    build_stream(&reference, bc, blocks, 0x1234_5678 + u64::from(bc), 2048, false)
+                };
+                let iters = 32usize;
+                let out_mb = (blocks * block_sz * iters) as f64 / (1024.0 * 1024.0);
+                let mut dst = vec![0u8; blocks * block_sz];
+                crate::bcpack::decode(bc, &src, &mut dst, &shipped).unwrap();
+                let whole = median_secs(7, || {
+                    for _ in 0..iters {
+                        crate::bcpack::decode(bc, &src, &mut dst, &shipped).unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                });
+                let lanes = median_secs(7, || {
+                    for _ in 0..iters {
+                        let out = mode
+                            .decode_symbols(std::hint::black_box(&src), blocks)
+                            .unwrap();
+                        std::hint::black_box(out);
+                    }
+                });
+                println!(
+                    "BC{bc:<2} | {:>7.1} MB/s | {:>7.1} MB/s | {:>10.0}% | {:>11.0}% | {:>16.2}x",
+                    out_mb / whole,
+                    out_mb / lanes,
+                    100.0 * lanes / whole,
+                    100.0 * (1.0 - lanes / whole),
+                    whole / (whole - lanes)
+                );
+            }
+        }
+    }
