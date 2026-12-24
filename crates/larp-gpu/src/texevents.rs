@@ -1632,10 +1632,36 @@ impl Late {
             // A drain-only event holds the worker's place even before its
             // read starts. The drain always reaches it before later uploads.
             let wait_for_drain = !by_drain && matches!(self.read_by, ReadBy::DrainOnly);
-            while matches!(*state, Bytes::Reading | Bytes::Cancelled)
-                || (wait_for_drain && matches!(*state, Bytes::Waiting))
-            {
-                state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            if by_drain && matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+                // The drain holds the submissions' lock: it waits for the worker
+                // in one-second beats the stall watcher sees, and says a long one.
+                let _noted = crate::stall::doing(crate::stall::Doing::TextureRead, self.address);
+                let began = std::time::Instant::now();
+                let mut said = false;
+                while matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+                    state = self
+                        .settled
+                        .wait_timeout(state, std::time::Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    if !said
+                        && matches!(*state, Bytes::Reading | Bytes::Cancelled)
+                        && began.elapsed() >= std::time::Duration::from_secs(2)
+                    {
+                        said = true;
+                        tracing::warn!(
+                            address = format_args!("{:#x}", self.address),
+                            "texture events: a drain still waits for a texture worker's read after 2 s (the driver making or \
+                             paging that texture)"
+                        );
+                    }
+                }
+            } else {
+                while matches!(*state, Bytes::Reading | Bytes::Cancelled)
+                    || (wait_for_drain && matches!(*state, Bytes::Waiting))
+                {
+                    state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
             }
             if !matches!(*state, Bytes::Waiting) {
                 return;
