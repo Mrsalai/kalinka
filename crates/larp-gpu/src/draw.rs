@@ -4846,14 +4846,12 @@ struct Picked<T = crate::shadow::Shadow> {
 }
 
 impl<T> Picked<T> {
-    fn same(&self, other: &Self) -> bool {
-        self.entry == other.entry
-            && self.watch == other.watch
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
-                _ => false,
-            }
+    fn same_copy(&self, other: &Self) -> bool {
+        match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+            _ => false,
+        }
     }
 }
 
@@ -5152,11 +5150,7 @@ impl<T> Picks<T> {
         }
     }
 
-    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
-        let was = self.slots.remove(&slot)?;
-        if let Some(entry) = was.entry {
-            self.by_entry.remove(&(entry, slot));
-        }
+    fn remove_span(&mut self, was: &Picked<T>) {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
@@ -5192,19 +5186,9 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
-            && watch.get_mut().remove(slot)
-        {
-            watch.remove();
-            self.unindex_watch(was.watch);
-        }
-        Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked<T>) {
-        if let Some(entry) = picked.entry {
-            self.by_entry.insert((entry, slot));
-        }
+    fn add_span(&mut self, picked: &Picked<T>) {
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
@@ -5231,14 +5215,6 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        match self.by_watch.entry(picked.watch) {
-            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
-            HashEntry::Vacant(watch) => {
-                watch.insert(WatchSlots::new(slot));
-                self.index_watch(picked.watch);
-            }
-        }
-        self.slots.insert(slot, picked);
     }
 
     /// A held descriptor still reads its old span. Skip the sweep check
@@ -5258,17 +5234,50 @@ impl<T> Picks<T> {
         self.update(slot, now);
     }
 
-    /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
+    /// A new backing can leave the watch and entry unchanged. Conversely,
+    /// moving a watch must not invalidate a snapshot of the same copy.
     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
-        match (self.slots.get(&slot), now.as_ref()) {
+        let (entry_changed, watch_changed, copy_changed) = match (self.slots.get(&slot), &now) {
             (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
-            _ => {}
+            (Some(was), Some(next)) => (was.entry != next.entry, was.watch != next.watch, !was.same_copy(next)),
+            _ => (true, true, true),
+        };
+        if !entry_changed && !watch_changed && !copy_changed {
+            return;
         }
-        self.take(slot);
-        if let Some(now) = now {
-            self.put(slot, now);
+
+        if let Some(was) = self.slots.remove(&slot) {
+            if entry_changed && let Some(entry) = was.entry {
+                self.by_entry.remove(&(entry, slot));
+            }
+            if copy_changed {
+                self.remove_span(&was);
+            }
+            if watch_changed
+                && let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
+                && watch.get_mut().remove(slot)
+            {
+                watch.remove();
+                self.unindex_watch(was.watch);
+            }
+        }
+        if let Some(picked) = now {
+            if entry_changed && let Some(entry) = picked.entry {
+                self.by_entry.insert((entry, slot));
+            }
+            if copy_changed {
+                self.add_span(&picked);
+            }
+            if watch_changed {
+                match self.by_watch.entry(picked.watch) {
+                    HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+                    HashEntry::Vacant(watch) => {
+                        watch.insert(WatchSlots::new(slot));
+                        self.index_watch(picked.watch);
+                    }
+                }
+            }
+            self.slots.insert(slot, picked);
         }
     }
 
@@ -17138,6 +17147,79 @@ mod picks_tests {
         assert!(picks.by_watch.is_empty());
         assert!(picks.by_bucket.is_empty());
         assert!(picks.large_watches.is_empty());
+    }
+
+    #[test]
+    fn changing_only_the_watch_or_entry_keeps_the_published_copy() {
+        let mut picks = Picks::<u32>::default();
+        let copy = Arc::new(1);
+        let view = |watch, entry| Some(Picked { copy: Some((copy.clone(), 100, 200)), watch, entry });
+        picks.update(7, view((100, 200), Some(3)));
+        let original = picks.published_spans();
+        picks.update(7, view((100, 200), Some(4)));
+        assert!(Arc::ptr_eq(&original, &picks.published_spans()));
+        assert_eq!(picks.by_entry.iter().copied().collect::<Vec<_>>(), [(4, 7)]);
+
+        picks.update(7, view((80, 256), Some(4)));
+        assert!(Arc::ptr_eq(&original, &picks.published_spans()));
+        assert!(!picks.by_watch.contains_key(&(100, 200)));
+        let mut slots = Vec::new();
+        picks.slots_meeting(&[(90, 91)], &mut slots);
+        assert_eq!(slots, [7]);
+        picks.update(7, None);
+        assert!(picks.published_spans().is_empty());
+        assert!(picks.by_watch.is_empty() && picks.by_entry.is_empty() && picks.by_bucket.is_empty());
+    }
+
+    #[test]
+    fn replacing_a_backing_keeps_shared_watch_membership_and_updates_spans() {
+        let mut picks = Picks::<u32>::default();
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let view = |copy| Some(Picked { copy, watch: (80, 256), entry: Some(3) });
+        for slot in 0..10 {
+            picks.update(slot, view(Some((a.clone(), 100, 200))));
+        }
+        let original = picks.published_spans();
+        // Derive expectations from the requested update. Recomputing from
+        // slots alone cannot detect an update that was skipped entirely.
+        for copy in [Some((b.clone(), 100, 200)), None, Some((a.clone(), 110, 190))] {
+            picks.update(2, view(copy.clone()));
+            let actual = &picks.slots[&2].copy;
+            assert_eq!(actual, &copy);
+            if let Some((backing, from, to)) = &copy {
+                assert!(Arc::ptr_eq(&actual.as_ref().unwrap().0, backing));
+                let span = &picks.spans[&(Arc::as_ptr(backing) as usize)];
+                assert_eq!(span.from[from], 1);
+                assert_eq!(span.to[to], 1);
+            }
+            let shared = &picks.spans[&(Arc::as_ptr(&a) as usize)];
+            assert_eq!(shared.from[&100], 9);
+            assert_eq!(shared.to[&200], 9);
+            let mut expected = vec![(1, 100, 200)];
+            if copy.as_ref().is_some_and(|(s, _, _)| Arc::ptr_eq(s, &b)) {
+                expected.push((2, 100, 200));
+            }
+            assert_eq!(snap_sorted(&mut picks), expected);
+            let mut slots = Vec::new();
+            picks.slots_meeting(&[(90, 91)], &mut slots);
+            assert_eq!(slots, (0..10).collect::<Vec<_>>());
+            assert_eq!(picks.by_entry.len(), 10);
+            assert!(picks.by_entry.contains(&(3, 2)));
+            assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+            assert_eq!(picks.views as usize, picks.slots.values().filter(|v| v.copy.is_some()).count());
+        }
+        // Expand just this slot's watch, keeping the backing and entry.
+        picks.update(2, Some(Picked { copy: Some((a, 110, 190)), watch: (32, 256), entry: Some(3) }));
+        let mut moved = Vec::new();
+        picks.slots_meeting(&[(40, 41)], &mut moved);
+        assert_eq!(moved, [2]);
+        let mut remaining = Vec::new();
+        picks.by_watch[&(80, 256)].append_to(&mut remaining);
+        assert_eq!(remaining, [0, 1, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(picks.by_entry.contains(&(3, 2)));
+        assert_eq!(original.len(), 1);
+        assert_eq!(*original[0].0, 1);
     }
 
     #[test]
