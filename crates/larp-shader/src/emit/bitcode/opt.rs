@@ -11656,6 +11656,7 @@ impl Module {
                 repl[id] = Some(arg);
                 any_repl = true;
             } else if short == "createHandleFromHeap"
+                && !self.keep_non_uniform
                 && !keep_nu[id]
                 && let Some(&idx) = args.get(1)
                 && let Some(&nu) = args.get(3)
@@ -18247,6 +18248,21 @@ mod pr3145_tests {
 
     #[test]
     fn wave_uniform_tracks_srv_loads_and_uniform_phis_and_rejects_divergent_phis() {
+        let (uniform, divergent) = heap_marks_after_cleanup(false);
+        assert_eq!(uniform, Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
+        assert_eq!(divergent, Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    /// `set_keep_non_uniform` (the decal and RDNA 2 lighting programs): the clean-up keeps
+    /// the mark even on an index it proves the same in every lane.
+    #[test]
+    fn kept_non_uniform_marks_survive_a_uniform_index() {
+        assert_eq!(heap_marks_after_cleanup(true), (Some(true), Some(true)));
+    }
+
+    /// The `nonUniformIndex` marks the clean-up leaves on a heap handle whose index is
+    /// wave-uniform and on one whose index joins a divergent branch.
+    fn heap_marks_after_cleanup(keep: bool) -> (Option<bool>, Option<bool>) {
         let Kit {
             mut m,
             b: entry,
@@ -18318,6 +18334,7 @@ mod pr3145_tests {
         let _w = m.call(d_join, writes, vec![use_u0, use_d0]);
         m.terminate(d_join, Term::Ret);
 
+        m.set_keep_non_uniform(keep);
         m.optimise(ALL);
 
         let heap_nu_flag = |b_idx: usize| -> Option<bool> {
@@ -18332,8 +18349,7 @@ mod pr3145_tests {
                 None
             })
         };
-        assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
-        assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+        (heap_nu_flag(u_join), heap_nu_flag(d_join))
     }
 
     #[test]
