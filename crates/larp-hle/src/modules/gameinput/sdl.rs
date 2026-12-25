@@ -170,6 +170,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -303,6 +304,10 @@ impl Source for Sdl {
         let shared = self.shared.clone();
         Box::new(move |slot, request| lock(&shared.rumble)[slot] = Some(request))
     }
+
+    fn supports_trigger_rumble(&self) -> bool {
+        true
+    }
 }
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
@@ -383,6 +388,8 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    /// Set once SDL reports this pad does not support impulse trigger rumble.
+    trigger_rumble_unsupported: bool,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -546,6 +553,7 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                trigger_rumble_unsupported: false,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -599,21 +607,25 @@ impl Thread<'_> {
             let held = pad
                 .rumble
                 .filter(|(request, sent)| {
-                    request.speeds() == (0, 0) || sent.elapsed() >= RUMBLE_RESEND
+                    (request.speeds() == (0, 0)
+                        && (pad.trigger_rumble_unsupported || request.trigger_speeds() == (0, 0)))
+                        || sent.elapsed() >= RUMBLE_RESEND
                 })
                 .map(|(request, _)| request);
             let Some(request) = asked[slot].or(held) else {
                 continue;
             };
             let speeds @ (low, high) = request.speeds();
-            let stop = speeds == (0, 0);
+            let trigger_speeds @ (left_trigger, right_trigger) = request.trigger_speeds();
+            let main_stop = speeds == (0, 0);
+            let trigger_stop = trigger_speeds == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
                     pad.gamepad,
                     low,
                     high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
+                    if main_stop { 0 } else { RUMBLE_HOLD_MS },
                 )
             };
             if !sent && !self.rumble_refused {
@@ -624,6 +636,27 @@ impl Thread<'_> {
                     self.api.error()
                 );
             }
+            if !pad.trigger_rumble_unsupported {
+                // SAFETY: an open gamepad.
+                let trig_sent = unsafe {
+                    (self.api.rumble_gamepad_triggers)(
+                        pad.gamepad,
+                        left_trigger,
+                        right_trigger,
+                        if trigger_stop { 0 } else { RUMBLE_HOLD_MS },
+                    )
+                };
+                if !trig_sent {
+                    pad.trigger_rumble_unsupported = true;
+                    tracing::debug!(
+                        slot,
+                        name = %pad.name,
+                        "host pads: SDL pad does not support impulse trigger rumble: {}",
+                        self.api.error()
+                    );
+                }
+            }
+            let stop = main_stop && (trigger_stop || pad.trigger_rumble_unsupported);
             pad.rumble = (!stop).then(|| (request, Instant::now()));
         }
     }

@@ -963,6 +963,24 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+/// Translates Xbox Impulse Trigger rumble (`left_trigger`, `right_trigger`)
+/// into DualShock 4's two body motors, since DS4 has no physical trigger
+/// actuators: +55% of `max(LT, RT)` onto the crisp right (high-frequency)
+/// motor and +20% onto the heavy left (low-frequency) motor, saturating at
+/// `u16::MAX`.
+fn blend_ds4_triggers(
+    (low, high): (u16, u16),
+    (left_trigger, right_trigger): (u16, u16),
+) -> (u16, u16) {
+    let peak = u32::from(left_trigger.max(right_trigger));
+    if peak == 0 {
+        return (low, high);
+    }
+    let add_high = ((peak * 55) / 100) as u16;
+    let add_low = ((peak * 20) / 100) as u16;
+    (low.saturating_add(add_low), high.saturating_add(add_high))
+}
+
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -1767,7 +1785,12 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted = request.speeds();
+            let wanted = match kind {
+                Sony::DualShock4 => {
+                    super::blend_ds4_triggers(request.speeds(), request.trigger_speeds())
+                }
+                Sony::DualSense => request.speeds(),
+            };
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
@@ -2459,6 +2482,17 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ds4_blends_impulse_triggers_into_body_motors_and_clamps() {
+        assert_eq!(blend_ds4_triggers((1000, 2000), (0, 0)), (1000, 2000));
+        assert_eq!(blend_ds4_triggers((0, 0), (10_000, 4_000)), (2_000, 5_500));
+        assert_eq!(blend_ds4_triggers((0, 0), (0, u16::MAX)), (13_107, 36_044));
+        assert_eq!(
+            blend_ds4_triggers((60_000, 50_000), (u16::MAX, u16::MAX)),
+            (u16::MAX, u16::MAX)
+        );
     }
 
     #[test]
