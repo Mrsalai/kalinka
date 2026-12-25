@@ -1130,6 +1130,23 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// A card wait runs on past the title watchdog's 30 s, on purpose
+/// (`crate::host` `cardwait`: the card driver's reset and its dump are
+/// waited for): the watchdog is fed meanwhile, or it ends the process first.
+/// The card waits that feed it now.
+static HANG_FEED: AtomicU64 = AtomicU64::new(0);
+
+/// Feeds the title's watchdog while a card wait outlasts it on purpose
+/// (`on`), and stops when that wait ends (`!on`).
+pub(crate) fn feed_during_hang(on: bool) {
+    if on {
+        HANG_FEED.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("title's watchdog: fed while a card wait runs on past it");
+    } else {
+        HANG_FEED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -1408,7 +1425,8 @@ fn feeder() {
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || WARMING_CACHE.load(Ordering::Relaxed)
-                        || feeds_always())
+                        || feeds_always()
+                        || HANG_FEED.load(Ordering::Relaxed) != 0)
                 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned

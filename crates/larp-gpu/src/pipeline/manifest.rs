@@ -200,6 +200,20 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
+    // The card memory ledger (`crate::ledger`) only counts and logs.
+    "LARP_VRAM_LEDGER",
+    // Residency priority of undrawn title textures (`crate::resource`
+    // `idle_low`): where memory sits, not what a pipeline is.
+    "LARP_RESIDENCY_IDLE_LOW",
+    "LARP_RESIDENCY_EVICT",
+    "LARP_EVICT_CENSUS",
+    "LARP_RESIDENCY_EVICT_WRITABLE",
+    "LARP_RESIDENCY_BRING_BACK_QUEUED",
+    "LARP_RR_MENU_PLAIN",
     "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
@@ -1236,6 +1250,42 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-manifest-{label}-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir)?;
         Ok(dir)
+    }
+
+    /// Switching the placed render targets (#3285) on or off keeps the warm
+    /// manifest: where a render target's memory comes from names no blob.
+    #[test]
+    fn placed_render_target_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_COMMITTED_RT_PLACED_TEST", value))),
+                base,
+                "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
+            );
+        }
+    }
+
+    /// The card memory ledger only counts and logs: switching it keeps the
+    /// warm manifest.
+    #[test]
+    fn vram_ledger_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(with(Some(("LARP_VRAM_LEDGER", value))), base, "LARP_VRAM_LEDGER={value} changed the identity");
+        }
     }
 
     #[test]

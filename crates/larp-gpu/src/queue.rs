@@ -1282,6 +1282,13 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
+            // Presented planes are read by the present's own submission,
+            // which does not wait for the paging queue: one evicted for
+            // going unused (a HUD left blank) is made resident first.
+            texture.note_drawn_now();
+            for plane in &over {
+                plane.note_drawn_now();
+            }
             let reflex = crate::reflex::present_prepare();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_finish(reflex);

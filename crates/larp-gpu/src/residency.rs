@@ -24,6 +24,8 @@ struct Pending {
     fence: ID3D12Fence,
     value: u64,
     waited: Vec<usize>,
+    /// When it was enqueued.
+    at: std::time::Instant,
 }
 
 struct Paging {
@@ -85,7 +87,17 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
 /// paging queue. `false` where that was refused: the caller lets it go and
 /// creates it resident, as before.
 pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
-    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+    enqueue_in(device, resource, None)
+}
+
+/// [`enqueue`] for a resource placed in a heap of its own (`heap`): the
+/// heap is what is made resident; the queues wait for it by the resource.
+pub(crate) fn enqueue_in(device: &ID3D12Device, resource: &ID3D12Resource, heap: Option<&ID3D12Heap>) -> bool {
+    let pageable = match heap {
+        Some(h) => h.cast::<ID3D12Pageable>(),
+        None => resource.cast::<ID3D12Pageable>(),
+    };
+    let Ok(pageable) = pageable else {
         return false;
     };
     let Some(Some(paging_device)) = DEVICE.get() else {
@@ -125,11 +137,52 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         fence: f.fence,
         value,
         waited: Vec::new(),
+        at: std::time::Instant::now(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
     TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Logs the paging waits not yet done: how many, the oldest's age, and with
+/// `each` every one (the fence's value against the one wanted, the queues
+/// told to wait, the texture's size). Never waits for the lock: it is
+/// called by a card wait that ran past its bound.
+pub(crate) fn log_pending(why: &str, each: bool) {
+    let Ok(p) = PAGING.try_lock() else {
+        tracing::info!(why, "residency: paging waits not read (their lock is held)");
+        return;
+    };
+    let oldest_ms = p.pending.iter().map(|e| e.at.elapsed().as_millis() as u64).max().unwrap_or(0);
+    let c = async_counts();
+    tracing::info!(
+        why,
+        pending = p.pending.len(),
+        oldest_ms,
+        enqueued = c[0],
+        refused = c[1],
+        cpu_waits = c[2],
+        queue_waits = c[3],
+        "residency: paging waits not yet done"
+    );
+    if each {
+        for e in p.pending.iter().take(32) {
+            // SAFETY: plain queries of live objects.
+            let (done, desc) = unsafe { (e.fence.GetCompletedValue(), e.resource.GetDesc()) };
+            tracing::info!(
+                why,
+                age_ms = e.at.elapsed().as_millis() as u64,
+                completed = done,
+                wanted = e.value,
+                queues_waiting = e.waited.len(),
+                width = desc.Width,
+                height = desc.Height,
+                format = desc.Format.0,
+                "residency: a paging wait not yet done"
+            );
+        }
+    }
 }
 
 /// Takes the entries whose fence came out of the table, their fences back

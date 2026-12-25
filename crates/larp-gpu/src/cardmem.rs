@@ -218,9 +218,43 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
     card.filter(|f| f.budget != 0)
 }
 
-/// The system's local-memory budget as limited by the launch setting.
+/// The system's local-memory budget, with the swap chain's buffers given
+/// back ([`present_shared`]), as limited by the launch setting.
 pub(crate) fn effective_budget(system: u64) -> u64 {
-    capped_budget(system, ASKED.load(Relaxed))
+    capped_budget(with_present(system, present_shared()), ASKED.load(Relaxed))
+}
+
+/// Bytes of the swap chain's buffers, set where it is made or resized
+/// (`host` `note_present_bytes`).
+static PRESENT_SHARED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_present_shared(bytes: u64) {
+    PRESENT_SHARED.store(bytes, Relaxed);
+}
+
+/// The swap chain's buffers, which the system counts twice against this
+/// process's budget: once as the process's own memory, once more in the
+/// compositor's (dwm), which opens every buffer of a flip-model swap chain
+/// to show it. Measured (vramtrace budget report, 4K HDR, DLSS 4x frame
+/// generation): the system's budget is the card's pool less every other
+/// process's use, to the MB across 12,835 budget changes, and dwm's use
+/// rose in steps of exactly one buffer pair as it opened the swap chain's
+/// buffers, while the buffers exist once on the card (13.4 GB in use,
+/// 2.9 GB free, at a budget showing 1.2 GB of room). `LARP_PRESENT_BUDGET=0`
+/// leaves the system's figure as it is.
+pub(crate) fn present_shared() -> u64 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_BUDGET").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "card memory: the swap chain's buffers, counted to the compositor too, given back to the budget (LARP_PRESENT_BUDGET)");
+        on
+    });
+    if on { PRESENT_SHARED.load(Relaxed) } else { 0 }
+}
+
+/// `system` with `present` bytes given back; no budget (0) stays none.
+fn with_present(system: u64, present: u64) -> u64 {
+    if system == 0 { 0 } else { system.saturating_add(present) }
 }
 
 fn capped_budget(system: u64, asked: u64) -> u64 {
@@ -646,8 +680,24 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compacted_from_mb = mb(rt.compacted_from),
         compacted_to_mb = mb(rt.compacted_to),
         compactions_abandoned = rt.compactions_abandoned,
+        // Title textures put at LOW residency priority for going undrawn,
+        // and raised again at a draw (`crate::resource::residency_tick`).
+        idle_lowered = crate::resource::priority_counts()[0],
+        idle_raised = crate::resource::priority_counts()[1],
+        // Title textures evicted while the card was short of room, made
+        // resident again at a use, off the card now, refused.
+        evicted = crate::resource::evict_counts()[0],
+        evicted_back = crate::resource::evict_counts()[1],
+        evicted_mb = mb(crate::resource::evict_counts()[2]),
+        evicted_back_failed = crate::resource::evict_counts()[3],
+        // Chosen, and kept because a descriptor came to show them; and
+        // the idle bytes left on the card because a descriptor shows them.
+        evict_kept_shown = crate::resource::evict_shown(),
+        evict_shown_idle_mb = mb(crate::resource::evict_shown_bytes()),
         "card memory summary"
     );
+    crate::resource::log_evict_census();
+    crate::ledger::log();
     // LARP_LOG_STREAM_PRESSURE=1 adds placement counters to the regular
     // pressure diagnostics without changing the pressure policy.
     #[cfg(feature = "diagnostics")]
@@ -936,6 +986,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_budget_gives_back_the_swap_chain_buffers_the_compositor_also_counts() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(with_present(13_000 * MB, 383 * MB), 13_383 * MB);
+        assert_eq!(with_present(13_000 * MB, 0), 13_000 * MB);
+        // No figures from the system: still no budget, no pressure signal.
+        assert_eq!(with_present(0, 383 * MB), 0);
+        // The launch's own limit still holds over the given-back figure.
+        assert_eq!(capped_budget(with_present(13_000 * MB, 383 * MB), 13_200 * MB), 13_200 * MB);
+    }
 
     #[test]
     fn pool_free_space_preserves_all_five_indices_and_saturates() {

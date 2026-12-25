@@ -35,6 +35,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod directslab;
 pub mod heapfeed;
@@ -94,6 +95,7 @@ mod halves;
 mod host;
 mod indirect;
 pub mod list;
+mod ledger;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

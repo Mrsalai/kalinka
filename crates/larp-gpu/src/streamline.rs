@@ -324,6 +324,9 @@ struct Api {
     reflex_set_options: unsafe extern "C" fn(*const ReflexOptions) -> i32,
     reflex_sleep: unsafe extern "C" fn(Token) -> i32,
     pcl_set_marker: unsafe extern "C" fn(u32, Token) -> i32,
+    /// `slGetNativeInterface` (`sl_core_api.h`): the object behind a proxy,
+    /// with a reference of the caller's (`sl.cpp` AddRefs what it returns).
+    get_native_interface: Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>,
 }
 
 // SAFETY: function pointers into a library loaded for the whole run.
@@ -777,6 +780,9 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         // signature from the SDK's `sl_dlss_g.h`, `sl_reflex.h` and `sl_pcl.h`.
         let api = unsafe {
             Api {
+                get_native_interface: export(c"slGetNativeInterface")
+                    .ok()
+                    .map(|f| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(f)),
                 upgrade_interface,
                 new_frame_token,
                 set_constants,
@@ -972,6 +978,24 @@ pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> 
         return None;
     }
     Some(upgraded)
+}
+
+/// The swap chain behind Streamline's proxy: the one DLSS frame generation
+/// made with DXGI, whose buffers the compositor holds (measured: 6, where
+/// the layer asks for [`buffers`]). `None` without Streamline or for an
+/// object that is no proxy.
+pub(crate) fn native_swap_chain(proxy: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3> {
+    let get = api()?.get_native_interface?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a live swap chain and an out pointer; Streamline adds a
+    // reference to what it returns (or to the object itself, no proxy).
+    let result = unsafe { get(windows::core::Interface::as_raw(proxy), &mut raw) };
+    if result != 0 || raw.is_null() {
+        return None;
+    }
+    // SAFETY: an IUnknown of a swap chain with the reference added for us.
+    let native = unsafe { windows::core::IUnknown::from_raw(raw) };
+    windows::core::Interface::cast::<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>(&native).ok()
 }
 
 fn token(api: &Api, frame: u64) -> Option<Token> {

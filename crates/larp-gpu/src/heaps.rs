@@ -1420,6 +1420,22 @@ fn fixed_kind_with(kind: Kind, pool: crate::hostmem::Pool, len: u64, geometry_ch
 
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
+/// For the card memory ledger (`crate::ledger`): of each card kind's heaps,
+/// the count, their bytes and the free bytes in them.
+pub(crate) struct KindBytes {
+    pub(crate) card: [u64; 3],
+    pub(crate) fixed: [u64; 3],
+    pub(crate) geometry: [u64; 3],
+}
+
+pub(crate) fn kind_bytes() -> KindBytes {
+    let of = |kind: Kind| {
+        let pool = pool(kind);
+        pool.heaps.iter().flatten().fold([0u64; 3], |[n, size, free], h| [n + 1, size + h.size, free + h.free_bytes])
+    };
+    KindBytes { card: of(Kind::Card), fixed: of(Kind::CardTilesFixed), geometry: of(Kind::CardGeometryTiles) }
+}
+
 pub(crate) fn counts() -> [u64; 5] {
     let heaps = POOLS.iter().map(|p| {
         p.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64

@@ -49,8 +49,16 @@ impl SizeCache {
         self.entries.push(bound);
     }
 
-    fn reset(&mut self, keep_frame: Option<u64>) {
-        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    /// On a camera cut (`cut`) keeps only the newest binding, this frame's:
+    /// the dispatch's reset arrives after it, whatever frame numbers were
+    /// stamped then and now (the present count moves between the G-buffer
+    /// pass and the dispatch, so matching on it dropped every binding and
+    /// each cut fell back to Super Resolution). Returns that binding's
+    /// frame. Before a target rebuild, forgets every address.
+    fn reset(&mut self, cut: bool) -> Option<u64> {
+        let newest = cut.then(|| self.entries.iter().map(|b| b.frame).max()).flatten();
+        self.entries.retain(|bound| Some(bound.frame) == newest);
+        newest
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
@@ -64,8 +72,8 @@ impl SizeCache {
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
-pub(super) fn reset(keep_frame: Option<u64>) {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+pub(super) fn reset(cut: bool) -> Option<u64> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(cut)
 }
 
 pub(crate) fn latest() -> Option<Bound> {
@@ -410,11 +418,24 @@ mod tests {
         let aux = [1280, 720];
         cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
         cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
-        cache.reset(Some(13));
+        cache.reset(true);
         assert!(cache.latest_for(main).is_none());
         assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
-        cache.reset(None);
+        cache.reset(false);
         assert!(cache.latest().is_none());
+    }
+
+    #[test]
+    fn a_cut_keeps_this_frames_binding_whatever_frame_the_dispatch_stamps() {
+        // Measured: 126 cuts, 126 "G-buffer not yet seen" fallbacks. The pass
+        // was stamped frame 12; the cut's dispatch came at a later count.
+        let mut cache = SizeCache::default();
+        let main = [2560, 1440];
+        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
+        assert_eq!(cache.reset(true), Some(12));
+        assert_eq!(cache.latest_for(main).unwrap().frame, 12);
+        assert_eq!(cache.reset(false), None);
+        assert!(cache.latest_for(main).is_none());
     }
 
     #[test]

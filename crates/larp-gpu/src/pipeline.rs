@@ -1469,6 +1469,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Feeds the title's watchdog while a card wait outlasts it on purpose
+/// (`crate::host` `cardwait`).
+pub(crate) fn feed_during_hang(on: bool) {
+    make::feed_during_hang(on);
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

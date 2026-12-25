@@ -744,7 +744,7 @@ mod twin_tests {
     fn depth_plane_is_absent_until_first_request_and_then_shared() {
         for (format, split) in [(55, false), (40, false), (118, true), (45, true)] {
             let desc = depth(format);
-            let (texture, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
+            let (texture, ..) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
             let twin = twin_texture(&desc, &texture).unwrap();
             assert_eq!(twin.has_plane(), split);
             assert!(twin.plane_if_made().is_none());
@@ -1342,6 +1342,49 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// When a list last drew it (a [`crate::host::moment`]; its making
+    /// until then), for the card memory ledger (`crate::ledger`).
+    drawn: std::sync::atomic::AtomicU64,
+    /// The ledger counted its title object's release
+    /// (`crate::ledger::released`); its end is counted too.
+    released: std::sync::atomic::AtomicBool,
+    /// A title texture made committed: a pageable of its own, whose
+    /// residency priority can be set (a placed one's is its heap's).
+    committed: bool,
+    /// Where a title texture's host copy was made ([`host_texture`]), for
+    /// the eviction census ([`evict_census`]).
+    made_in: MadeIn,
+    /// The heap of one placed in a heap of its own ([`MadeIn::OwnHeap`]):
+    /// what is evicted and made resident for it ([`evict_sweep`]).
+    heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+    /// At `D3D12_RESIDENCY_PRIORITY_LOW` for having gone undrawn
+    /// ([`residency_tick`]); back to normal at its next draw.
+    low: std::sync::atomic::AtomicBool,
+    /// Evicted from the card for having gone undrawn while the card was
+    /// short of room ([`evict_sweep`]); made resident again at its next use
+    /// ([`HostTexture::note_drawn`]), before any list that uses it runs.
+    evicted: std::sync::atomic::AtomicBool,
+    /// A list has noted a use of it ([`HostTexture::note_drawn`]). Only such
+    /// a texture is evicted ([`trusted`]): one whose every use goes by a
+    /// path that does not note it would look unused for ever, and stays.
+    noted: std::sync::atomic::AtomicBool,
+    /// Making it resident again failed once ([`bring_back`]): never evicted
+    /// again.
+    pinned: std::sync::atomic::AtomicBool,
+}
+
+/// Where a host texture was made ([`host_texture`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MadeIn {
+    /// Not by [`host_texture`] for a title's object, or placed in a heap
+    /// that stays (`crate::texheap`).
+    Other,
+    /// Placed in the alias pool's heap (`crate::poolheap`).
+    Pooled,
+    /// Placed in a heap of its own (`crate::placedrt`).
+    OwnHeap,
+    /// Committed: a pageable of its own.
+    Committed,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1479,6 +1522,9 @@ struct Hosted {
     /// view owns any synthetic targets it aliases until its own release.
     /// A target cannot itself be such a view (fills), so there is no cycle.
     placed_aliases: OnceLock<Mutex<Vec<Arc<Placed>>>>,
+    /// For a placed texture with the ledger on: the order it was made in
+    /// (`crate::ledger::next_placed_seq`); 0 otherwise.
+    placed_seq: std::sync::atomic::AtomicU64,
     /// Its contents come from the title's events (`crate::texevents`). Its
     /// host copy is filled whole from title memory when it is made (the
     /// last event left the memory as it is) and again at each event (an
@@ -1891,7 +1937,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let Some((texture, casts, made_in, own_heap)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1921,6 +1967,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
+    host.committed = made_in == MadeIn::Committed;
+    host.made_in = made_in;
+    host.heap = own_heap;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2221,6 +2270,70 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            drawn: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+            released: std::sync::atomic::AtomicBool::new(false),
+            committed: false,
+            made_in: MadeIn::Other,
+            heap: None,
+            low: std::sync::atomic::AtomicBool::new(false),
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            noted: std::sync::atomic::AtomicBool::new(false),
+            pinned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The ledger (`crate::ledger`): a list draws it now.
+    /// Every use a list records of it (a draw's read, a copy, a title's
+    /// barrier, an upload into it) comes here first: stamps the use, takes it
+    /// back to normal residency priority, and, if it was evicted, makes it
+    /// resident again ahead of the list that uses it ([`bring_back`]).
+    pub(crate) fn note_drawn(&self) {
+        crate::host::note_used(&self.drawn);
+        self.note_seen();
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        if self.low.load(Relaxed) && self.low.swap(false, Relaxed) {
+            RAISE.lock().unwrap_or_else(|e| e.into_inner()).push(self.texture.clone());
+        }
+        // Stamp, then look at the mark; the sweep marks, then looks at the
+        // stamp ([`evict_sweep`]): one of the two sees the other.
+        std::sync::atomic::fence(SeqCst);
+        if self.evicted.load(SeqCst) && self.evicted.swap(false, SeqCst) {
+            bring_back(&self.texture, self.heap.as_ref(), self.bytes, !bring_back_queued(), &self.pinned);
+        }
+    }
+
+    /// [`HostTexture::note_drawn`] for a use whose submission does not wait
+    /// at the paging gate (`crate::residency::execute`), the present's: an
+    /// evicted texture is made resident before this returns.
+    pub(crate) fn note_drawn_now(&self) {
+        crate::host::note_used(&self.drawn);
+        self.note_seen();
+        use std::sync::atomic::Ordering::SeqCst;
+        std::sync::atomic::fence(SeqCst);
+        if self.evicted.load(SeqCst) && self.evicted.swap(false, SeqCst) {
+            bring_back(&self.texture, self.heap.as_ref(), self.bytes, true, &self.pinned);
+        }
+    }
+
+    /// A view of it is about to be written to a slot shaders may read
+    /// (`crate::descriptor::host`): stamps it and, if evicted, makes it
+    /// resident before this returns. The sweep marks, then looks at the stamp
+    /// and at who holds the texture ([`unshown`]); this stamps, then looks at
+    /// the mark: either the sweep keeps it or this brings it back.
+    pub(crate) fn note_viewed(&self) {
+        crate::host::note_used(&self.drawn);
+        use std::sync::atomic::Ordering::SeqCst;
+        std::sync::atomic::fence(SeqCst);
+        if self.evicted.load(SeqCst) && self.evicted.swap(false, SeqCst) {
+            bring_back(&self.texture, self.heap.as_ref(), self.bytes, true, &self.pinned);
+        }
+    }
+
+    /// A list noted a use of it ([`HostTexture::noted`]).
+    fn note_seen(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.noted.load(Relaxed) {
+            self.noted.store(true, Relaxed);
         }
     }
 
@@ -2352,6 +2465,12 @@ impl Drop for HostTexture {
         }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.evicted.load(Relaxed) {
+            sub_evicted_bytes(self.bytes);
+        }
+        if self.released.load(Relaxed) {
+            crate::ledger::destroyed(self.bytes);
+        }
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);
@@ -2396,6 +2515,856 @@ fn shape_of(
 pub(crate) fn placed_textures() -> u64 {
     let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.values().map(|entries| entries.len() as u64).sum()
+}
+
+/// For the card memory ledger (`crate::ledger`): the placed textures, and
+/// the count and bytes of the host copies of the title's own texture
+/// objects alive (not placed).
+pub(crate) fn ledger_textures() -> (crate::ledger::PlacedTally, [u64; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Under the table's read lock: an unmapped placed texture leaves the
+    // table and is freed (`LARP_PLACED_UNMAP_EVICT`), so none outlives it.
+    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let placed: Vec<crate::ledger::Placed> = map
+        .iter()
+        .flat_map(|(&address, entries)| entries.values().filter_map(move |entry| Some((address, entry.get()?))))
+        .map(|(address, r)| {
+            let r = resource(r);
+            let host = r.host.made.get().map(|(h, _)| h);
+            let drawn = host.map_or(0, |h| h.drawn.load(Relaxed));
+            crate::ledger::Placed {
+                address,
+                seq: r.host.placed_seq.load(Relaxed),
+                bytes: host.map(|h| h.bytes),
+                idle60: host.is_some() && crate::host::long_ago(drawn, 60_000, 1),
+                idle300: host.is_some() && crate::host::long_ago(drawn, 300_000, 1),
+                host_written: r.host.host_written.load(Relaxed),
+                // A reference besides the resource's own (`made`).
+                held: host.is_some_and(|h| std::sync::Arc::strong_count(h) > 1),
+            }
+        })
+        .collect();
+    drop(map);
+    let tally = crate::ledger::tally(&placed);
+    // Under the table's lock: a texture leaves it before it is freed.
+    let title = {
+        let all = textures();
+        // Count, bytes, and bytes no list has drawn for 60 s and 300 s.
+        let mut sum = [0u64; 4];
+        for &t in all.iter() {
+            let r = resource(t as This);
+            if r.host.placed.load(Relaxed) {
+                continue;
+            }
+            if let Some((h, _)) = r.host.made.get() {
+                let drawn = h.drawn.load(Relaxed);
+                sum[0] += 1;
+                sum[1] += h.bytes;
+                if crate::host::long_ago(drawn, 60_000, 1) {
+                    sum[2] += h.bytes;
+                }
+                if crate::host::long_ago(drawn, 300_000, 1) {
+                    sum[3] += h.bytes;
+                }
+            }
+        }
+        sum
+    };
+    (tally, title)
+}
+
+/// Whether read-only committed title textures no list has drawn for
+/// [`IDLE_MS`] go to `D3D12_RESIDENCY_PRIORITY_LOW` (`LARP_RESIDENCY_IDLE_LOW`:
+/// unset or anything but `0` is on). Over the card's budget the system then
+/// moves those to PC memory first instead of what every frame reads (measured:
+/// 1.6 GB of title textures undrawn for a minute while the card was
+/// 0.5-0.9 GB over budget, and the GPU waited on what it moved instead).
+/// Nothing is freed or lowered in detail; a texture drawn again goes back
+/// to normal at the next title frame.
+pub(crate) fn idle_low() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_IDLE_LOW").is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, idle_s = IDLE_MS / 1000, "title textures undrawn for a while at LOW residency priority (LARP_RESIDENCY_IDLE_LOW)");
+        on
+    })
+}
+
+/// How long a title texture goes undrawn before it is lowered.
+const IDLE_MS: u64 = 60_000;
+/// How often the title's textures are looked over for that.
+const SWEEP_MS: u64 = 5_000;
+/// The most lowered at one look (one call on the title's frame thread).
+const MOST_PER_SWEEP: usize = 512;
+
+/// Lowered textures drawn again ([`HostTexture::note_drawn`]), raised at
+/// the next [`residency_tick`].
+static RAISE: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Textures lowered and raised so far, for the memory line.
+static PRIORITY_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn priority_counts() -> [u64; 2] {
+    PRIORITY_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether to lower a title texture now: committed, read-only, `idle`
+/// (undrawn for [`IDLE_MS`]) and not lowered yet; marked lowered if so.
+fn lower_now(committed: bool, flags: u32, low: &std::sync::atomic::AtomicBool, idle: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    committed && flags & TARGET_DEPTH_UNORDERED == 0 && idle && !low.load(Relaxed) && !low.swap(true, Relaxed)
+}
+
+fn set_priority(
+    textures: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+    priority: windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Device1, ID3D12Pageable};
+    use windows::core::Interface;
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(dev1) = host.device.cast::<ID3D12Device1>() else { return false };
+    let objects: Vec<Option<ID3D12Pageable>> = textures.iter().map(|t| t.cast::<ID3D12Pageable>().ok()).collect();
+    let priorities = vec![priority; objects.len()];
+    // SAFETY: live committed resources (each held by `textures`) and as
+    // many priorities.
+    let set = unsafe { dev1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), priorities.as_ptr()) };
+    if let Err(error) = &set {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(%error, count = objects.len(), "title textures: residency priority not set (said once)");
+        }
+    }
+    set.is_ok()
+}
+
+/// Once a title frame (`crate::frame`): textures drawn again back to
+/// normal residency priority, and every [`SWEEP_MS`] the read-only committed
+/// title textures undrawn for [`IDLE_MS`] to low ([`idle_low`]).
+pub(crate) fn residency_tick() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL};
+    if !tracks_draws() {
+        return;
+    }
+    // One tick at a time: a raise is never overtaken by an older lowering.
+    static TICK: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let Ok(mut last) = TICK.try_lock() else { return };
+    let raised = std::mem::take(&mut *RAISE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !raised.is_empty() && set_priority(&raised, D3D12_RESIDENCY_PRIORITY_NORMAL) {
+        PRIORITY_COUNTS[1].fetch_add(raised.len() as u64, Relaxed);
+    }
+    // Textures chosen for eviction go once the card has run past their
+    // choice ([`evict_ready`]): checked every frame, two fence reads.
+    if EVICT_WAITING.load(Relaxed)
+        && let Some(host) = crate::host::host()
+    {
+        evict_ready(host);
+    }
+    let now = crate::host::now_ms();
+    if now.saturating_sub(*last) < SWEEP_MS {
+        return;
+    }
+    *last = now;
+    if evict_on() && !EVICT_STOPPED.load(Relaxed) {
+        evict_sweep();
+    }
+    if !idle_low() {
+        return;
+    }
+    // Under the table's lock: a texture leaves it before it is freed. The
+    // clones hold them through the call after.
+    let lowered: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = {
+        let all = textures();
+        all.iter()
+            .filter_map(|&t| {
+                let r = resource(t as This);
+                if r.host.placed.load(Relaxed) {
+                    return None;
+                }
+                let (h, _) = r.host.made.get()?;
+                let idle = crate::host::long_ago(h.drawn.load(Relaxed), IDLE_MS, 1);
+                lower_now(h.committed, h.flags, &h.low, idle).then(|| h.texture.clone())
+            })
+            .take(MOST_PER_SWEEP)
+            .collect()
+    };
+    if !lowered.is_empty() && set_priority(&lowered, D3D12_RESIDENCY_PRIORITY_LOW) {
+        PRIORITY_COUNTS[0].fetch_add(lowered.len() as u64, Relaxed);
+    }
+}
+
+/// Whether lists stamp the title textures they use ([`HostTexture::note_drawn`]):
+/// for the idle priority, the eviction or the ledger.
+pub(crate) fn tracks_draws() -> bool {
+    idle_low() || evict_on() || crate::ledger::enabled()
+}
+
+/// Whether read-only committed title textures no list has used for
+/// [`EVICT_IDLE_MS`] are evicted, oldest use first, while the card has less
+/// than [`WANT_ROOM`] free (`LARP_RESIDENCY_EVICT`: unset or anything but `0` is
+/// on). The residency management D3D12 leaves to the application
+/// (`ID3D12Device::Evict` / `MakeResident`, as Microsoft's D3DX12Residency
+/// and the 11on12 / 9on12 layers do it): the title keeps a cache of textures
+/// it has not drawn for minutes (measured: 0.9-1.5 GB) on a card the layer's own
+/// features fill (DLSS, frame generation, presentation, ~5 GB), and DLSS 5
+/// then has no room. Nothing is lowered in detail: an evicted texture is
+/// made resident again at its next use, before the list that uses it runs
+/// (`crate::residency` `enqueue`, the queues waiting for it at submission).
+pub(crate) fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_EVICT").is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(
+            on,
+            idle_s = EVICT_IDLE_MS / 1000,
+            want_room_mb = WANT_ROOM >> 20,
+            "title textures unused for a while evicted while the card is short of room (LARP_RESIDENCY_EVICT)"
+        );
+        on
+    })
+}
+
+/// How long a title texture goes unused before it may be evicted.
+const EVICT_IDLE_MS: u64 = 120_000;
+
+
+/// LARP_RESIDENCY_BRING_BACK_QUEUED=1 brings an evicted texture back by
+/// the paging queue, the queue then waiting on its fence; by default it is
+/// made resident on the using thread before its list is submitted: a queue
+/// waiting on paging that needs room only work behind that wait frees can
+/// wait for ever (seen as a GPU hang under memory pressure).
+fn bring_back_queued() -> bool {
+    static QUEUED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *QUEUED.get_or_init(|| {
+        let queued = std::env::var("LARP_RESIDENCY_BRING_BACK_QUEUED").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(queued, "evicted title textures brought back by the paging queue (LARP_RESIDENCY_BRING_BACK_QUEUED), else at once on the using thread");
+        queued
+    })
+}
+/// The room on the card the eviction keeps: DLSS 5's measured footprint and
+/// its margin (`crate::dlss::nr` `resume_extra`, ~0.53 GB at 4K) and some.
+const WANT_ROOM: u64 = 768 << 20;
+/// The most evicted at one look ([`SWEEP_MS`]).
+const EVICT_MOST: u64 = 256 << 20;
+
+/// Textures evicted, made resident again, bytes off the card now, and
+/// makings resident refused.
+static EVICT_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn evict_counts() -> [u64; 4] {
+    EVICT_COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn sub_evicted_bytes(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = EVICT_COUNTS[2].fetch_update(Relaxed, Relaxed, |b| Some(b.saturating_sub(bytes)));
+}
+
+/// How many bytes to evict now: what [`WANT_ROOM`] lacks, at most
+/// [`EVICT_MOST`]; none with no budget known.
+fn evict_need(budget: u64, used: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    (used + WANT_ROOM).saturating_sub(budget).min(EVICT_MOST)
+}
+
+/// Sorts `candidates` (last use, bytes, texture) oldest use first and says
+/// how many of the first to evict for `need` bytes.
+fn lru_take<T>(candidates: &mut [(u64, u64, T)], need: u64) -> usize {
+    candidates.sort_unstable_by_key(|c| c.0);
+    let mut got = 0;
+    candidates
+        .iter()
+        .take_while(|c| {
+            let more = got < need;
+            got += c.1;
+            more
+        })
+        .count()
+}
+
+/// With a texture marked evicted: whether to evict it. Yes if it stayed
+/// unused; if a use came meanwhile, no when the mark is taken back
+/// (`unmark`), else yes, because that use has made it resident again and
+/// counts on this eviction (`MakeResident` and `Evict` are counted).
+fn evict_after_mark(still_idle: bool, unmark: impl FnOnce() -> bool) -> bool {
+    still_idle || !unmark()
+}
+
+/// While the card has less than [`WANT_ROOM`] free: chooses the title
+/// textures [`evictable`] and [`trusted`] unused for [`EVICT_IDLE_MS`],
+/// oldest use first, and evicts them once the card has finished every list
+/// submitted before the choice ([`evict_ready`]).
+fn evict_sweep() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(card) = crate::cardmem::fresh_figures() else { return };
+    let need = evict_need(card.budget, card.used);
+    if need == 0 {
+        return;
+    }
+    EVICT_WANTED[0].fetch_add(1, Relaxed);
+    EVICT_WANTED[1].fetch_add(need, Relaxed);
+    let Some(host) = crate::host::host() else { return };
+    // Chosen already and waiting for the card: neither chosen twice nor
+    // counted twice against what the card lacks.
+    let (waiting, waiting_bytes) = {
+        let pending = EVICT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for (b, h) in pending.iter().flat_map(|(_, batch)| batch) {
+            set.insert(std::sync::Arc::as_ptr(h) as usize);
+            bytes += b;
+        }
+        (set, bytes)
+    };
+    let need = need.saturating_sub(waiting_bytes);
+    if need > 0 {
+        // Under the table's lock: a texture leaves it before it is freed; the
+        // clones hold them after.
+        let mut shown_bytes = 0;
+        let mut candidates: Vec<(u64, u64, std::sync::Arc<HostTexture>)> = {
+            let all = textures();
+            all.iter()
+                .filter_map(|&t| {
+                    let r = resource(t as This);
+                    if r.host.placed.load(Relaxed) {
+                        return None;
+                    }
+                    let (h, _) = r.host.made.get()?;
+                    let drawn = h.drawn.load(Relaxed);
+                    (evictable(h.made_in, h.flags, h.evicted.load(Relaxed), evict_writable())
+                        && trusted(h.noted.load(Relaxed), h.pinned.load(Relaxed))
+                        && crate::host::long_ago(drawn, EVICT_IDLE_MS, 1)
+                        && !waiting.contains(&(std::sync::Arc::as_ptr(h) as usize))
+                        && (unshown(&h.texture) || {
+                            shown_bytes += h.bytes;
+                            false
+                        }))
+                    .then(|| (drawn, h.bytes, h.clone()))
+                })
+                .collect()
+        };
+        EVICT_SHOWN_BYTES.store(shown_bytes, Relaxed);
+        let n = lru_take(&mut candidates, need);
+        if n > 0 {
+            let batch: Vec<(u64, std::sync::Arc<HostTexture>)> =
+                candidates.drain(..n).map(|(_, bytes, h)| (bytes, h)).collect();
+            // After the choice: every list submitted before now, whatever
+            // it used, ends on the card by these values.
+            let marks = host.signalled_now();
+            EVICT_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((marks, batch));
+            EVICT_WAITING.store(true, Relaxed);
+        }
+    }
+    evict_ready(host);
+}
+
+/// Title textures [`evict_sweep`] chose, each batch with the host queues'
+/// fence values signalled at its choice (`crate::host::Host::signalled_now`).
+/// Evicted only once the card has completed those ([`evict_ready`]):
+/// Microsoft's rule for `Evict` ("after the GPU finishes executing a command
+/// list that references the object"), kept by fences, not by the time since
+/// the last use alone.
+#[allow(clippy::type_complexity)]
+static EVICT_PENDING: std::sync::Mutex<Vec<([u64; 2], Vec<(u64, std::sync::Arc<HostTexture>)>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether [`EVICT_PENDING`] holds a batch: a frame's check without its lock.
+static EVICT_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An evicted texture could not be made resident for its use even after
+/// freeing room ([`bring_back`]): no more eviction for the session.
+static EVICT_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card has completed each host queue's fence up to `marks`
+/// (0: nothing had been signalled on that queue).
+fn fences_passed(marks: [u64; 2], completed: [u64; 2]) -> bool {
+    marks.iter().zip(completed).all(|(&mark, done)| done >= mark)
+}
+
+/// Whether eviction may go by a texture's use stamps: a list has noted a use
+/// of it ([`HostTexture::note_drawn`]) and making it resident again has never
+/// failed ([`bring_back`]).
+fn trusted(noted: bool, pinned: bool) -> bool {
+    noted && !pinned
+}
+
+/// Whether no descriptor shows `texture`: nothing but its host record holds
+/// it. Every host slot that shows a texture holds its host resource (a view
+/// heap's slot, `crate::descriptor::host` `HostHeap::kept`; a staged view's,
+/// `crate::descriptor::stage` `Staged`), and so does a list that used it
+/// until the list is reset. Shaders read slots by indices they compute (the
+/// heap itself, an array's entries past the one a stage names), reads no
+/// list notes: a texture a slot shows may be read at any draw, and is never
+/// evicted. (Seen: title render targets read that way, noted only at their
+/// first clear, evicted when 120 s idle; a page fault of the card within a
+/// second.)
+fn unshown(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    held_by(texture) <= 1
+}
+
+/// The references held to a COM object (its count, read by a paired
+/// `AddRef` and `Release`).
+fn held_by<T: windows::core::Interface>(object: &T) -> u32 {
+    let raw = object.as_raw();
+    // SAFETY: a live COM object, which `object` holds across the pair; its
+    // first field is its vtable, an `IUnknown`'s at the start.
+    unsafe {
+        let vtable = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vtable).AddRef)(raw);
+        ((*vtable).Release)(raw)
+    }
+}
+
+/// Title textures chosen for eviction and kept because a descriptor showed
+/// them ([`unshown`]).
+static EVICT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn evict_shown() -> u64 {
+    EVICT_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Bytes of title textures otherwise evictable, unused for
+/// [`EVICT_IDLE_MS`], that a descriptor shows ([`unshown`]), at the last
+/// sweep that wanted room: what the eviction leaves on the card for safety.
+static EVICT_SHOWN_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn evict_shown_bytes() -> u64 {
+    EVICT_SHOWN_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Evicts the textures [`evict_sweep`] chose whose batches the card has run
+/// past ([`fences_passed`]), those still evictable, trusted and unused; the
+/// other batches wait.
+fn evict_ready(host: &crate::host::Host) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    if !EVICT_WAITING.load(Relaxed) {
+        return;
+    }
+    let ready: Vec<(u64, std::sync::Arc<HostTexture>)> = {
+        let mut pending = EVICT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let done = host.completed_now();
+        let mut ready = Vec::new();
+        pending.retain_mut(|(marks, batch)| {
+            let passed = fences_passed(*marks, done);
+            if passed {
+                ready.append(batch);
+            }
+            !passed
+        });
+        EVICT_WAITING.store(!pending.is_empty(), Relaxed);
+        ready
+    };
+    if ready.is_empty() || EVICT_STOPPED.load(Relaxed) {
+        return;
+    }
+    let mut going = Vec::with_capacity(ready.len());
+    let mut bytes = 0;
+    for (b, h) in ready {
+        // Marked, distrusted or freshly used meanwhile: stays.
+        if !(evictable(h.made_in, h.flags, h.evicted.load(Relaxed), evict_writable())
+            && trusted(h.noted.load(Relaxed), h.pinned.load(Relaxed)))
+        {
+            continue;
+        }
+        h.evicted.store(true, SeqCst);
+        std::sync::atomic::fence(SeqCst);
+        let idle = crate::host::long_ago(h.drawn.load(Relaxed), EVICT_IDLE_MS, 1);
+        // Shown by a slot since its choice: stays ([`unshown`]).
+        let shown = !unshown(&h.texture);
+        if shown {
+            EVICT_SHOWN.fetch_add(1, Relaxed);
+        }
+        if evict_after_mark(idle && !shown, || h.evicted.compare_exchange(true, false, SeqCst, SeqCst).is_ok()) {
+            bytes += b;
+            going.push(h);
+        }
+    }
+    if going.is_empty() {
+        return;
+    }
+    let objects: Vec<Option<ID3D12Pageable>> = going.iter().map(|h| pageable(&h.texture, h.heap.as_ref())).collect();
+    EVICT_COUNTS[2].fetch_add(bytes, Relaxed);
+    // SAFETY: live committed resources or the heaps of live placed ones
+    // (held by `going`); the card has completed every list submitted before
+    // their choice (`fences_passed`), and none was used since (a use from
+    // then on stamps it, and one from now on makes it resident first:
+    // [`HostTexture::note_drawn`]).
+    match unsafe { host.device.Evict(&objects) } {
+        Ok(()) => {
+            EVICT_COUNTS[0].fetch_add(going.len() as u64, Relaxed);
+            EVICT_WANTED[2].fetch_add(bytes, Relaxed);
+            if crate::host::names_on() {
+                for (object, h) in objects.iter().zip(&going) {
+                    if let Some(object) = object {
+                        name_evicted(object, h.bytes);
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            sub_evicted_bytes(bytes);
+            // Not evicted: unmark. (One a use took the mark of is made
+            // resident once more: it then stays, never unsafe.)
+            for h in &going {
+                h.evicted.store(false, SeqCst);
+            }
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(%error, count = going.len(), "title textures: eviction refused (said once)");
+            }
+        }
+    }
+}
+
+/// What an evicted texture is named while object names are on
+/// (`crate::host::names_on`: DRED, Aftermath or `LARP_NAME_OBJECTS`), so a
+/// page fault's report says a list touched one ([`eviction_at_removal`]).
+const EVICTED_NAME: &str = "vodka: evicted title texture";
+
+/// The names evicted textures had before [`name_evicted`], by object.
+static EVICTED_NAMES: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// An object's debug name, if it has one.
+fn object_name(object: &windows::Win32::Graphics::Direct3D12::ID3D12Pageable) -> Option<String> {
+    use windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW;
+    let mut size = 0u32;
+    // SAFETY: a size query, then a read into a buffer of that size.
+    unsafe { object.GetPrivateData(&WKPDID_D3DDebugObjectNameW, &mut size, None) }.ok()?;
+    if size < 2 {
+        return None;
+    }
+    let mut wide = vec![0u16; (size as usize).div_ceil(2)];
+    unsafe { object.GetPrivateData(&WKPDID_D3DDebugObjectNameW, &mut size, Some(wide.as_mut_ptr().cast())) }.ok()?;
+    while wide.last() == Some(&0) {
+        wide.pop();
+    }
+    Some(String::from_utf16_lossy(&wide))
+}
+
+/// Names an evicted texture's pageable [`EVICTED_NAME`], keeping its own name.
+fn name_evicted(object: &windows::Win32::Graphics::Direct3D12::ID3D12Pageable, bytes: u64) {
+    let was = object_name(object).unwrap_or_default();
+    let text = format!("{EVICTED_NAME} ({} MB; was \"{was}\")", bytes >> 20);
+    EVICTED_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(windows::core::Interface::as_raw(object) as usize, was);
+    // SAFETY: a plain call on a live object.
+    let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text)) };
+}
+
+/// Gives a texture made resident again its own name back ([`name_evicted`]).
+fn unname_evicted(object: &windows::Win32::Graphics::Direct3D12::ID3D12Pageable) {
+    let was = EVICTED_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|names| names.remove(&(windows::core::Interface::as_raw(object) as usize)));
+    if let Some(was) = was {
+        // SAFETY: a plain call on a live object.
+        let _ = unsafe { object.SetName(&windows::core::HSTRING::from(was)) };
+    }
+}
+
+/// For a device-removed report (`crate::host`'s removal data, `report` so
+/// far): the title textures eviction keeps off the card, and whether the
+/// fault lies in one of them.
+pub(crate) fn eviction_at_removal(report: &str) -> String {
+    removal_note(evict_counts(), report.contains(EVICTED_NAME), crate::host::names_on())
+}
+
+fn removal_note([evicted, back, bytes, failed]: [u64; 4], in_fault: bool, named: bool) -> String {
+    if evicted == 0 {
+        return String::new();
+    }
+    let mut note = format!(
+        "; title textures evicted for room: {} off the card now ({} MB), {failed} bring-backs failed",
+        evicted.saturating_sub(back),
+        bytes >> 20
+    );
+    if in_fault {
+        note.push_str(
+            "; THE FAULT LIES IN A TEXTURE VODKA EVICTED: a use did not make it resident first \
+             (LARP_RESIDENCY_EVICT=0 avoids it; please report this log)",
+        );
+    } else if !named {
+        note.push_str(" (with LARP_D3D12_DRED=1 a page fault in an evicted texture is named here)");
+    }
+    note
+}
+
+/// Looks of [`evict_sweep`] that found the card short of room, the bytes
+/// they wanted, and the bytes they evicted.
+static EVICT_WANTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Evicted textures made resident again by the paging queue, at once on the
+/// using thread, and the longest of those, in microseconds.
+static BRING_BACK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Microseconds the at-once bring-backs held their threads, in all.
+static BRING_BACK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the eviction census lines are logged with the card memory
+/// summary and at each texture made resident again (`LARP_EVICT_CENSUS=1`;
+/// off otherwise). A diagnostic: what eviction reaches, why the rest stays,
+/// DLSS neural rendering's blocked frames, the upscaler's fallbacks and the
+/// paging waits.
+pub(crate) fn evict_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EVICT_CENSUS").is_some_and(|v| v.to_str().map(str::trim) == Some("1")))
+}
+
+/// Why a title texture unused for [`EVICT_IDLE_MS`] is or is not evicted:
+/// the index of its row in [`evict_census`].
+const WHY: [&str; 8] = ["read_only", "evicted", "target", "depth", "unordered", "pooled", "own_heap", "placed"];
+
+fn evict_why(placed: bool, made_in: MadeIn, flags: u32, evicted: bool) -> usize {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if placed {
+        return 7;
+    }
+    match made_in {
+        MadeIn::Pooled => 5,
+        MadeIn::OwnHeap if evicted => 1,
+        MadeIn::OwnHeap => 6,
+        MadeIn::Other => 7,
+        MadeIn::Committed if evicted => 1,
+        MadeIn::Committed if flags & TARGET != 0 => 2,
+        MadeIn::Committed if flags & DEPTH != 0 => 3,
+        MadeIn::Committed if flags & UNORDERED != 0 => 4,
+        MadeIn::Committed => 0,
+    }
+}
+
+/// The idle ages the census counts bytes at, in ms.
+const CENSUS_AGES: [u64; 4] = [30_000, 60_000, EVICT_IDLE_MS, 300_000];
+
+/// Adds one texture to a census row: its count if unused for
+/// [`EVICT_IDLE_MS`], its bytes at each of [`CENSUS_AGES`] it is unused for
+/// (`unused_for(ms)`).
+fn census_add(row: &mut [u64; 5], bytes: u64, unused_for: impl Fn(u64) -> bool) {
+    if unused_for(EVICT_IDLE_MS) {
+        row[0] += 1;
+    }
+    for (slot, &age) in row[1..].iter_mut().zip(&CENSUS_AGES) {
+        if unused_for(age) {
+            *slot += bytes;
+        }
+    }
+}
+
+/// The title's textures by why they are or are not evicted ([`WHY`]):
+/// the count unused for [`EVICT_IDLE_MS`], then bytes unused for each of
+/// [`CENSUS_AGES`] (what a shorter or longer wait would reach).
+fn evict_census() -> [[u64; 5]; 8] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut rows = [[0u64; 5]; 8];
+    // Under the table's lock: a texture leaves it before it is freed.
+    let all = textures();
+    for &t in all.iter() {
+        let r = resource(t as This);
+        let Some((h, _)) = r.host.made.get() else { continue };
+        let drawn = h.drawn.load(Relaxed);
+        if !crate::host::long_ago(drawn, CENSUS_AGES[0], 1) {
+            continue;
+        }
+        let row = &mut rows[evict_why(r.host.placed.load(Relaxed), h.made_in, h.flags, h.evicted.load(Relaxed))];
+        census_add(row, h.bytes, |age| crate::host::long_ago(drawn, age, 1));
+    }
+    rows
+}
+
+/// One line with the card memory summary (`crate::cardmem`) while
+/// [`evict_census_on`]: what of the unused title textures eviction can
+/// reach, and how much room it was asked for and found.
+pub(crate) fn log_evict_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !evict_census_on() {
+        return;
+    }
+    let rows = evict_census();
+    let mb = |b: u64| b >> 20;
+    let line: Vec<String> = WHY
+        .iter()
+        .zip(rows)
+        .map(|(w, [n, b30, b60, b120, b300])| format!("{w}={n}:{}/{}/{}/{}", mb(b30), mb(b60), mb(b120), mb(b300)))
+        .collect();
+    let [looks, wanted, got] = EVICT_WANTED.each_ref().map(|c| c.load(Relaxed));
+    let [queued, at_once, at_once_most_us] = BRING_BACK.each_ref().map(|c| c.load(Relaxed));
+    tracing::info!(
+        unused = line.join(" "),
+        short_looks = looks,
+        wanted_mb = mb(wanted),
+        evicted_for_it_mb = mb(got),
+        back_queued = queued,
+        back_at_once = at_once,
+        back_at_once_most_us = at_once_most_us,
+        back_at_once_total_ms = BRING_BACK_US.load(Relaxed) / 1000,
+        "eviction census (LARP_EVICT_CENSUS): title textures by why, count unused 120 s: MB unused 30/60/120/300 s"
+    );
+    crate::dlss::nr::log_block_census();
+    crate::rr::log_census();
+    crate::residency::log_pending("census", false);
+}
+
+/// What is evicted and made resident for a texture: its heap where it has
+/// one of its own, else the texture (committed).
+fn pageable(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable> {
+    use windows::core::Interface;
+    match heap {
+        Some(h) => h.cast().ok(),
+        None => texture.cast().ok(),
+    }
+}
+
+/// Whether the eviction takes title textures the title writes (targets,
+/// depth, unordered access; committed or in a heap of their own) as well
+/// as read-only ones (`LARP_RESIDENCY_EVICT_WRITABLE`: unset or anything
+/// but `0` is on). Measured: 0.5-0.9 GB of title textures unused for two
+/// minutes, all of them written ones, while the read-only ones evictable
+/// were ~0. Every write of the title's goes through a use noted before
+/// its list runs (`crate::list::uses`, the draw's targets, clears,
+/// copies, resolves, barriers, uploads), which makes it resident again.
+pub(crate) fn evict_writable() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_EVICT_WRITABLE").is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "title textures the title writes evicted as well when unused (LARP_RESIDENCY_EVICT_WRITABLE)");
+        on
+    })
+}
+
+/// Whether a title texture not placed by the title may be evicted: a
+/// pageable of its own (committed, or in a heap of its own), not evicted
+/// already, and read-only unless `writable`.
+fn evictable(made_in: MadeIn, flags: u32, evicted: bool, writable: bool) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    !evicted
+        && match made_in {
+            MadeIn::Committed => writable || flags & TARGET_DEPTH_UNORDERED == 0,
+            MadeIn::OwnHeap => writable,
+            MadeIn::Pooled | MadeIn::Other => false,
+        }
+}
+
+/// Makes an evicted texture resident again, ahead of the list about to use
+/// it: by the paging queue, the queues waiting for it at submission
+/// (`crate::residency` `enqueue` / `gate`), else at once on this thread.
+fn bring_back(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+    bytes: u64,
+    now: bool,
+    pinned: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    sub_evicted_bytes(bytes);
+    EVICT_COUNTS[1].fetch_add(1, Relaxed);
+    let Some(host) = crate::host::host() else { return };
+    if crate::host::names_on()
+        && let Some(object) = pageable(texture, heap)
+    {
+        unname_evicted(&object);
+    }
+    if !now && crate::residency::enqueue_in(&host.device, texture, heap) {
+        BRING_BACK[0].fetch_add(1, Relaxed);
+        if evict_census_on() {
+            tracing::info!(bytes, "eviction census: an evicted texture made resident by the paging queue at its use");
+        }
+        return;
+    }
+    let _zone = larp_tracy::zone!("residency: an evicted texture made resident at its use");
+    let started = std::time::Instant::now();
+    let made = make_resident(host, texture, heap).or_else(|error| {
+        // Microsoft: a failure is handled by freeing room and trying again.
+        // Whatever comes of it, the texture is not evicted again.
+        pinned.store(true, Relaxed);
+        retry_resident(host, texture, heap, bytes, error)
+    });
+    let us = started.elapsed().as_micros() as u64;
+    BRING_BACK[1].fetch_add(1, Relaxed);
+    BRING_BACK[2].fetch_max(us, Relaxed);
+    BRING_BACK_US.fetch_add(us, Relaxed);
+    if evict_census_on() {
+        tracing::info!(bytes, us, "eviction census: an evicted texture made resident at once on this thread at its use");
+    }
+    if let Err(error) = made {
+        EVICT_COUNTS[3].fetch_add(1, Relaxed);
+        EVICT_STOPPED.store(true, Relaxed);
+        tracing::error!(
+            %error,
+            bytes,
+            "title texture: an evicted texture could not be made resident for its use, even after freeing \
+             room and trying again; it stays from now on, and eviction stops for this session"
+        );
+    }
+}
+
+/// Makes an evicted texture (its heap, for one in a heap of its own)
+/// resident on this thread.
+fn make_resident(
+    host: &crate::host::Host,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+) -> windows::core::Result<()> {
+    match pageable(texture, heap) {
+        // SAFETY: a live committed resource, or the heap of a live placed
+        // one, of the device.
+        Some(p) => unsafe { host.device.MakeResident(&[Some(p)]) },
+        None => Err(windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE)),
+    }
+}
+
+/// Tries to make resident again after a failure ([`bring_back`]).
+const BRING_BACK_TRIES: u32 = 3;
+
+/// After `MakeResident` failed for an evicted texture: frees room (evicts
+/// the chosen textures the card is done with, [`evict_ready`]) and tries
+/// again, up to [`BRING_BACK_TRIES`] times, 2, 4 and 8 ms apart.
+fn retry_resident(
+    host: &crate::host::Host,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+    bytes: u64,
+    first: windows::core::Error,
+) -> windows::core::Result<()> {
+    let mut error = first;
+    for attempt in 1..=BRING_BACK_TRIES {
+        evict_ready(host);
+        std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+        match make_resident(host, texture, heap) {
+            Ok(()) => {
+                tracing::warn!(
+                    attempt,
+                    bytes,
+                    %error,
+                    "title texture: an evicted texture made resident again on a retry, after freeing room; \
+                     it stays from now on"
+                );
+                return Ok(());
+            }
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
+/// Every host texture alive (title copies, placed ones, the layer's own):
+/// count and bytes.
+pub(crate) fn host_texture_totals() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [HOST_TEXTURES[0].load(Relaxed), HOST_TEXTURES[1].load(Relaxed)]
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2555,7 +3524,12 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Box<[u32]>,
+    MadeIn,
+    Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2611,7 +3585,7 @@ fn host_texture(
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), MadeIn::Other, None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2636,6 +3610,9 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    // One placed in a heap of its own instead of committed
+    // (`crate::placedrt`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
@@ -2714,6 +3691,16 @@ fn host_texture(
                 }
             }
         }
+        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) =
+                crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts)
+            {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2767,12 +3754,26 @@ fn host_texture(
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
+            let mut made_in = MadeIn::Pooled;
+            let mut kept_heap = None;
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it.)
+                match own_heap.take() {
+                    Some(h) => {
+                        crate::hostmem::heap(crate::hostmem::Pool::Textures, &h);
+                        made_in = MadeIn::OwnHeap;
+                        kept_heap = Some(h);
+                    }
+                    None => {
+                        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                        made_in = MadeIn::Committed;
+                    }
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), made_in, kept_heap))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2892,6 +3893,7 @@ fn new_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             placed_aliases: OnceLock::new(),
+            placed_seq: std::sync::atomic::AtomicU64::new(0),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -2952,6 +3954,13 @@ impl Drop for Resource {
                      holds its host copy"
                 );
             }
+        }
+        // The ledger: released by the title, alive until its end.
+        if crate::ledger::enabled()
+            && let Some((host, _)) = &made
+            && !host.released.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::ledger::released(host.bytes);
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
@@ -3431,7 +4440,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3778,6 +4787,9 @@ fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
         resource(out).host.placed.store(true, Ordering::Relaxed);
     }
     crate::texture::placed_in_host_written(address, desc);
+    if crate::ledger::enabled() {
+        resource(out).host.placed_seq.store(crate::ledger::next_placed_seq(), Ordering::Relaxed);
+    }
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
@@ -4430,6 +5442,212 @@ mod texture_layout_tests {
             assert!(published.iter().all(|t| Arc::ptr_eq(t, &published[0])));
         });
         assert_eq!(shard.read().unwrap().entries.iter().flatten().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod idle_priority_tests {
+    use super::lower_now;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn only_idle_read_only_committed_textures_are_lowered_and_once() {
+        let low = AtomicBool::new(false);
+        // Drawn lately, placed, or a target, depth or unordered texture: kept.
+        assert!(!lower_now(true, 0, &low, false));
+        assert!(!lower_now(false, 0, &low, true));
+        for flags in [0x1, 0x2, 0x4] {
+            assert!(!lower_now(true, flags, &low, true), "flags {flags:#x}");
+        }
+        assert!(!low.load(Relaxed));
+        // Idle, committed, read-only: lowered, then not again until raised.
+        assert!(lower_now(true, 0, &low, true));
+        assert!(low.load(Relaxed));
+        assert!(!lower_now(true, 0, &low, true));
+        low.store(false, Relaxed);
+        assert!(lower_now(true, 0, &low, true));
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::{
+        CENSUS_AGES, EVICT_IDLE_MS, EVICT_MOST, MadeIn, WANT_ROOM, WHY, census_add, evict_after_mark, evict_need, evict_why,
+        evictable, fences_passed, held_by, lru_take, removal_note, trusted, unshown,
+    };
+
+    #[test]
+    fn eviction_waits_until_the_card_passed_every_queues_fence_at_the_choice() {
+        // Graphics had signalled 10 and compute 4 when the textures were chosen.
+        assert!(!fences_passed([10, 4], [9, 4]));
+        assert!(!fences_passed([10, 4], [10, 3]));
+        assert!(fences_passed([10, 4], [10, 4]));
+        assert!(fences_passed([10, 4], [12, 9]));
+        // Nothing signalled on a queue then: nothing to wait for on it.
+        assert!(fences_passed([10, 0], [10, 0]));
+    }
+
+    #[test]
+    fn only_textures_with_a_noted_use_and_no_failed_bring_back_are_evicted() {
+        assert!(trusted(true, false));
+        // Never seen by a path that notes uses: its stamp proves nothing.
+        assert!(!trusted(false, false));
+        // Making it resident again failed once: kept from then on.
+        assert!(!trusted(true, true));
+        assert!(!trusted(false, true));
+    }
+
+    #[test]
+    fn a_device_removal_report_says_what_eviction_holds_and_a_fault_in_an_evicted_texture() {
+        assert_eq!(removal_note([0, 0, 0, 0], false, false), "");
+        let plain = removal_note([5, 2, 96 << 20, 1], false, true);
+        assert!(plain.contains("3 off the card now (96 MB), 1 bring-backs failed"), "{plain}");
+        assert!(!plain.contains("FAULT"), "{plain}");
+        assert!(!plain.contains("LARP_D3D12_DRED"), "{plain}");
+        assert!(removal_note([5, 2, 0, 0], true, true).contains("THE FAULT LIES IN A TEXTURE VODKA EVICTED"));
+        assert!(removal_note([5, 2, 0, 0], false, false).contains("LARP_D3D12_DRED=1"));
+    }
+
+    #[test]
+    fn written_textures_are_evicted_only_with_the_writable_switch_and_never_pooled_or_placed_ones() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        for writable in [false, true] {
+            // Read-only committed: either way.
+            assert!(evictable(MadeIn::Committed, 0, false, writable));
+            // Written committed, and any in a heap of its own: with the switch.
+            for flags in [TARGET, DEPTH, UNORDERED, TARGET | UNORDERED] {
+                assert_eq!(evictable(MadeIn::Committed, flags, false, writable), writable, "flags {flags}");
+            }
+            assert_eq!(evictable(MadeIn::OwnHeap, TARGET, false, writable), writable);
+            // Never twice, never a piece of a shared heap or a texture the title placed.
+            assert!(!evictable(MadeIn::Committed, 0, true, writable));
+            assert!(!evictable(MadeIn::OwnHeap, TARGET, true, writable));
+            assert!(!evictable(MadeIn::Pooled, 0, false, writable));
+            assert!(!evictable(MadeIn::Other, 0, false, writable));
+        }
+    }
+
+    #[test]
+    fn the_census_counts_at_the_eviction_age_and_adds_bytes_at_each_age_passed() {
+        assert_eq!(CENSUS_AGES, [30_000, 60_000, EVICT_IDLE_MS, 300_000]);
+        let mut row = [0u64; 5];
+        // Unused 90 s: bytes at 30 and 60 s, not counted at 120 s.
+        census_add(&mut row, 10, |age| age <= 90_000);
+        assert_eq!(row, [0, 10, 10, 0, 0]);
+        // Unused 200 s: counted, and bytes up to 120 s.
+        census_add(&mut row, 5, |age| age <= 200_000);
+        assert_eq!(row, [1, 15, 15, 5, 0]);
+        // Unused 10 min: every age.
+        census_add(&mut row, 1, |_| true);
+        assert_eq!(row, [2, 16, 16, 6, 1]);
+    }
+
+    #[test]
+    fn the_census_names_why_each_unused_texture_is_or_is_not_evicted() {
+        let why = |placed, made_in, flags, evicted| WHY[evict_why(placed, made_in, flags, evicted)];
+        // A committed read-only texture not yet evicted.
+        assert_eq!(why(false, MadeIn::Committed, 0, false), "read_only");
+        assert_eq!(why(false, MadeIn::Committed, 0, true), "evicted");
+        assert_eq!(why(false, MadeIn::Committed, 1, false), "target");
+        assert_eq!(why(false, MadeIn::Committed, 2, false), "depth");
+        assert_eq!(why(false, MadeIn::Committed, 4, false), "unordered");
+        // A target with unordered access counts as a target.
+        assert_eq!(why(false, MadeIn::Committed, 5, false), "target");
+        assert_eq!(why(false, MadeIn::Pooled, 0, false), "pooled");
+        assert_eq!(why(false, MadeIn::OwnHeap, 1, false), "own_heap");
+        assert_eq!(why(false, MadeIn::OwnHeap, 1, true), "evicted");
+        assert_eq!(why(false, MadeIn::Other, 0, false), "placed");
+        // The title placed it in its memory: placed, however it was made.
+        assert_eq!(why(true, MadeIn::Committed, 0, false), "placed");
+    }
+
+    #[test]
+    fn evicts_only_what_the_room_lacks_and_at_most_a_step() {
+        const MB: u64 = 1 << 20;
+        let budget = 13_850 * MB;
+        // Room enough: nothing.
+        assert_eq!(evict_need(budget, budget - WANT_ROOM), 0);
+        assert_eq!(evict_need(budget, budget - WANT_ROOM - MB), 0);
+        // 600 MB free: the 168 lacking.
+        assert_eq!(evict_need(budget, budget - 600 * MB), 168 * MB);
+        // Measured at a DLSS 5 pause: 168 MB free, 600 lacking: one step now.
+        assert_eq!(evict_need(budget, budget - 168 * MB), EVICT_MOST);
+        // Over budget: one step. No budget: nothing.
+        assert_eq!(evict_need(budget, budget + 900 * MB), EVICT_MOST);
+        assert_eq!(evict_need(0, 5_000 * MB), 0);
+    }
+
+    #[test]
+    fn oldest_use_goes_first_until_the_need_is_met() {
+        let mut c = vec![(30, 10, 'c'), (10, 10, 'a'), (20, 10, 'b'), (40, 10, 'd')];
+        assert_eq!(lru_take(&mut c, 15), 2);
+        assert_eq!(c.iter().map(|x| x.2).collect::<String>(), "abcd");
+        assert_eq!(lru_take(&mut c, 0), 0);
+        assert_eq!(lru_take(&mut c, 1000), 4);
+    }
+
+    #[test]
+    fn a_use_during_the_mark_keeps_the_texture_unless_it_took_the_mark() {
+        // Stayed unused: evicted, the mark left alone.
+        assert!(evict_after_mark(true, || panic!("not unmarked when idle")));
+        // Used meanwhile, mark taken back here: kept resident.
+        assert!(!evict_after_mark(false, || true));
+        // Used meanwhile and the use took the mark (it made it resident
+        // again): evicted to balance that making resident.
+        assert!(evict_after_mark(false, || false));
+    }
+
+    #[test]
+    fn held_by_counts_the_references_to_a_com_object() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        // SAFETY: a plain factory, no output slot.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
+        let alone = held_by(&factory);
+        let other = factory.clone();
+        assert_eq!(held_by(&factory), alone + 1);
+        drop(other);
+        assert_eq!(held_by(&factory), alone);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_texture_a_descriptor_slot_shows_is_never_evicted() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the default device, a live output slot.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12 device");
+        let device = device.expect("device");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and a live output slot.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+        }
+        .expect("texture");
+        let texture = texture.expect("texture");
+        // Held by its host record alone: no slot shows it.
+        assert!(unshown(&texture));
+        // A view heap's slot showing it holds it, as a staged view's does.
+        let slot = crate::descriptor::host::KeptResource::new(texture.clone(), None);
+        assert!(!unshown(&texture));
+        // The slot written again: evictable once more.
+        drop(slot);
+        assert!(unshown(&texture));
     }
 }
 
